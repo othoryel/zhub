@@ -42,3 +42,13 @@ class YoutubeProbeTests(unittest.TestCase):
   self.assertIn('--retries',args);self.assertEqual(args[args.index('--retries')+1],'0')
   self.assertIn('--extractor-retries',args);self.assertEqual(args[args.index('--extractor-retries')+1],'0')
   self.assertEqual(run.call_args.kwargs['timeout'],12);self.assertNotIn('private-token',args)
+
+ def test_video_probe_detects_throttling_and_handles_missing_ytdlp(self):
+  slow=SimpleNamespace(returncode=0,stdout='206 5.2 131072 0.2',stderr='')
+  with patch('zapret_hub.youtube_probe.extract_video_url',return_value='https://rr1---sn.example.googlevideo.com/videoplayback'),patch('zapret_hub.youtube_probe.subprocess.run',return_value=slow):
+   point=probe_youtube_video(None)
+  self.assertFalse(point['ok']);self.assertEqual(point['reason'],'throttled');self.assertLess(point['speed_kbps'],64.0)
+
+  with patch('zapret_hub.youtube_probe.extract_video_url',side_effect=FileNotFoundError()):
+   missing=probe_youtube_video('enp3s0')
+  self.assertFalse(missing['ok']);self.assertEqual(missing['reason'],'ytdlp_missing')

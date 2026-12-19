@@ -60,4 +60,41 @@ class CoreTests(unittest.TestCase):
   self.assertEqual(c['route']['final'],'direct')
   self.assertEqual(c['route']['rules'][0],{'inbound':['hub-check'],'action':'route','outbound':'vpn'})
   self.assertEqual(c['inbounds'][0]['listen'],'127.0.0.1')
+ def test_custom_strategies_merge_dynamically_and_windows_process_path(self):
+  import tempfile
+  from pathlib import Path
+  with tempfile.TemporaryDirectory() as tmp:
+   cdir=Path(tmp)
+   self.assertFalse(any(s.get('custom') for s in strategies(cdir)))
+   (cdir/'my-fast.config').write_text('FWTYPE=nftables\n',encoding='utf-8')
+   merged=strategies(cdir)
+   custom=[s for s in merged if s.get('custom')]
+   self.assertEqual(len(custom),1)
+   self.assertEqual(custom[0]['id'],'custom-my-fast')
+  p=parse_link('trojan://test@example.com:443')
+  c=singbox_config(p,[{'process':r'C:\Program Files\App\app.exe','route':'direct'},{'process':r'\\srv\share\bin.exe','route':'vpn'}],None)
+  self.assertNotIn('bind_interface',c['outbounds'][0])
+  self.assertNotIn('default_interface',c['route'])
+  self.assertIn('process_path',c['route']['rules'][-2])
+  self.assertIn('process_path',c['route']['rules'][-1])
+ def test_platform_compat_ping_and_atomic_write(self):
+  import tempfile
+  from pathlib import Path
+  from zapret_hub.platform_compat import atomic_write, is_abs_process_path, parse_ping_output, read_file_bounded
+  self.assertTrue(is_abs_process_path('/usr/bin/firefox'))
+  self.assertTrue(is_abs_process_path(r'C:\Windows\System32\notepad.exe'))
+  self.assertTrue(is_abs_process_path(r'\\server\share\app.exe'))
+  self.assertFalse(is_abs_process_path('firefox.exe'))
+  en=parse_ping_output('Reply from 1.1.1.1: bytes=32 time=24ms TTL=57',0)
+  self.assertTrue(en['ok']);self.assertEqual(en['ms'],24.0)
+  ru=parse_ping_output('Ответ от 1.1.1.1: число байт=32 время<1мс TTL=57',0)
+  self.assertTrue(ru['ok']);self.assertTrue(ru['under_1ms']);self.assertEqual(ru['ms'],1.0)
+  fail=parse_ping_output('Reply from 192.168.1.1: Destination host unreachable.',0)
+  self.assertFalse(fail['ok'])
+  with tempfile.TemporaryDirectory() as tmp:
+   f=Path(tmp)/'test.txt'
+   atomic_write(f,'hello мир')
+   self.assertEqual(read_file_bounded(f,100).decode('utf-8'),'hello мир')
+   with self.assertRaises(ValueError):
+    read_file_bounded(f,4)
 if __name__=='__main__':unittest.main()

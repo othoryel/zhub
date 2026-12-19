@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QSettings, Qt
 from PySide6.QtWidgets import QApplication
 
 from zapret_hub import app as ui
@@ -281,9 +281,13 @@ class WeatherSettingsUITests(unittest.TestCase):
         self.qt.processEvents()
 
     def tearDown(self):
+        self.window.timer.stop()
+        self.window.power._animation_timer.stop()
+        self.window.weather_layer.timer.stop()
         self.window.tray.hide()
         self.window.hide()
         self.window.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         self.qt.processEvents()
         self.rpc_patch.stop()
         self.settings_patch.stop()
@@ -315,9 +319,13 @@ class WeatherSettingsUITests(unittest.TestCase):
             self.assertEqual(reopened.weather_mode.currentData(), 'rain')
             self.assertEqual(reopened.weather_layer.mode, 'rain')
         finally:
+            reopened.timer.stop()
+            reopened.power._animation_timer.stop()
+            reopened.weather_layer.timer.stop()
             reopened.tray.hide()
             reopened.hide()
             reopened.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
             self.qt.processEvents()
 
     def test_weather_overlay_does_not_intercept_mouse_input(self):
@@ -347,10 +355,10 @@ class WeatherSettingsUITests(unittest.TestCase):
         self.window.weather_layer._advance()
 
         layers = self.window.weather_layer.simulation.surface_layers
-        self.assertEqual(layers['sidebar']['radius'], 20)
-        self.assertEqual(layers['note']['radius'], 10)
-        self.assertEqual(layers['segment']['radius'], 14)
-        self.assertEqual(layers['rail']['radius'], 18)
+        self.assertEqual(layers['sidebar']['radius'], 16)
+        self.assertEqual(layers['note']['radius'], 12)
+        self.assertEqual(layers['segment']['radius'], 12)
+        self.assertEqual(layers['rail']['radius'], 16)
 
     def test_entering_a_tab_adds_small_drifts_and_keeps_existing_snow(self):
         self.window.weather_mode.setCurrentIndex(1)
@@ -366,6 +374,28 @@ class WeatherSettingsUITests(unittest.TestCase):
 
         self.assertGreater(self.window.weather_layer.simulation.snow_depth(services_key), 0)
         self.assertAlmostEqual(self.window.weather_layer.simulation.snow_depth('sidebar'), sidebar_depth)
+
+    def test_surfaces_stay_aligned_when_window_is_moved_on_screen(self):
+        self.window.move(620, 266)
+        self.window.weather_mode.setCurrentIndex(1)
+        self.window.show()
+        self.qt.processEvents()
+        self.window.weather_layer._advance()
+
+        layers = self.window.weather_layer.simulation.surface_layers
+        sidebar = layers['sidebar']
+        rail = layers['rail']
+        self.assertLess(sidebar['x'], 60, f"Sidebar drifted off window origin: {sidebar['x']}")
+        self.assertLess(sidebar['y'], 60, f"Sidebar drifted off window origin: {sidebar['y']}")
+        self.assertLess(rail['x'] + rail['width'], self.window.width() + 2)
+
+    def test_ambient_and_telemetry_effects_step_cleanly(self):
+        for mode in ('ambient', 'telemetry'):
+            sim = WeatherSimulation(seed=11)
+            sim.set_mode(mode)
+            for _ in range(15):
+                sim.step(1 / 60, 1280, 860, cursor=(420, 310))
+            self.assertGreater(len(sim.particles), 0)
 
 
 if __name__ == '__main__':

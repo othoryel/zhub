@@ -2,16 +2,19 @@
 import math
 import random
 
-from PySide6.QtCore import QPoint, Qt, QTimer
-from PySide6.QtGui import QBrush, QColor, QCursor, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, QTimer
+from PySide6.QtGui import (
+    QBrush, QColor, QCursor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient,
+)
 from PySide6.QtWidgets import QWidget
 
 
-WEATHER_MODES = ('off', 'snow', 'rain')
+WEATHER_MODES = ('off', 'snow', 'rain', 'ambient', 'telemetry')
 SNOW_SEGMENT_WIDTH = 4.0
 MAX_SNOW_DEPTH = 15.0
 SNOW_SOFT_LIMIT = 12.0
 MAX_WEATHER_PARTICLES = 220
+_TELEMETRY_GLYPHS = ('.', '·', ':', '|', '+')
 
 
 class WeatherSimulation:
@@ -164,7 +167,13 @@ class WeatherSimulation:
             return
         dt = min(float(dt), 0.1)
         self._elapsed += dt
-        spawn_rate = 22.0 if self.mode == 'snow' else 48.0
+        if self.mode == 'ambient':
+            self._step_ambient(dt, width, height, cursor)
+            return
+        if self.mode == 'telemetry':
+            self._step_telemetry(dt, width, height, cursor)
+            return
+        spawn_rate = 24.0 if self.mode == 'snow' else 48.0
         particle_kind = 'snow' if self.mode == 'snow' else 'rain'
         if len(self.particles) < 180:
             self._spawn_credit = min(4.0, self._spawn_credit + dt * spawn_rate)
@@ -241,6 +250,81 @@ class WeatherSimulation:
             self._touching_snow.clear()
         if self.mode == 'snow':
             self._slide_snow_from_rounded_edges(dt, active)
+
+    def _step_ambient(self, dt, width, height, cursor=None):
+        """Gentle accent-tinted atmospheric motes that drift lazily and react softly to cursor."""
+        target = 38
+        while len(self.particles) < target:
+            self.particles.append({
+                'kind': 'mote',
+                'x': self._rng.uniform(0, max(1, width)),
+                'y': self._rng.uniform(0, max(1, height)),
+                'vx': self._rng.uniform(-10.0, 10.0),
+                'vy': self._rng.uniform(-14.0, -4.0),
+                'radius': self._rng.uniform(1.4, 3.8),
+                'alpha': self._rng.randint(55, 145),
+                'phase': self._rng.uniform(0.0, math.tau),
+                'depth': self._rng.uniform(0.4, 1.0),
+            })
+        cx, cy = cursor if cursor is not None else (None, None)
+        for p in self.particles:
+            sway = math.sin(self._elapsed * 0.8 + p['phase']) * 8.0 * p['depth']
+            p['x'] += (p['vx'] + sway) * dt
+            p['y'] += p['vy'] * dt
+            if cx is not None and cy is not None:
+                dx = p['x'] - cx
+                dy = p['y'] - cy
+                dist_sq = dx * dx + dy * dy
+                if 4.0 < dist_sq < 14400.0:
+                    dist = math.sqrt(dist_sq)
+                    push = (1.0 - dist / 120.0) * 32.0 * dt
+                    p['x'] += (dx / dist) * push
+                    p['y'] += (dy / dist) * push
+            if p['y'] < -20:
+                p['y'] = height + 16
+                p['x'] = self._rng.uniform(0, max(1, width))
+            if p['x'] < -20:
+                p['x'] = width + 16
+            elif p['x'] > width + 20:
+                p['x'] = -16
+
+    def _step_telemetry(self, dt, width, height, cursor=None):
+        """Quiet drifting network telemetry nodes & micro-glyphs reacting to cursor proximity."""
+        target = 34
+        while len(self.particles) < target:
+            self.particles.append({
+                'kind': 'node',
+                'x': self._rng.uniform(24, max(25, width - 24)),
+                'y': self._rng.uniform(24, max(25, height - 24)),
+                'vx': self._rng.uniform(-16.0, 16.0),
+                'vy': self._rng.uniform(-12.0, 12.0),
+                'radius': self._rng.uniform(1.6, 2.6),
+                'glyph': self._rng.choice(_TELEMETRY_GLYPHS),
+                'phase': self._rng.uniform(0.0, math.tau),
+                'glow': 0.0,
+            })
+        cx, cy = cursor if cursor is not None else (None, None)
+        for p in self.particles:
+            p['x'] += p['vx'] * dt
+            p['y'] += p['vy'] * dt
+            if p['x'] < 12:
+                p['x'] = 12
+                p['vx'] = abs(p['vx'])
+            elif p['x'] > max(16, width - 12):
+                p['x'] = max(16, width - 12)
+                p['vx'] = -abs(p['vx'])
+            if p['y'] < 12:
+                p['y'] = 12
+                p['vy'] = abs(p['vy'])
+            elif p['y'] > max(16, height - 12):
+                p['y'] = max(16, height - 12)
+                p['vy'] = -abs(p['vy'])
+            target_glow = 0.0
+            if cx is not None and cy is not None:
+                dist = math.hypot(p['x'] - cx, p['y'] - cy)
+                if dist < 170.0:
+                    target_glow = max(0.0, 1.0 - dist / 170.0)
+            p['glow'] += (target_glow - p['glow']) * min(1.0, dt * 8.0)
 
     def _new_particle(self, kind, width):
         if kind == 'snow':
@@ -436,7 +520,7 @@ class WeatherSimulation:
 
 
 class WeatherLayer(QWidget):
-    """Transparent, input-pass-through layer placed above the app's central UI."""
+    """Transparent, input-pass-through atmospheric overlay placed above the central UI."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -448,14 +532,37 @@ class WeatherLayer(QWidget):
         self.setStyleSheet('background-color: transparent;')
         self.simulation = WeatherSimulation()
         self.mode = 'off'
+        self._theme_mode = 'dark'
+        self._accent_color = QColor('#3b82f6')
         self._visible_keys = []
         self._last_tick = None
         self._surfaces_dirty = True
+        self._sync_counter = 0
+        self._telemetry_font = QFont('Cascadia Mono', 9)
+        self._telemetry_font.setStyleHint(QFont.Monospace)
         self.timer = QTimer(self)
         self.timer.setInterval(16)
         self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.timeout.connect(self._advance)
+        if parent is not None:
+            parent.installEventFilter(self)
         self.hide()
+
+    def set_theme(self, theme_mode: str = 'dark', accent_hex: str = '#3b82f6'):
+        self._theme_mode = 'light' if theme_mode == 'light' else 'dark'
+        c = QColor(accent_hex)
+        if c.isValid():
+            self._accent_color = c
+        if self.mode != 'off':
+            self.update()
+
+    def eventFilter(self, watched, event):
+        if watched is self.parentWidget() and event.type() in (QEvent.Resize, QEvent.LayoutRequest):
+            self._surfaces_dirty = True
+            if self.mode != 'off':
+                self.setGeometry(watched.rect())
+                self.raise_()
+        return super().eventFilter(watched, event)
 
     def set_mode(self, mode):
         if mode not in WEATHER_MODES:
@@ -466,10 +573,14 @@ class WeatherLayer(QWidget):
         self.simulation.set_mode(mode)
         self._last_tick = None
         self._surfaces_dirty = True
+        self._sync_counter = 0
         if mode == 'off':
             self.hide()
             self.timer.stop()
         else:
+            root = self.parentWidget()
+            if root is not None:
+                self.setGeometry(root.rect())
             self.show()
             self.raise_()
             self._sync_timer()
@@ -488,6 +599,7 @@ class WeatherLayer(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._surfaces_dirty = True
         self._sync_timer()
 
     def hideEvent(self, event):
@@ -499,13 +611,29 @@ class WeatherLayer(QWidget):
         root = self.parentWidget()
         if root is None:
             return []
+        overlay_origin = self.pos()
+        max_w = max(self.width(), root.width())
+        max_h = max(self.height(), root.height())
         surfaces = []
         for widget in root.findChildren(QWidget):
-            if not widget.property('weatherSurface') or not widget.isVisible():
+            if widget is self or not widget.property('weatherSurface') or not widget.isVisibleTo(root):
                 continue
-            top_left = widget.mapTo(self, QPoint(0, 0))
             rect = widget.rect()
-            key = widget.objectName() or f'surface-{id(widget)}'
+            if rect.width() <= 0 or rect.height() <= 0:
+                continue
+            # Always map relative to the shared ancestor `root` (never sibling `self`),
+            # otherwise Qt 6 adds the top-level window's screen offset!
+            top_left = widget.mapTo(root, QPoint(0, 0)) - overlay_origin
+            if top_left.x() >= max_w or top_left.y() >= max_h or top_left.x() + rect.width() <= 0 or top_left.y() + rect.height() <= 0:
+                continue
+            custom_key = widget.property('weatherKey')
+            obj_name = widget.objectName()
+            if custom_key:
+                key = str(custom_key)
+            elif obj_name and obj_name != 'card':
+                key = obj_name
+            else:
+                key = f'surface-{id(widget)}'
             radius = float(widget.property('weatherRadius') or 0.0)
             surfaces.append((key, top_left.x(), top_left.y(), rect.width(), rect.height(), radius))
         return surfaces
@@ -520,7 +648,9 @@ class WeatherLayer(QWidget):
         if self.geometry() != root.rect():
             self.setGeometry(root.rect())
             self._surfaces_dirty = True
-        if self._surfaces_dirty:
+            self.raise_()
+        self._sync_counter += 1
+        if self._surfaces_dirty or (self.mode in ('snow', 'rain') and self._sync_counter % 15 == 0):
             surfaces = self._collect_surfaces()
             self._visible_keys = [surface[0] for surface in surfaces]
             self.simulation.set_surfaces(surfaces)
@@ -531,7 +661,7 @@ class WeatherLayer(QWidget):
         else:
             dt = max(0.001, min(0.1, now - self._last_tick))
         self._last_tick = now
-        if self.mode == 'snow':
+        if self.mode in ('snow', 'ambient', 'telemetry'):
             cursor = self.mapFromGlobal(QCursor.pos())
             cursor_position = (cursor.x(), cursor.y())
         else:
@@ -552,12 +682,17 @@ class WeatherLayer(QWidget):
         active = set(self._visible_keys)
         if self.mode == 'snow':
             self._paint_snow(painter, active)
-        else:
+        elif self.mode == 'rain':
             self._paint_rain(painter)
+        elif self.mode == 'ambient':
+            self._paint_ambient(painter)
+        elif self.mode == 'telemetry':
+            self._paint_telemetry(painter)
         painter.end()
 
     def _paint_snow(self, painter, active):
         painter.setPen(Qt.NoPen)
+        is_light = self._theme_mode == 'light'
         for key, layer in self.simulation.surface_layers.items():
             if key not in active or not any(layer['heights']):
                 continue
@@ -568,16 +703,20 @@ class WeatherLayer(QWidget):
                 for i, depth in enumerate(wavy)
             ]
             left = layer['x']
-            segment_width = layer['width'] / count
-            sample_count = max(count * 2, math.ceil(layer['width']))
+            width = layer['width']
+            radius = min(layer.get('radius', 0.0), width / 2, layer['height'] / 2)
+            taper = min(max(radius * 0.65, 6.0), width * 0.15)
+            segment_width = width / count
+            sample_count = max(count * 2, min(400, math.ceil(width)))
             path = QPainterPath()
             contour = QPainterPath()
             contour_open = False
             samples = []
             for sample in range(sample_count + 1):
-                x = left + layer['width'] * sample / sample_count
+                dx = width * sample / sample_count
+                x = left + dx
                 support_y = self.simulation.surface_y(layer, x)
-                position = (x - left) / segment_width - 0.5
+                position = dx / segment_width - 0.5
                 if position < 0:
                     depth = smooth[0] * max(0.0, position + 0.5) * 2
                 elif position > count - 1:
@@ -587,6 +726,11 @@ class WeatherLayer(QWidget):
                     fraction = position - index
                     next_index = min(count - 1, index + 1)
                     depth = smooth[index] * (1 - fraction) + smooth[next_index] * fraction
+                # Softly taper snow at rounded edges so drifts nestle cleanly onto corners.
+                edge_dist = min(dx, width - dx)
+                if taper > 0 and edge_dist < taper:
+                    edge_factor = math.sin(0.5 * math.pi * (edge_dist / taper))
+                    depth *= edge_factor
                 top_y = support_y - max(0.0, depth)
                 samples.append((x, top_y, support_y, depth))
             path.moveTo(samples[0][0], samples[0][2])
@@ -604,17 +748,24 @@ class WeatherLayer(QWidget):
                 path.lineTo(x, support_y)
             path.closeSubpath()
             painter.save()
-            painter.translate(0, 1.2)
-            painter.fillPath(path, QColor(27, 20, 39, 125))
+            painter.translate(0, 1.4)
+            painter.fillPath(path, QColor(15, 23, 42, 48) if is_light else QColor(8, 10, 14, 140))
             painter.restore()
             gradient_top = layer['y'] - max(smooth) - 1
-            gradient_bottom = layer['y'] + min(layer.get('radius', 0.0), layer['height'] / 2) + 1
+            gradient_bottom = layer['y'] + min(radius, layer['height'] / 2) + 1
             gradient = QLinearGradient(0, gradient_top, 0, gradient_bottom)
-            gradient.setColorAt(0.0, QColor(249, 252, 255, 244))
-            gradient.setColorAt(0.56, QColor(224, 235, 250, 238))
-            gradient.setColorAt(1.0, QColor(189, 207, 233, 230))
+            if is_light:
+                gradient.setColorAt(0.0, QColor(238, 246, 255, 242))
+                gradient.setColorAt(0.55, QColor(208, 226, 248, 238))
+                gradient.setColorAt(1.0, QColor(178, 205, 236, 228))
+                contour_pen = QPen(QColor(71, 85, 105, 125), 0.9)
+            else:
+                gradient.setColorAt(0.0, QColor(248, 252, 255, 242))
+                gradient.setColorAt(0.56, QColor(218, 232, 248, 234))
+                gradient.setColorAt(1.0, QColor(180, 200, 226, 220))
+                contour_pen = QPen(QColor(255, 255, 255, 185), 0.85)
             painter.fillPath(path, QBrush(gradient))
-            painter.setPen(QPen(QColor(255, 255, 255, 185), 0.8))
+            painter.setPen(contour_pen)
             painter.drawPath(contour)
             painter.setPen(Qt.NoPen)
         for particle in self.simulation.particles:
@@ -622,26 +773,38 @@ class WeatherLayer(QWidget):
                 alpha = particle['alpha']
                 radius = particle['radius']
                 painter.setPen(Qt.NoPen)
-                painter.setBrush(QColor(205, 222, 249, alpha // 3))
-                painter.drawEllipse(particle['x'] - radius * 1.8, particle['y'] - radius * 1.8,
-                                    radius * 3.6, radius * 3.6)
-                painter.setBrush(QColor(248, 251, 255, alpha))
-                painter.drawEllipse(particle['x'] - radius, particle['y'] - radius,
-                                    radius * 2, radius * 2)
+                halo = QColor(100, 116, 139, alpha // 3) if is_light else QColor(205, 222, 249, alpha // 3)
+                core = QColor(71, 85, 105, alpha) if is_light else QColor(248, 251, 255, alpha)
+                painter.setBrush(halo)
+                painter.drawEllipse(QRectF(particle['x'] - radius * 1.8, particle['y'] - radius * 1.8,
+                                           radius * 3.6, radius * 3.6))
+                painter.setBrush(core)
+                painter.drawEllipse(QRectF(particle['x'] - radius, particle['y'] - radius,
+                                           radius * 2, radius * 2))
                 continue
             if particle['kind'] != 'snow':
                 continue
-            color = QColor(245, 249, 255, particle['alpha'])
-            painter.setBrush(color)
-            painter.drawEllipse(particle['x'] - particle['radius'], particle['y'] - particle['radius'],
-                                particle['radius'] * 2, particle['radius'] * 2)
+            r = particle['radius']
+            alpha = particle['alpha']
+            if is_light:
+                if r >= 2.2:
+                    painter.setBrush(QColor(148, 163, 184, alpha // 3))
+                    painter.drawEllipse(QRectF(particle['x'] - r * 1.6, particle['y'] - r * 1.6, r * 3.2, r * 3.2))
+                painter.setBrush(QColor(71, 85, 105, int(alpha * 0.78)))
+            else:
+                if r >= 2.2:
+                    painter.setBrush(QColor(210, 228, 255, alpha // 4))
+                    painter.drawEllipse(QRectF(particle['x'] - r * 1.6, particle['y'] - r * 1.6, r * 3.2, r * 3.2))
+                painter.setBrush(QColor(245, 249, 255, alpha))
+            painter.drawEllipse(QRectF(particle['x'] - r, particle['y'] - r, r * 2, r * 2))
 
     def _paint_rain(self, painter):
+        is_light = self._theme_mode == 'light'
         rain_strokes = [QPainterPath(), QPainterPath(), QPainterPath()]
         splash_strokes = QPainterPath()
         for particle in self.simulation.particles:
             if particle['kind'] == 'rain':
-                length = min(16.0, particle['vy'] * 0.022)
+                length = min(18.0, particle['vy'] * 0.024)
                 slant = length * particle['vx'] / max(1.0, particle['vy'])
                 shade = 0 if particle['alpha'] < 150 else (1 if particle['alpha'] < 190 else 2)
                 rain_strokes[shade].moveTo(particle['x'] - slant, particle['y'] - length)
@@ -650,8 +813,95 @@ class WeatherLayer(QWidget):
                 splash_strokes.moveTo(particle['x'], particle['y'])
                 splash_strokes.lineTo(particle['x'] + particle['vx'] * 0.045,
                                       particle['y'] + particle['vy'] * 0.025)
-        for path, alpha in zip(rain_strokes, (115, 165, 215)):
-            painter.setPen(QPen(QColor(180, 212, 255, alpha), 1.25))
+        base = (71, 95, 130) if is_light else (186, 214, 252)
+        for path, alpha in zip(rain_strokes, (95, 145, 195)):
+            painter.setPen(QPen(QColor(base[0], base[1], base[2], alpha), 1.25))
             painter.drawPath(path)
-        painter.setPen(QPen(QColor(205, 227, 255, 160), 1.1))
+        sp_base = (51, 80, 118) if is_light else (210, 232, 255)
+        painter.setPen(QPen(QColor(sp_base[0], sp_base[1], sp_base[2], 155), 1.1))
         painter.drawPath(splash_strokes)
+
+    def _paint_ambient(self, painter):
+        """Subtle Ethereal Glass ambient aura & slow floating accent motes."""
+        is_light = self._theme_mode == 'light'
+        acc = self._accent_color
+        t = self.simulation._elapsed
+        w, h = float(max(1, self.width())), float(max(1, self.height()))
+
+        # Two very quiet, slow-breathing atmospheric light pools along edges (never muddy)
+        x1 = w * (0.58 + 0.08 * math.sin(t * 0.25))
+        y1 = h * (0.12 + 0.04 * math.cos(t * 0.19))
+        r1 = min(w, h) * 0.48
+        g1 = QRadialGradient(QPointF(x1, y1), r1)
+        peak1 = 18 if is_light else 24
+        g1.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), peak1))
+        g1.setColorAt(0.55, QColor(acc.red(), acc.green(), acc.blue(), peak1 // 3))
+        g1.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 0))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(g1)
+        painter.drawEllipse(QRectF(x1 - r1, y1 - r1, r1 * 2, r1 * 2))
+
+        x2 = w * (0.28 + 0.06 * math.cos(t * 0.21))
+        y2 = h * (0.86 + 0.04 * math.sin(t * 0.17))
+        r2 = min(w, h) * 0.36
+        g2 = QRadialGradient(QPointF(x2, y2), r2)
+        peak2 = 12 if is_light else 16
+        g2.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), peak2))
+        g2.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 0))
+        painter.setBrush(g2)
+        painter.drawEllipse(QRectF(x2 - r2, y2 - r2, r2 * 2, r2 * 2))
+
+        # Crisp micro-motes
+        for p in self.simulation.particles:
+            if p['kind'] != 'mote':
+                continue
+            twinkle = 0.65 + 0.35 * math.sin(t * 1.6 + p['phase'])
+            alpha = int(p['alpha'] * twinkle * (0.85 if is_light else 1.0))
+            r = p['radius']
+            painter.setBrush(QColor(acc.red(), acc.green(), acc.blue(), alpha // 3))
+            painter.drawEllipse(QRectF(p['x'] - r * 2.2, p['y'] - r * 2.2, r * 4.4, r * 4.4))
+            core = QColor(acc.red(), acc.green(), acc.blue(), alpha) if is_light else QColor(
+                min(255, acc.red() + 70), min(255, acc.green() + 70), min(255, acc.blue() + 70), alpha
+            )
+            painter.setBrush(core)
+            painter.drawEllipse(QRectF(p['x'] - r * 0.6, p['y'] - r * 0.6, r * 1.2, r * 1.2))
+
+    def _paint_telemetry(self, painter):
+        """Quiet instrument telemetry constellation & mono micro-glyphs."""
+        is_light = self._theme_mode == 'light'
+        acc = self._accent_color
+        nodes = [p for p in self.simulation.particles if p['kind'] == 'node']
+        base_rgb = (71, 85, 105) if is_light else (161, 161, 170)
+
+        # Hairline constellation links between close nodes
+        max_dist = 135.0
+        for i, a in enumerate(nodes):
+            for b in nodes[i + 1:]:
+                dist = math.hypot(a['x'] - b['x'], a['y'] - b['y'])
+                if dist < max_dist:
+                    fade = 1.0 - dist / max_dist
+                    boost = max(a['glow'], b['glow'])
+                    if boost > 0.15:
+                        col = QColor(acc.red(), acc.green(), acc.blue(), int((26 + 75 * boost) * fade))
+                    else:
+                        col = QColor(base_rgb[0], base_rgb[1], base_rgb[2], int(26 * fade))
+                    painter.setPen(QPen(col, 0.85))
+                    painter.drawLine(QPointF(a['x'], a['y']), QPointF(b['x'], b['y']))
+
+        # Nodes & subtle monospace telemetry glyphs
+        painter.setFont(self._telemetry_font)
+        for p in nodes:
+            glow = p['glow']
+            if glow > 0.12:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(acc.red(), acc.green(), acc.blue(), int(42 * glow)))
+                painter.drawEllipse(QRectF(p['x'] - 8, p['y'] - 8, 16, 16))
+                col = QColor(acc.red(), acc.green(), acc.blue(), int(110 + 135 * glow))
+            else:
+                col = QColor(base_rgb[0], base_rgb[1], base_rgb[2], 78 if is_light else 88)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(col)
+            r = p['radius'] * (1.0 + 0.35 * glow)
+            painter.drawEllipse(QRectF(p['x'] - r, p['y'] - r, r * 2, r * 2))
+            painter.setPen(col)
+            painter.drawText(QPointF(p['x'] + 6.0, p['y'] + 3.0), p['glyph'])

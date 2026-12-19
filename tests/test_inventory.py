@@ -1,12 +1,15 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from zapret_hub.app_inventory import installed_apps, executable
 class InventoryTests(unittest.TestCase):
+ @unittest.skipIf(sys.platform == 'win32', 'POSIX shell wrapper test')
  def test_no_execution(self):
   with tempfile.TemporaryDirectory() as d:
    marker=Path(d)/'executed';script=Path(d)/'launcher';script.write_text('#!/bin/sh\ntouch '+str(marker)+'\n');script.chmod(0o755)
    self.assertIsNone(executable(str(script)));self.assertFalse(marker.exists())
+ @unittest.skipIf(sys.platform == 'win32', 'POSIX .desktop/usr/bin test')
  def test_hidden_user_override_and_names(self):
   with tempfile.TemporaryDirectory() as d:
    user=Path(d)/'user';system=Path(d)/'system';user.mkdir();system.mkdir()
@@ -14,6 +17,7 @@ class InventoryTests(unittest.TestCase):
    (system/'test.desktop').write_text(base);(user/'test.desktop').write_text(base+'Hidden=true\n')
    self.assertEqual(installed_apps([user,system]),[])
    (user/'test.desktop').write_text(base+'Name[ru]=Приложение\n');apps=installed_apps([user,system]);self.assertEqual(len(apps),1);self.assertEqual(apps[0]['name'],'Приложение')
+ @unittest.skipIf(sys.platform == 'win32', 'POSIX shell wrapper test')
  def test_wrapper_is_resolved_without_running(self):
   with tempfile.TemporaryDirectory() as d:
    s=Path(d)/'wrapper';s.write_text('#!/bin/sh\nflags="test"\nexec /usr/bin/true "$@"\n');s.chmod(0o755)

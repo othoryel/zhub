@@ -13,9 +13,18 @@ PASSWORD_MIN_LENGTH=12
 
 
 def snapshot_settings(state):
-    keys=('profiles','rules','default_route','services','auto','auto_strategy','favorites','favorite_services','notifications','simple_mode')
-    payload={key:state.get(key,True) if key=='auto_strategy' else state.get(key) for key in keys}
-    payload['schema']=1
+    keys = (
+        'profiles', 'rules', 'default_route', 'services', 'auto', 'auto_strategy',
+        'favorites', 'favorite_services', 'notifications', 'simple_mode',
+        'check_interval_minutes', 'custom_domains',
+    )
+    defaults = {'auto_strategy': True, 'check_interval_minutes': 60, 'custom_domains': []}
+    payload = {key: state.get(key, defaults[key]) if key in defaults else state.get(key) for key in keys}
+    if payload['check_interval_minutes'] is None:
+        payload['check_interval_minutes'] = 60
+    if payload['custom_domains'] is None:
+        payload['custom_domains'] = []
+    payload['schema'] = 1
     return payload
 
 

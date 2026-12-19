@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BOOTSTRAP = ROOT / 'install-one-command.sh'
 
 
+@unittest.skipIf(sys.platform == 'win32', 'Linux bash bootstrap installer test')
 class BootstrapInstallerTests(unittest.TestCase):
     def test_bootstrap_fetches_archive_and_runs_installer(self):
         with tempfile.TemporaryDirectory(prefix='zhub-bootstrap-test-') as temporary:

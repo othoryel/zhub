@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +10,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 INSTALLER = PROJECT / "scripts" / "ensure-zapret-service.sh"
 
 
+@unittest.skipIf(sys.platform == 'win32', 'Linux bash/systemd installer test')
 class ZapretInstallerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

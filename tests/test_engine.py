@@ -83,6 +83,28 @@ class EngineTests(unittest.TestCase):
  def test_manual_broken_strategy_not_applied(self):
   h=self.fake({'old':result((False,True)),'bad':result((False,True),10)})
   h.failover('bad');self.assertEqual(h.active,'old')
+ def test_fail_fast_pruning_skips_second_round_and_records_rating(self):
+  calls={'bad':0}
+  def bad(h):
+   calls['bad']+=1
+   return result((False,False),20)
+  h=self.fake({'old':result((False,True)),'bad':bad})
+  h.failover()
+  self.assertEqual(calls['bad'],1)
+  self.assertIn('bad',h.state['ratings'])
+  self.assertFalse(h.state['ratings']['bad']['ok'])
+  self.assertTrue(h.state['ratings']['bad'].get('pruned'))
+ def test_candidate_ordering_prefers_favorites_then_fastest_working(self):
+  h=self.fake({'old':result((False,True)),'slow':result(ms=300),'fast':result(ms=30),'fav':result(ms=100)})
+  h.state['favorites']=['fav']
+  h.state['ratings']={'slow':{'ok':True,'ms':300},'fast':{'ok':True,'ms':30}}
+  h.failover()
+  self.assertEqual(h.applied[:3],['fav','fast','slow'])
+ def test_quick_mode_stops_on_first_confirmed_healthy(self):
+  h=self.fake({'old':result((False,False)),'first':result(ms=120),'second':result(ms=20)})
+  h.failover(quick=True)
+  self.assertEqual(h.applied,['first'])
+  self.assertEqual(h.state['strategy'],'first')
 
 class ScheduleTests(unittest.TestCase):
  def hub(self):

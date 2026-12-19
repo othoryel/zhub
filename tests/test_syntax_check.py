@@ -39,13 +39,13 @@ class PythonSyntaxCheckTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
 
     def test_updater_uses_the_nonwriting_syntax_checker(self):
-        updater = (ROOT / 'update.sh').read_text()
+        updater = (ROOT / 'update.sh').read_text(encoding='utf-8')
 
         self.assertIn('python3 scripts/check-python-syntax.py zapret_hub', updater)
         self.assertNotIn('python3 -m compileall', updater)
-        self.assertIn("get('api_version')==7", updater)
+        self.assertIn("get('api_version', 0)>=8", updater)
         self.assertIn('iputils', updater)
-        installer = (ROOT / 'install.sh').read_text()
+        installer = (ROOT / 'install.sh').read_text(encoding='utf-8')
         self.assertIn('iputils', installer)
 
 

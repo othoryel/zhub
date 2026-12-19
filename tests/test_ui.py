@@ -1,7 +1,10 @@
 import os
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
+from PySide6.QtCore import QCoreApplication, QEvent, QSettings
 from PySide6.QtWidgets import QApplication
 from zapret_hub import app as ui
 
@@ -15,12 +18,19 @@ class UITests(unittest.TestCase):
  @classmethod
  def setUpClass(cls):cls.qt=QApplication.instance() or QApplication([]);cls.qt.setStyleSheet(ui.STYLE)
  def setUp(self):
-  self.p1=patch.object(ui,'rpc',return_value=dict(STATE));self.p2=patch.object(ui,'installed_apps',return_value=APPS);self.p1.start();self.p2.start()
+  self._tmp_settings=tempfile.TemporaryDirectory()
+  self._qsettings=QSettings(str(Path(self._tmp_settings.name)/'zhub.ini'),QSettings.IniFormat)
+  self._qsettings.clear();self._qsettings.sync()
+  self.p0=patch.object(ui,'QSettings',return_value=self._qsettings)
+  self.p1=patch.object(ui,'rpc',return_value=dict(STATE));self.p2=patch.object(ui,'installed_apps',return_value=APPS);self.p0.start();self.p1.start();self.p2.start()
   self.w=ui.Window();self.w.timer.stop()
   for t in list(self.w.tasks):t.wait()
   self.qt.processEvents();self.w.render(dict(STATE));self.requests=[];self.w.call=lambda op,**kw:self.requests.append((op,kw))
  def tearDown(self):
-  self.w.tray.hide();self.w.hide();self.w.deleteLater();self.qt.processEvents();self.p1.stop();self.p2.stop()
+  self.w.timer.stop();self.w.power._animation_timer.stop();self.w.weather_layer.timer.stop()
+  self.w.tray.hide();self.w.hide();self.w.deleteLater()
+  QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete);self.qt.processEvents()
+  self.p2.stop();self.p1.stop();self.p0.stop();self._tmp_settings.cleanup()
  def test_power_animation_runs_continuously(self):
   self.assertTrue(self.w.power._animation_timer.isActive());self.assertLessEqual(self.w.power._animation_timer.interval(),50)
  def test_application_identity_matches_the_desktop_launcher(self):
@@ -34,7 +44,7 @@ class UITests(unittest.TestCase):
   from pathlib import Path
   root=Path(__file__).resolve().parents[1]
   for installer in ('install.sh','update.sh'):
-   desktop_source=(root/installer).read_text()
+   desktop_source=(root/installer).read_text(encoding='utf-8')
    self.assertIn('Icon=/opt/zapret-hub/assets/zhub.svg',desktop_source)
    self.assertIn('StartupWMClass=zhub',desktop_source)
  def test_refresh_coalesces_overlapping_status_requests(self):
@@ -114,7 +124,8 @@ class UITests(unittest.TestCase):
     self.w.export_backup()
     for task in list(self.w.tasks):task.wait()
     self.qt.processEvents()
-   self.assertTrue(path.is_file());self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o600)
+   self.assertTrue(path.is_file())
+   if os.name!='nt':self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o600)
    blob=path.read_bytes();self.assertNotIn(b'private-value',blob);self.assertEqual(decrypt_backup(blob,password),plain)
  def test_installed_apps_no_manual_process_input(self):
   self.assertFalse(hasattr(self.w,'proc'));self.assertEqual(self.w.apps_table.item(0,0).text(),'Zen Browser')

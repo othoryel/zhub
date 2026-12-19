@@ -11,9 +11,10 @@ import shlex
 import uuid
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs, unquote
+from .platform_compat import assets_dir, custom_strategies_dir, is_abs_process_path
 
 ROOT = Path(__file__).resolve().parent.parent
-ASSETS = ROOT / 'assets'
+ASSETS = assets_dir()
 MAX_PROFILES = 1000
 
 
@@ -39,7 +40,7 @@ def domains(text):
 
 @lru_cache(maxsize=1)
 def catalog():
-    directory = ASSETS / 'imported/zapret.cfgs/lists'
+    directory = assets_dir() / 'imported/zapret.cfgs/lists'
     result = []
     titles = {'youtube': 'YouTube', 'discord': 'Discord', 'steam': 'Steam', 'google': 'Google',
               'github': 'GitHub', 'reddit': 'Reddit', 'spotify': 'Spotify', 'twitch': 'Twitch'}
@@ -53,7 +54,7 @@ def catalog():
     }
     for path in sorted(directory.glob('list-*.txt')):
         key = path.stem.removeprefix('list-')
-        hosts = domains(path.read_text(errors='replace'))
+        hosts = domains(path.read_text(encoding='utf-8', errors='replace'))
         result.append({'id': key, 'name': titles.get(key, key.replace('-', ' ').title()),
                        'domains': hosts, 'checks': checks.get(key, ['https://' + h + '/' for h in hosts[:2]]),
                        'source': 'Установленный zapret', 'monitor': key in {'youtube', 'discord', 'steam'}})
@@ -66,13 +67,29 @@ def catalog():
 
 
 @lru_cache(maxsize=1)
-def strategies():
-    base = ASSETS / 'imported'
+def _builtin_strategies():
+    base = assets_dir() / 'imported'
     files = [base / 'config'] + sorted((base / 'zapret.cfgs/configurations').iterdir())
     files += sorted(base.glob('config.bak.*'))
-    return [{'id': hashlib.sha256(p.read_bytes()).hexdigest()[:16],
-             'name': 'Текущая конфигурация' if p.name == 'config' else p.name,
-             'path': str(p), 'original': p.name == 'config'} for p in files if p.is_file()]
+    return tuple({'id': hashlib.sha256(p.read_bytes()).hexdigest()[:16],
+                  'name': 'Текущая конфигурация' if p.name == 'config' else p.name,
+                  'path': str(p), 'original': p.name == 'config', 'custom': False} for p in files if p.is_file())
+
+
+def strategies(custom_dir: Path | None = None):
+    items = [dict(entry) for entry in _builtin_strategies()]
+    seen_ids = {entry['id'] for entry in items}
+    target_dir = Path(custom_dir) if custom_dir is not None else custom_strategies_dir()
+    if target_dir.is_dir():
+        for path in sorted(target_dir.glob('*.config')):
+            if not path.is_file() or path.is_symlink():
+                continue
+            sid = 'custom-' + path.stem
+            if sid in seen_ids:
+                continue
+            seen_ids.add(sid)
+            items.append({'id': sid, 'name': path.stem, 'path': str(path), 'original': False, 'custom': True})
+    return items
 
 
 def prepare_strategy(text, live_config):
@@ -255,21 +272,25 @@ def import_profiles(text, name='VPN'):
 
 def singbox_config(profile, rules, interface, default_route='vpn'):
     if default_route not in {'vpn','direct'}:raise ValueError('Invalid default route')
-    direct = {'type': 'direct', 'tag': 'direct', 'bind_interface': interface}
+    direct = {'type': 'direct', 'tag': 'direct'}
+    if interface:
+        direct['bind_interface'] = interface
     route_rules = [{'inbound':['hub-check'],'action':'route','outbound':'vpn'}, {'action': 'sniff'}, {'protocol': 'dns', 'action': 'hijack-dns'},
                    {'ip_is_private': True, 'action': 'route', 'outbound': 'direct'}]
     for rule in rules:
         if rule['route'] not in {'vpn', 'direct'}: raise ValueError('Некорректный маршрут приложения')
-        key = 'process_path' if rule['process'].startswith('/') else 'process_name'
+        key = 'process_path' if is_abs_process_path(rule['process']) else 'process_name'
         route_rules.append({key: [rule['process']], 'action': 'route', 'outbound': rule['route']})
+    route = {'rules': route_rules, 'final': default_route, 'default_domain_resolver': 'bootstrap'}
+    if interface:
+        route['default_interface'] = interface
     c = {'log': {'level': 'warn', 'timestamp': True},
          'dns': {'servers': [{'type': 'udp', 'tag': 'dns', 'server': '1.1.1.1', 'detour': 'vpn'}], 'final': 'dns'},
          'inbounds': [{'type':'mixed','tag':'hub-check','listen':'127.0.0.1','listen_port':19876}, {'type': 'tun', 'tag': 'tun', 'interface_name': 'zh-tun',
                        'address': ['172.29.209.1/30', 'fd77:7a68:7562::1/126'],
                        'auto_route': True, 'strict_route': True}],
          'outbounds': [direct],
-         'route': {'rules': route_rules, 'final': default_route, 'default_interface': interface,
-                   'default_domain_resolver': 'bootstrap'},
+         'route': route,
          }
     c['dns']['servers'].append({'type': 'udp', 'tag': 'bootstrap', 'server': '1.1.1.1', 'detour': 'direct'})
     if profile['kind'] == 'wireguard':

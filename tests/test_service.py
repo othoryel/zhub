@@ -1,16 +1,33 @@
+import base64
 import json
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import call,patch
 from types import SimpleNamespace
-from zapret_hub import service
+from zapret_hub import platform_compat, service
 from zapret_hub.backup import encrypt_backup, snapshot_settings
+from zapret_hub.zapret_config import ZapretConfig, ZapretRule
+
+
 class ServiceTests(unittest.TestCase):
+ def setUp(self):
+  self._platform_patches=[
+   patch.object(service,'IS_WINDOWS',False),
+   patch.object(service,'IS_LINUX',True),
+   patch.object(service,'PLATFORM_NAME','linux'),
+   patch.object(platform_compat,'IS_WINDOWS',False),
+   patch.object(platform_compat,'IS_LINUX',True),
+  ]
+  for item in self._platform_patches:
+   item.start()
+  self.addCleanup(lambda:[item.stop() for item in reversed(self._platform_patches)])
+
  def hub(self):
   h=object.__new__(service.Hub);h.lock=threading.Lock();h.busy='';h.processes=[]
-  h.state={'mode':'zapret','strategy':'old','services':['google'],'ratings':{},'history':[],'favorites':[],'favorite_services':[],'notifications':True,'simple_mode':True,'auto':True,'auto_strategy':True,'rules':[],'profiles':[]}
+  h.state={'mode':'zapret','strategy':'old','services':['google'],'ratings':{},'history':[],'favorites':[],'favorite_services':[],'notifications':True,'simple_mode':True,'auto':True,'auto_strategy':True,'check_interval_minutes':60,'custom_domains':[],'rules':[],'profiles':[]}
   h.cancel=threading.Event();h.shutdown=threading.Event();h.zapret_running=lambda:True;h.transactions=[];h.logs=[]
   h.save=lambda:None;h.log=lambda message,comparison=None:h.logs.append((message,comparison));h.interface=lambda:'eth0'
   h.write_transaction=lambda tx:h.transactions.append(tx);h.clear_transaction=lambda:None;return h
@@ -130,7 +147,7 @@ class ServiceTests(unittest.TestCase):
  def test_backup_import_restores_settings_and_profiles_without_runtime_mode(self):
   h=self.hub();h.state.update(mode='off',services=['google'],profiles=[]);h.status=lambda:{'api_version':service.API_VERSION}
   hostlist_updates=[];h.update_hosts=lambda:hostlist_updates.append(list(h.state['services']))
-  payload=snapshot_settings({'profiles':[{'id':'b'*32,'name':'Restored','kind':'vless','outbound':{'type':'vless','uuid':'secret'}}],
+  payload=snapshot_settings({'profiles':[{'id':'b'*32,'name':'Restored','kind':'vless','outbound':{'type':'vless','server':'example.com','server_port':443,'uuid':'secret'}}],
    'rules':[{'process':'browser','route':'direct'}],'default_route':'direct','services':['youtube'],'auto':False,'auto_strategy':False,
    'favorites':[],'favorite_services':['youtube'],'notifications':False,'simple_mode':False})
   import base64
@@ -269,3 +286,184 @@ class ServiceTests(unittest.TestCase):
    self.assertTrue(backup.exists());self.assertEqual(h.transactions[-1],{'config':'current config','strategy':'new'})
  def test_zapret_control_rejects_unknown_action(self):
   with self.assertRaises(ValueError):service.control_zapret('reload')
+
+ def test_api_version_8_and_status_fields(self):
+  self.assertEqual(service.API_VERSION,8)
+  with tempfile.TemporaryDirectory() as temp:
+   data=Path(temp)
+   state={'mode':'zapret','profiles':[],'favorites':[],'simple_mode':True,'history':[],'services':['google'],'check_interval_minutes':30,'custom_domains':['example.org']}
+   (data/'state.json').write_text(json.dumps(state),encoding='utf-8')
+   h=self.hub();h.state=state
+   with patch.object(service,'DATA',data),patch.object(service.subprocess,'run',return_value=SimpleNamespace(returncode=0)):
+    reply=h.status()
+  self.assertEqual(reply['api_version'],8)
+  self.assertEqual(reply['platform'],'linux')
+  self.assertEqual(reply['capabilities'],{'zapret':True,'vpn':True})
+  self.assertEqual(reply['check_interval_minutes'],30)
+  self.assertEqual(reply['custom_domains'],['example.org'])
+  self.assertIsNone(reply['winws_info'])
+
+ def test_settings_interval_validation_recompute_and_rollback(self):
+  h=self.hub();h.state.update(auto=False,check_interval_minutes=60,next_check=1.0,services=['google'])
+  h.status=lambda:{'api_version':service.API_VERSION}
+  fake_catalog=[{'id':'google','checks':['https://google.test'],'domains':[]},{'id':'reddit','checks':['https://reddit.test'],'domains':[]}]
+  with patch.object(service,'catalog',return_value=fake_catalog),patch.object(h,'update_hosts') as update_hosts:
+   for bad in (True,False,4,1441,60.0,'60',None):
+    with self.assertRaises(ValueError):
+     h.action({'op':'settings','services':['google'],'auto':True,'check_interval_minutes':bad})
+   before=time.time()
+   h.action({'op':'settings','services':['google'],'auto':True,'check_interval_minutes':15})
+   self.assertEqual(h.state['check_interval_minutes'],15)
+   self.assertGreaterEqual(h.state['next_check'],before+15*60-2)
+   prev_next=h.state['next_check']
+   update_hosts.side_effect=RuntimeError('hosts write failed')
+   with self.assertRaisesRegex(RuntimeError,'hosts write failed'):
+    h.action({'op':'settings','services':['google','reddit'],'auto':True,'check_interval_minutes':45})
+   self.assertEqual(h.state['check_interval_minutes'],15)
+   self.assertEqual(h.state['next_check'],prev_next)
+
+ def test_tick_uses_check_interval_minutes(self):
+  h=self.hub();h.state.update(auto=True,auto_strategy=False,mode='zapret',check_interval_minutes=15,next_check=100.0)
+  called=[]
+  h.action=lambda req:called.append(req)
+  now=time.time()
+  h.state['next_check']=now-1
+  h.tick(now=now)
+  self.assertEqual(called,[{'op':'check'}])
+  self.assertGreaterEqual(h.state['next_check'],now+900)
+  self.assertLess(h.state['next_check'],now+1800)
+
+ def test_failover_op_forwards_quick_flag(self):
+  h=self.hub();h.status=lambda:{'api_version':service.API_VERSION}
+  with patch.object(h,'failover') as failover:
+   h.action({'op':'failover','id':'strat-1','force':True,'quick':True})
+  failover.assert_called_once_with('strat-1',True,quick=True)
+
+ def test_check_uses_vpn_proxy_with_none_interface(self):
+  h=self.hub();h.state.update(services=['google'],mode='vpn')
+  fake_catalog=[{'id':'google','checks':['https://www.google.com/generate_204']}]
+  with patch.object(service,'catalog',return_value=fake_catalog),patch.object(service,'probe',return_value={'url':'https://www.google.com/generate_204','ok':True,'ms':20}) as probe_mock:
+   h.check()
+  probe_mock.assert_called_once_with('https://www.google.com/generate_204',None,proxy='socks5h://127.0.0.1:19876')
+
+ def test_control_available_probes_three_urls_in_parallel_via_service_probe(self):
+  h=self.hub();seen=[];lock=threading.Lock()
+  def fake_probe(url,interface):
+   with lock:seen.append((url,interface))
+   return {'url':url,'ok':url.endswith('cdn-cgi/trace'),'ms':10}
+  with patch.object(service,'probe',side_effect=fake_probe):
+   self.assertTrue(h.control_available())
+  self.assertEqual({u for u,_ in seen},{'https://ya.ru/','https://www.wikipedia.org/','https://www.cloudflare.com/cdn-cgi/trace'})
+  self.assertTrue(all(iface=='eth0' for _,iface in seen))
+
+ def test_update_hosts_merges_custom_domains(self):
+  with tempfile.TemporaryDirectory() as temp:
+   root=Path(temp);data=root/'data';data.mkdir();hostlist=root/'zapret-hosts-user.txt'
+   hostlist.write_text('initial.example\n',encoding='utf-8')
+   h=self.hub();h.state.update(mode='off',services=['google'],custom_domains=['Custom.EXAMPLE','second.test'])
+   h._hostlist_path=lambda:hostlist
+   fake_catalog=[{'id':'google','domains':['google.com']}]
+   with patch.object(service,'DATA',data),patch.object(service,'catalog',return_value=fake_catalog):
+    h.update_hosts()
+   text=hostlist.read_text(encoding='utf-8')
+   self.assertIn('initial.example',text)
+   self.assertIn('google.com',text)
+   self.assertIn('custom.example',text)
+   self.assertIn('second.test',text)
+
+ def test_backup_validation_v8_fields_filtering_and_security(self):
+  with tempfile.TemporaryDirectory() as temp:
+   data=Path(temp);cdir=data/'custom_strategies';cdir.mkdir()
+   (cdir/'mine.config').write_text("FWTYPE=nftables\nNFQWS_OPT=''\n",encoding='utf-8')
+   base={'schema':1,'profiles':[],'rules':[],'default_route':'vpn','services':['google'],'auto':True,
+         'favorites':['custom-mine','missing-strategy-id'],'favorite_services':[],'notifications':True,'simple_mode':True,
+         'check_interval_minutes':20,'custom_domains':['MySite.Example','mysite.example']}
+   with patch.object(service,'DATA',data):
+    cleaned=service.validate_backup_payload(base)
+    self.assertEqual(cleaned['favorites'],['custom-mine'])
+    self.assertEqual(cleaned['check_interval_minutes'],20)
+    self.assertEqual(cleaned['custom_domains'],['mysite.example'])
+    for bad_interval in (True,4,1441,'20'):
+     with self.assertRaises(ValueError):
+      service.validate_backup_payload(dict(base,check_interval_minutes=bad_interval))
+    with self.assertRaises(ValueError):
+     service.validate_backup_payload(dict(base,custom_domains=['bad;domain']))
+    insecure_tls={'id':'1'*32,'name':'Bad','kind':'vless','outbound':{'type':'vless','server':'example.com','server_port':443,'tls':{'enabled':True,'insecure':True}}}
+    with self.assertRaisesRegex(ValueError,'insecure'):
+     service.validate_backup_payload(dict(base,profiles=[insecure_tls]))
+    bad_port={'id':'2'*32,'name':'BadPort','kind':'vless','outbound':{'type':'vless','server':'example.com','server_port':70000}}
+    with self.assertRaisesRegex(ValueError,'Порт'):
+     service.validate_backup_payload(dict(base,profiles=[bad_port]))
+
+ def test_backup_import_recomputes_next_check(self):
+  h=self.hub();h.state.update(mode='off',services=['google'],profiles=[],next_check=1.0);h.status=lambda:{'api_version':service.API_VERSION}
+  payload=snapshot_settings({'profiles':[],'rules':[],'default_route':'vpn','services':['google'],'auto':True,'auto_strategy':True,
+   'favorites':[],'favorite_services':[],'notifications':True,'simple_mode':True,'check_interval_minutes':25,'custom_domains':['app.example']})
+  encoded=base64.b64encode(encrypt_backup(payload,'a-very-long-backup-password')).decode('ascii')
+  before=time.time()
+  with patch.object(h,'update_hosts') as update_hosts:
+   h.action({'op':'backup_import','encrypted':encoded,'passphrase':'a-very-long-backup-password'})
+  update_hosts.assert_called_once()
+  self.assertEqual(h.state['check_interval_minutes'],25)
+  self.assertEqual(h.state['custom_domains'],['app.example'])
+  self.assertGreaterEqual(h.state['next_check'],before+25*60-2)
+
+ def test_zapret_config_get_save_rollback_and_custom_strategies(self):
+  with tempfile.TemporaryDirectory() as temp:
+   root=Path(temp);data=root/'data';data.mkdir()
+   cfg_path=root/'config';hostlist=root/'zapret-hosts-user.txt';exclude=root/'zapret-hosts-user-exclude.txt'
+   cfg_path.write_text("FWTYPE=nftables\nMODE_FILTER=autohostlist\nNFQWS_OPT='--filter-tcp=443 --dpi-desync=multisplit'\n",encoding='utf-8')
+   hostlist.write_text('seed.example\n',encoding='utf-8')
+   exclude.write_text('local.example\n',encoding='utf-8')
+   h=self.hub();h.config_path=cfg_path
+   h._hostlist_path=lambda:hostlist;h._exclude_path=lambda:exclude
+   h.status=lambda:{'api_version':service.API_VERSION,'strategies':h.strategy_items(),'favorites':h.state['favorites']}
+   sample=ZapretConfig(rules=[ZapretRule(protocol='tcp',ports='80,443',dpi_desync='fake,multisplit',fake_tls='tls_clienthello_www_google_com.bin',fooling='badseq')])
+   with patch.object(service,'DATA',data),patch.object(service,'run') as run_mock:
+    # Read-only zapret_config_get works even while lock is held.
+    h.lock.acquire()
+    try:
+     info=h.action({'op':'zapret_config_get'})
+    finally:
+     h.lock.release()
+    self.assertIn('linux_preview',info);self.assertIn('windows_preview',info)
+    self.assertEqual(info['exclude_domains'],['local.example'])
+    self.assertEqual(info['platform'],'linux')
+    # Save valid config + custom/exclude domains.
+    h.action({'op':'zapret_config_save','config':sample.to_dict(),'custom_domains':['Extra.Example'],'exclude_domains':['skip.example'],'apply':True})
+    self.assertIn('fake,multisplit',cfg_path.read_text(encoding='utf-8'))
+    self.assertIn('extra.example',hostlist.read_text(encoding='utf-8'))
+    self.assertEqual(exclude.read_text(encoding='utf-8'),'skip.example\n')
+    self.assertTrue(h.state['undo_snapshot'])
+    # Restart failure triggers rollback of config, custom domains, hostlist, exclude list, and undo.
+    prev_cfg=cfg_path.read_text(encoding='utf-8');prev_undo=h.state['undo_snapshot']
+    run_mock.side_effect=RuntimeError('restart boom')
+    bad_save=ZapretConfig(rules=[ZapretRule(protocol='tcp',ports='443',dpi_desync='disorder2')])
+    with self.assertRaisesRegex(RuntimeError,'restart boom'):
+     h.action({'op':'zapret_config_save','config':bad_save.to_dict(),'custom_domains':['rollback.example'],'exclude_domains':['other.example'],'apply':True})
+    self.assertEqual(cfg_path.read_text(encoding='utf-8'),prev_cfg)
+    self.assertEqual(h.state['custom_domains'],['extra.example'])
+    self.assertEqual(exclude.read_text(encoding='utf-8'),'skip.example\n')
+    self.assertEqual(h.state['undo_snapshot'],prev_undo)
+    run_mock.side_effect=None
+    # Custom strategy save, favorite, get by strategy_id, and safe delete.
+    saved=h.action({'op':'zapret_strategy_save','name':'My Fast Preset','config':sample.to_dict()})
+    sid='custom-my-fast-preset'
+    self.assertIn(sid,[s['id'] for s in saved['strategies']])
+    loaded=h.action({'op':'zapret_config_get','strategy_id':sid})
+    self.assertEqual(loaded['config']['rules'][0]['dpi_desync'],'fake,multisplit')
+    h.action({'op':'preferences','favorites':[sid],'simple_mode':False})
+    self.assertEqual(h.state['favorites'],[sid])
+    h.state['ratings'][sid]={'ok':True,'ms':10}
+    with self.assertRaisesRegex(ValueError,'пользовательские'):
+     h.action({'op':'zapret_strategy_delete','id':service.strategies()[0]['id']})
+    with self.assertRaises(ValueError):
+     h.action({'op':'zapret_strategy_delete','id':'custom-../escape'})
+    h.state['strategy']=sid
+    with self.assertRaisesRegex(ValueError,'активную'):
+     h.action({'op':'zapret_strategy_delete','id':sid})
+    h.state['strategy']='old'
+    h.action({'op':'zapret_strategy_delete','id':sid})
+    self.assertNotIn(sid,h.state['favorites'])
+    self.assertNotIn(sid,h.state['ratings'])
+    self.assertFalse((data/'custom_strategies'/'my-fast-preset.config').exists())

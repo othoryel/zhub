@@ -6,7 +6,7 @@ owner="${SUDO_UID:-}"
 if [[ -z "$owner" || "$owner" == 0 ]]; then echo 'Запусти ./install.sh от обычного пользователя'; exit 1; fi
 command -v pacman >/dev/null || { echo 'Этот установщик для Arch Linux'; exit 1; }
 if [[ -f /etc/zapret-hub-owner ]]; then exec bash "$PWD/update.sh"; fi
-pacman -S --needed python pyside6 sing-box openvpn curl nftables python-cryptography yt-dlp iputils
+pacman -S --needed python pyside6 qt6-svg qt6-wayland sing-box openvpn curl nftables python-cryptography yt-dlp iputils
 "$PWD/scripts/ensure-zapret-service.sh"
 install -d -m 755 /opt/zapret-hub
 cp -r zapret_hub assets /opt/zapret-hub/
@@ -47,7 +47,7 @@ cat > /usr/share/applications/zapret-hub.desktop <<'DESKTOP'
 [Desktop Entry]
 Type=Application
 Name=zhub
-Comment=Purple network and VPN controller
+Comment=Network and VPN controller
 Exec=/usr/local/bin/zapret-hub
 Icon=/opt/zapret-hub/assets/zhub.svg
 Categories=Network;

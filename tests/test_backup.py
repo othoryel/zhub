@@ -1,5 +1,5 @@
 import unittest
-from zapret_hub.backup import decrypt_backup, encrypt_backup
+from zapret_hub.backup import decrypt_backup, encrypt_backup, snapshot_settings
 
 
 class BackupTests(unittest.TestCase):
@@ -26,3 +26,12 @@ class BackupTests(unittest.TestCase):
    decrypt_backup(blob,'another-long-test-passphrase')
   with self.assertRaisesRegex(ValueError,'Формат'):
    decrypt_backup(b'not a backup','a-long-test-passphrase')
+
+ def test_snapshot_settings_includes_interval_and_custom_domains_defaults(self):
+  snap=snapshot_settings({'profiles':[],'rules':[],'default_route':'vpn','services':['youtube']})
+  self.assertEqual(snap['check_interval_minutes'],60)
+  self.assertEqual(snap['custom_domains'],[])
+  self.assertTrue(snap['auto_strategy'])
+  snap2=snapshot_settings({'check_interval_minutes':30,'custom_domains':['example.com']})
+  self.assertEqual(snap2['check_interval_minutes'],30)
+  self.assertEqual(snap2['custom_domains'],['example.com'])
