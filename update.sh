@@ -17,7 +17,7 @@ if Path('/run/zapret-hub/control.sock').exists():
   if d.get('mode')=='vpn':raise SystemExit('Сначала отключи VPN в Hub. Затем повтори обновление.')
 PY
 "$PWD/scripts/ensure-zapret-service.sh" --no-start
-python3 -m compileall -q zapret_hub
+python3 scripts/check-python-syntax.py zapret_hub
 backup="/opt/zapret-hub-backup-$(date +%Y%m%d-%H%M%S)"
 cp -a /opt/zapret-hub "$backup"
 systemctl stop zapret-hub
