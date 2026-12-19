@@ -29,6 +29,60 @@ class WeatherSimulationTests(unittest.TestCase):
 
         self.assertGreater(self.weather.snow_depth('panel'), 0)
 
+    def test_surface_top_follows_the_rounded_corner_profile(self):
+        self.weather.set_surfaces([('rounded', 100, 20, 100, 60, 20)])
+        layer = self.weather.surface_layers['rounded']
+
+        self.assertAlmostEqual(self.weather.surface_y(layer, 100), 40)
+        self.assertAlmostEqual(self.weather.surface_y(layer, 120), 20)
+        self.assertAlmostEqual(self.weather.surface_y(layer, 200), 40)
+
+    def test_snowflake_lands_on_the_rounded_corner(self):
+        self.weather.set_surfaces([('rounded', 100, 20, 100, 60, 20)])
+        layer = self.weather.surface_layers['rounded']
+        x = 101.5
+        support_y = self.weather.surface_y(layer, x)
+        self.weather._spawn_credit = -10
+        self.weather.particles.append({
+            'kind': 'snow', 'x': x, 'y': support_y - 0.5, 'vx': 0.0,
+            'vy': 60.0, 'radius': 1.5, 'alpha': 220,
+        })
+
+        self.weather.step(0.02, 300, 600)
+
+        self.assertGreater(self.weather.snow_depth('rounded'), 0)
+
+    def test_snow_slides_off_rounded_card_edges_as_falling_particles(self):
+        self.weather.set_surfaces([('rounded', 500, 20, 100, 60, 20)])
+        layer = self.weather.surface_layers['rounded']
+        layer['heights'][:] = [0.0] * len(layer['heights'])
+        layer['heights'][4] = 8.0
+        self.weather._spawn_credit = -1000
+        initial_mass = sum(layer['heights'])
+        saw_edge_fall = False
+
+        for _ in range(240):
+            self.weather.step(1 / 60, 1000, 1000)
+            saw_edge_fall |= any(particle.get('snow_amount', 0) > 0 for particle in self.weather.particles)
+
+        remaining_mass = sum(layer['heights']) + sum(
+            particle.get('snow_amount', 0) for particle in self.weather.particles
+        )
+        self.assertTrue(saw_edge_fall)
+        self.assertAlmostEqual(remaining_mass, initial_mass, places=5)
+
+    def test_excess_snow_falls_from_square_panel_edges_too(self):
+        self.weather.set_surfaces([('square', 500, 20, 100, 60)])
+        layer = self.weather.surface_layers['square']
+        layer['heights'][:] = [0.0] * len(layer['heights'])
+        layer['heights'][0] = 8.0
+        self.weather._spawn_credit = -1000
+
+        for _ in range(120):
+            self.weather.step(1 / 60, 1000, 1000)
+
+        self.assertTrue(any(particle.get('snow_amount', 0) > 0 for particle in self.weather.particles))
+
     def test_cursor_contact_moves_existing_snow_without_adding_particles(self):
         self.weather.deposit_snow('panel', 18, 8)
         before = self.weather.snow_depth('panel')
@@ -238,6 +292,18 @@ class WeatherSettingsUITests(unittest.TestCase):
         self.assertTrue(self.window.weather_layer.timer.isActive())
         self.window.weather_layer.hide()
         self.assertFalse(self.window.weather_layer.timer.isActive())
+
+    def test_weather_surfaces_include_their_rounded_corner_radii(self):
+        self.window.weather_mode.setCurrentIndex(1)
+        self.window.show()
+        self.qt.processEvents()
+        self.window.weather_layer._advance()
+
+        layers = self.window.weather_layer.simulation.surface_layers
+        self.assertEqual(layers['sidebar']['radius'], 20)
+        self.assertEqual(layers['note']['radius'], 10)
+        self.assertEqual(layers['segment']['radius'], 14)
+        self.assertEqual(layers['rail']['radius'], 18)
 
     def test_entering_a_tab_adds_small_drifts_and_keeps_existing_snow(self):
         self.window.weather_mode.setCurrentIndex(1)

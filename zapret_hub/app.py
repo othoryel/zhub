@@ -165,7 +165,7 @@ class Window(QMainWindow):
         self.network_check_running=False;self.backup_running=False
         self.favorites=set();self.preferences_dirty=False;self.preferences_initialized=False;self.notification_snapshot=None
         root=QWidget();self.setCentralWidget(root);layout=QHBoxLayout(root);layout.setContentsMargins(20,20,20,20);layout.setSpacing(28)
-        sidebar=QWidget();sidebar.setObjectName('sidebar');sidebar.setProperty('weatherSurface',True);sidebar.setFixedWidth(194);side=QVBoxLayout(sidebar);side.setContentsMargins(16,26,16,20)
+        sidebar=QWidget();sidebar.setObjectName('sidebar');sidebar.setProperty('weatherSurface',True);sidebar.setProperty('weatherRadius',20);sidebar.setFixedWidth(194);side=QVBoxLayout(sidebar);side.setContentsMargins(16,26,16,20)
         brand=QLabel('zhub');brand.setObjectName('brand');side.addWidget(brand)
         desc=QLabel('Твоя сеть. Твои правила.');desc.setObjectName('subtitle');desc.setWordWrap(True);side.addWidget(desc);side.addSpacing(28)
         self.nav=QListWidget();self.nav.addItems(['Подключение','Сервисы','Стратегии','VPN-серверы','Приложения','История','Настройки']);side.addWidget(self.nav)
@@ -175,10 +175,10 @@ class Window(QMainWindow):
         layout.addWidget(sidebar);self.stack=QStackedWidget();layout.addWidget(self.stack,1);self.nav.currentRowChanged.connect(self.navigate)
         self.detailed_mode.toggled.connect(self.view_mode_changed)
         page=self.page('Подключение','Zapret для доступа к сервисам. VPN для выбранных приложений.')
-        self.banner=QLabel();self.banner.setObjectName('note');self.banner.setProperty('weatherSurface',True);self.banner.setWordWrap(True);page.addWidget(self.banner)
+        self.banner=QLabel();self.banner.setObjectName('note');self.banner.setProperty('weatherSurface',True);self.banner.setProperty('weatherRadius',10);self.banner.setWordWrap(True);page.addWidget(self.banner)
         home_actions=QHBoxLayout();self.diagnose_button=self.button(home_actions,'Мастер проверки установки',self.check_installation);self.undo_button=self.button(home_actions,'Вернуть прошлую стратегию',lambda:self.call('undo_strategy'));self.network_button=self.button(home_actions,'Сеть и DNS',self.check_network);page.addLayout(home_actions)
         body=QHBoxLayout();body.setSpacing(26);center=QVBoxLayout();body.addLayout(center,3)
-        segment=QFrame();segment.setObjectName('segment');segment.setProperty('weatherSurface',True);modes=QHBoxLayout(segment);self.mode_buttons={}
+        segment=QFrame();segment.setObjectName('segment');segment.setProperty('weatherSurface',True);segment.setProperty('weatherRadius',14);modes=QHBoxLayout(segment);self.mode_buttons={}
         for key,title in [('zapret','Zapret'),('vpn','VPN')]:
             b=QPushButton(title);b.setObjectName('mode');b.setCheckable(True);b.clicked.connect(lambda _,k=key:self.select_mode(k));self.mode_buttons[key]=b;modes.addWidget(b)
         center.addWidget(segment);center.addStretch()
@@ -188,7 +188,7 @@ class Window(QMainWindow):
         self.server_box=QWidget();self.server_box.setProperty('weatherSurface',True);v=QVBoxLayout(self.server_box);v.addWidget(QLabel('Сервер VPN'));self.home_servers=QComboBox();self.home_servers.setMinimumHeight(44);v.addWidget(self.home_servers)
         self.button(v,'Добавить сервер',lambda:self.nav.setCurrentRow(3));center.addWidget(self.server_box)
         center.addStretch()
-        rail=QFrame();rail.setObjectName('rail');rail.setProperty('weatherSurface',True);rail.setFixedWidth(270);r=QVBoxLayout(rail);r.setContentsMargins(22,25,22,25);r.setSpacing(12)
+        rail=QFrame();rail.setObjectName('rail');rail.setProperty('weatherSurface',True);rail.setProperty('weatherRadius',18);rail.setFixedWidth(270);r=QVBoxLayout(rail);r.setContentsMargins(22,25,22,25);r.setSpacing(12)
         title=QLabel('Автопроверка');title.setObjectName('railTitle');r.addWidget(title)
         self.auto_status=QLabel();self.auto_status.setWordWrap(True);r.addWidget(self.auto_status)
         self.next_check=QLabel();self.next_check.setObjectName('subtitle');self.next_check.setWordWrap(True);r.addWidget(self.next_check)
@@ -237,12 +237,12 @@ class Window(QMainWindow):
         row=QHBoxLayout();self.button(row,'Обновить список',self.reload_apps);self.button(row,'Сохранить маршруты',self.save_rules,True);page.addLayout(row)
         page=self.page('История','Проверки сервисов и переключения стратегий.')
         self.history=self.table(['Время','Событие','До','После']);self.history.setProperty('weatherSurface',True);self.history.setWordWrap(True);self.history.setMinimumHeight(280);page.addWidget(self.history)
-        self.history_detail=QLabel('Выбери запись чтобы увидеть сравнение результата.');self.history_detail.setObjectName('note');self.history_detail.setWordWrap(True);page.addWidget(self.history_detail)
+        self.history_detail=QLabel('Выбери запись чтобы увидеть сравнение результата.');self.history_detail.setObjectName('note');self.history_detail.setProperty('weatherSurface',True);self.history_detail.setProperty('weatherRadius',10);self.history_detail.setWordWrap(True);page.addWidget(self.history_detail)
         self.history.cellClicked.connect(self.show_history_comparison)
         self.button(page,'Скопировать безопасную диагностику',self.copy_diagnostics)
         page=self.page('Настройки','Выбирай погодный эффект для интерфейса.')
         page.addWidget(QLabel('Погодный эффект'))
-        weather_hint=QLabel('Снег накапливается по верхним краям панелей. Проведи курсором по сугробу чтобы стряхнуть его.')
+        weather_hint=QLabel('Снег ложится на закруглённые края и осыпается с кромок. Проведи курсором по сугробу чтобы сдвинуть его.')
         weather_hint.setObjectName('subtitle');weather_hint.setWordWrap(True);page.addWidget(weather_hint)
         self.weather_mode=QComboBox();self.weather_mode.setAccessibleName('Погодный эффект в интерфейсе')
         for mode,title in [('off','Выключено'),('snow','Снег'),('rain','Дождь')]:self.weather_mode.addItem(title,mode)

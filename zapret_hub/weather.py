@@ -42,9 +42,11 @@ class WeatherSimulation:
         self._last_cursor = None
 
     def set_surfaces(self, surfaces):
-        """Update visible surfaces from (key, x, y, width, height) tuples."""
+        """Update surfaces from (key, x, y, width, height[, corner_radius]) tuples."""
         visible = set()
-        for key, x, y, width, height in surfaces:
+        for surface in surfaces:
+            key, x, y, width, height = surface[:5]
+            radius = float(surface[5]) if len(surface) > 5 else 0.0
             if width <= 0 or height <= 0:
                 continue
             visible.add(key)
@@ -62,10 +64,10 @@ class WeatherSimulation:
                     skew = self._rng.uniform(-0.12, 0.12)
                     for index in range(max(0, int(center - left_radius)), min(count, int(center + right_radius) + 1)):
                         offset = index - center
-                        radius = left_radius if offset < 0 else right_radius
-                        distance = abs(offset) / radius
+                        mound_radius = left_radius if offset < 0 else right_radius
+                        distance = abs(offset) / mound_radius
                         profile = (0.5 * (1 + math.cos(math.pi * distance))) ** exponent
-                        depth = peak * profile * (1 + skew * offset / radius)
+                        depth = peak * profile * (1 + skew * offset / mound_radius)
                         if depth > 0.35:
                             heights[index] = max(heights[index], depth + self._rng.uniform(-0.2, 0.2) * profile)
                     center += self._rng.randint(52, 70)
@@ -79,9 +81,13 @@ class WeatherSimulation:
                     heights = [old[len(old) // 2]]
                 else:
                     heights = [old[round(i * (len(old) - 1) / (count - 1))] for i in range(count)]
+            spill_credit = layer.get('spill_credit', {'left': 0.0, 'right': 0.0}) if layer else {
+                'left': 0.0, 'right': 0.0,
+            }
             self.surface_layers[key] = {
                 'x': float(x), 'y': float(y), 'width': float(width),
-                'height': float(height), 'heights': heights,
+                'height': float(height), 'radius': max(0.0, radius),
+                'heights': heights, 'spill_credit': spill_credit,
             }
         self._visible_surface_keys = visible
         self._active_surfaces = [
@@ -111,6 +117,22 @@ class WeatherSimulation:
             depth = amount * weight / weight_total * room_factor
             layer['heights'][segment] = min(MAX_SNOW_DEPTH, layer['heights'][segment] + depth)
         return True
+
+    @staticmethod
+    def surface_y(layer, x):
+        """Return the top edge, including the widget's rounded top corners."""
+        width = layer['width']
+        radius = min(layer.get('radius', 0.0), width / 2, layer['height'] / 2)
+        offset = max(0.0, min(width, x - layer['x']))
+        if radius <= 0:
+            return layer['y']
+        if offset < radius:
+            dx = radius - offset
+        elif offset > width - radius:
+            dx = offset - (width - radius)
+        else:
+            return layer['y']
+        return layer['y'] + radius - math.sqrt(max(0.0, radius * radius - dx * dx))
 
     def step(self, dt, width, height, cursor=None):
         if self.mode == 'off' or dt <= 0:
@@ -154,7 +176,8 @@ class WeatherSimulation:
             if impact:
                 layer, hit_x, hit_y = impact
                 if kind == 'snow':
-                    self.deposit_snow(layer['key'], hit_x, 0.55 + particle['radius'] * 0.38)
+                    amount = particle.get('snow_amount', 0.55 + particle['radius'] * 0.38)
+                    self.deposit_snow(layer['key'], hit_x, amount)
                 else:
                     for _ in range(2):
                         if len(survivors) + len(self.particles) < 220:
@@ -173,6 +196,8 @@ class WeatherSimulation:
             self._move_snow_with_cursor(cursor, dt, active)
         elif cursor is None:
             self._last_cursor = None
+        if self.mode == 'snow':
+            self._slide_snow_from_rounded_edges(dt, active)
 
     def _new_particle(self, kind, width):
         if kind == 'snow':
@@ -197,7 +222,7 @@ class WeatherSimulation:
         candidates = []
         for layer in surfaces:
             if layer['x'] <= x < layer['x'] + layer['width']:
-                top = layer['y']
+                top = WeatherSimulation.surface_y(layer, x)
                 if kind == 'snow':
                     index = min(len(layer['heights']) - 1,
                                 int((x - layer['x']) / layer['width'] * len(layer['heights'])))
@@ -208,6 +233,77 @@ class WeatherSimulation:
             return None
         top, layer = min(candidates, key=lambda item: item[0])
         return layer, x, top
+
+    def _slide_snow_from_rounded_edges(self, dt, surfaces):
+        """Move snow down curved corners and let it fall from exposed panel edges."""
+        for layer in surfaces:
+            heights = layer['heights']
+            count = len(heights)
+            if count < 2:
+                continue
+            width = layer['width']
+            segment_width = width / count
+            radius = min(layer.get('radius', 0.0), width / 2, layer['height'] / 2)
+            edge_segments = min(count // 2, math.ceil(radius / segment_width)) if radius else 0
+            base_y = [
+                self.surface_y(layer, layer['x'] + (index + 0.5) * segment_width)
+                for index in range(count)
+            ]
+            changes = [0.0] * count
+
+            def slide_toward_edge(source, target):
+                source_depth = heights[source] + changes[source]
+                target_depth = heights[target] + changes[target]
+                if source_depth <= 0:
+                    return
+                downhill = (base_y[target] - target_depth) - (base_y[source] - source_depth)
+                if downhill <= 0.08:
+                    return
+                room = max(0.0, MAX_SNOW_DEPTH - target_depth)
+                moved = min(source_depth, room, dt * min(12.0, 0.4 + downhill * 0.65))
+                if moved <= 0:
+                    return
+                changes[source] -= moved
+                changes[target] += moved
+
+            for source in range(edge_segments, 0, -1):
+                slide_toward_edge(source, source - 1)
+            for source in range(count - edge_segments - 1, count - 1):
+                slide_toward_edge(source, source + 1)
+
+            for side, edge_index, outward in (
+                ('left', 0, -1), ('right', count - 1, 1),
+            ):
+                edge_depth = max(0.0, heights[edge_index] + changes[edge_index])
+                threshold = 0.0 if radius else 4.0
+                excess = max(0.0, edge_depth - threshold)
+                if excess <= 0:
+                    continue
+                rate = 0.75 + min(8.0, excess) * 0.08 if radius else excess * 0.24
+                credit = min(0.72, layer['spill_credit'][side] + dt * rate)
+                if credit < 0.72 or edge_depth < 0.35 or len(self.particles) >= 180:
+                    layer['spill_credit'][side] = credit
+                    continue
+                amount = min(edge_depth, credit)
+                if amount <= 0:
+                    layer['spill_credit'][side] = credit
+                    continue
+                changes[edge_index] -= amount
+                layer['spill_credit'][side] = max(0.0, credit - 0.72)
+                x = layer['x'] - 0.5 if outward < 0 else layer['x'] + width + 0.5
+                y = base_y[edge_index] - edge_depth + amount * 0.5
+                self.particles.append({
+                    'kind': 'snow', 'x': x, 'y': y,
+                    'vx': outward * self._rng.uniform(24.0, 48.0),
+                    'vy': self._rng.uniform(50.0, 95.0),
+                    'radius': self._rng.uniform(1.4, 2.3),
+                    'alpha': self._rng.randint(190, 245),
+                    'phase': self._rng.uniform(0, math.tau),
+                    'snow_amount': amount,
+                })
+
+            for index, change in enumerate(changes):
+                heights[index] = max(0.0, min(MAX_SNOW_DEPTH, heights[index] + change))
 
     def _move_snow_with_cursor(self, cursor, dt, surfaces):
         cursor_x, cursor_y = cursor
@@ -328,7 +424,8 @@ class WeatherLayer(QWidget):
             top_left = widget.mapTo(self, QPoint(0, 0))
             rect = widget.rect()
             key = widget.objectName() or f'surface-{id(widget)}'
-            surfaces.append((key, top_left.x(), top_left.y(), rect.width(), rect.height()))
+            radius = float(widget.property('weatherRadius') or 0.0)
+            surfaces.append((key, top_left.x(), top_left.y(), rect.width(), rect.height(), radius))
         return surfaces
 
     def _advance(self):
@@ -388,16 +485,15 @@ class WeatherLayer(QWidget):
                 for i, depth in enumerate(layer['heights'])
             ]
             left = layer['x']
-            right = left + layer['width']
-            base = layer['y']
             segment_width = layer['width'] / count
             sample_count = max(count * 2, math.ceil(layer['width']))
             path = QPainterPath()
             contour = QPainterPath()
             contour_open = False
-            path.moveTo(left, base)
-            for sample in range(1, sample_count + 1):
+            samples = []
+            for sample in range(sample_count + 1):
                 x = left + layer['width'] * sample / sample_count
+                support_y = self.simulation.surface_y(layer, x)
                 position = (x - left) / segment_width - 0.5
                 if position < 0:
                     depth = smooth[0] * max(0.0, position + 0.5) * 2
@@ -408,23 +504,29 @@ class WeatherLayer(QWidget):
                     fraction = position - index
                     next_index = min(count - 1, index + 1)
                     depth = smooth[index] * (1 - fraction) + smooth[next_index] * fraction
-                y = base - max(0.0, depth)
-                path.lineTo(x, y)
+                top_y = support_y - max(0.0, depth)
+                samples.append((x, top_y, support_y, depth))
+            path.moveTo(samples[0][0], samples[0][2])
+            for x, top_y, _support_y, depth in samples:
+                path.lineTo(x, top_y)
                 if depth > 0.7:
                     if not contour_open:
-                        contour.moveTo(x, y)
+                        contour.moveTo(x, top_y)
                         contour_open = True
                     else:
-                        contour.lineTo(x, y)
+                        contour.lineTo(x, top_y)
                 else:
                     contour_open = False
-            path.lineTo(right, base)
+            for x, _top_y, support_y, _depth in reversed(samples):
+                path.lineTo(x, support_y)
             path.closeSubpath()
             painter.save()
             painter.translate(0, 1.2)
             painter.fillPath(path, QColor(27, 20, 39, 125))
             painter.restore()
-            gradient = QLinearGradient(0, base - max(smooth) - 1, 0, base + 1)
+            gradient_top = layer['y'] - max(smooth) - 1
+            gradient_bottom = layer['y'] + min(layer.get('radius', 0.0), layer['height'] / 2) + 1
+            gradient = QLinearGradient(0, gradient_top, 0, gradient_bottom)
             gradient.setColorAt(0.0, QColor(249, 252, 255, 244))
             gradient.setColorAt(0.56, QColor(224, 235, 250, 238))
             gradient.setColorAt(1.0, QColor(189, 207, 233, 230))
