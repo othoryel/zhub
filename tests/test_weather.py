@@ -29,32 +29,81 @@ class WeatherSimulationTests(unittest.TestCase):
 
         self.assertGreater(self.weather.snow_depth('panel'), 0)
 
-    def test_cursor_contact_sheds_snow_as_falling_particles(self):
+    def test_cursor_contact_moves_existing_snow_without_adding_particles(self):
         self.weather.deposit_snow('panel', 18, 8)
         before = self.weather.snow_depth('panel')
+        old_heights = list(self.weather.surface_layers['panel']['heights'])
 
-        self.weather.step(0.05, 80, 100, cursor=(18, 2))
+        self.weather.step(1 / 60, 80, 100, cursor=(18, 2))
 
-        self.assertLess(self.weather.snow_depth('panel'), before)
-        self.assertTrue(any(p['kind'] == 'snow' and p['vy'] > 0 for p in self.weather.particles))
+        self.assertAlmostEqual(self.weather.snow_depth('panel'), before)
+        self.assertNotEqual(self.weather.surface_layers['panel']['heights'], old_heights)
+        self.assertEqual(len(self.weather.particles), 0)
 
-    def test_new_panels_start_with_small_snow_mounds(self):
+    def test_new_panels_start_with_visible_separate_snow_drifts(self):
         heights = self.weather.surface_layers['panel']['heights']
 
         self.assertGreater(self.weather.snow_depth('panel'), 0)
         self.assertTrue(any(depth == 0 for depth in heights))
         self.assertTrue(any(depth > 0 for depth in heights))
-        self.assertLess(max(heights), 6)
+        self.assertGreater(max(heights), 6)
+        self.assertLess(max(heights), 12)
 
     def test_cursor_pushes_snow_sideways_like_a_small_avalanche(self):
+        layer = self.weather.surface_layers['panel']
         heights = self.weather.surface_layers['panel']['heights']
         heights[:] = [0.0] * len(heights)
-        heights[2] = 8.0
+        source = len(heights) // 2
+        target = source - 1
+        heights[source] = 8.0
+        segment_width = layer['width'] / len(heights)
+        cursor_x = layer['x'] + (source + 0.5) * segment_width + 1
+        cursor_y = layer['y'] - heights[source]
+        self.weather._last_cursor = (cursor_x, cursor_y)
 
-        self.weather.step(1 / 60, 80, 100, cursor=(25, 2))
+        self.weather.step(1 / 60, 80, 100, cursor=(cursor_x, cursor_y))
 
-        self.assertLess(heights[2], 8.0)
-        self.assertGreater(heights[1], 0.0)
+        self.assertLess(heights[source], 8.0)
+        self.assertGreater(heights[target], 0.0)
+
+    def test_cursor_moves_existing_snow_forward_without_creating_more(self):
+        layer = self.weather.surface_layers['panel']
+        heights = layer['heights']
+        heights[:] = [0.0] * len(heights)
+        source = len(heights) // 2
+        target = source + 1
+        heights[source] = 5.0
+        segment_width = layer['width'] / len(heights)
+        cursor_x = layer['x'] + (source + 0.5) * segment_width + 1
+        cursor_y = layer['y'] - heights[source]
+        self.weather._last_cursor = (cursor_x - 3, cursor_y)
+        before = self.weather.snow_depth('panel')
+
+        self.weather.step(1 / 60, 80, 100, cursor=(cursor_x, cursor_y))
+
+        self.assertAlmostEqual(self.weather.snow_depth('panel'), before)
+        self.assertLess(heights[source], 5.0)
+        self.assertGreater(heights[target], 0.0)
+        self.assertEqual(len(self.weather.particles), 0)
+
+    def test_cursor_brushing_preserves_snow_mass_across_a_drag(self):
+        layer = self.weather.surface_layers['panel']
+        heights = layer['heights']
+        heights[:] = [0.0] * len(heights)
+        source = len(heights) // 2
+        heights[source] = 10.0
+        before = sum(heights)
+        segment_width = layer['width'] / len(heights)
+        center_x = layer['x'] + (source + 0.5) * segment_width
+        cursor_y = layer['y'] - 8.0
+
+        for offset in range(-6, 13, 2):
+            self.weather._move_snow_with_cursor((center_x + offset, cursor_y), 1 / 60, [layer])
+
+        self.assertAlmostEqual(sum(heights), before, places=6)
+        self.assertLess(heights[source], 10.0)
+        self.assertNotEqual(heights, [0.0] * len(heights))
+        self.assertEqual(self.weather.particles, [])
 
     def test_snow_deposit_spreads_over_neighbouring_segments(self):
         before = self.weather.snow_depth('panel')
