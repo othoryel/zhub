@@ -2,6 +2,7 @@ import concurrent.futures
 import base64
 import copy
 import signal
+import shlex
 import json
 import os
 import re
@@ -20,13 +21,14 @@ from .youtube_probe import probe_youtube_video
 
 DATA = Path('/var/lib/zapret-hub')
 SOCKET = '/run/zapret-hub/control.sock'
-API_VERSION = 6
+API_VERSION = 7
 WRITE_LOCK=threading.RLock()
 
 
 def validate_backup_payload(payload):
-    required={'schema','profiles','rules','default_route','services','auto','favorites','favorite_services','notifications','simple_mode'}
-    if not isinstance(payload,dict) or set(payload)!=required or type(payload.get('schema')) is not int or payload.get('schema')!=1:
+    legacy_required={'schema','profiles','rules','default_route','services','auto','favorites','favorite_services','notifications','simple_mode'}
+    required=legacy_required|{'auto_strategy'}
+    if not isinstance(payload,dict) or set(payload) not in (legacy_required,required) or type(payload.get('schema')) is not int or payload.get('schema')!=1:
         raise ValueError('Структура резервной копии некорректна.')
     services={item['id'] for item in catalog()};strategy_ids={item['id'] for item in strategies()}
     profiles=payload['profiles']
@@ -70,10 +72,10 @@ def validate_backup_payload(payload):
         raise ValueError('Избранные стратегии в резервной копии некорректны.')
     if not isinstance(favorite_services,list) or any(not isinstance(value,str) for value in favorite_services) or not set(favorite_services)<=set(monitored):
         raise ValueError('Избранные сервисы должны входить в список мониторинга.')
-    if not isinstance(payload['default_route'],str) or payload['default_route'] not in {'vpn','direct'} or any(not isinstance(payload[key],bool) for key in ('auto','notifications','simple_mode')):
+    if not isinstance(payload['default_route'],str) or payload['default_route'] not in {'vpn','direct'} or any(type(payload.get(key,True)) is not bool for key in ('auto','auto_strategy')) or any(type(payload[key]) is not bool for key in ('notifications','simple_mode')):
         raise ValueError('Настройки резервной копии некорректны.')
     return {'profiles':clean_profiles,'rules':clean_rules,'default_route':payload['default_route'],
-            'services':list(dict.fromkeys(monitored)),'auto':payload['auto'],'favorites':list(dict.fromkeys(favorites)),
+            'services':list(dict.fromkeys(monitored)),'auto':payload['auto'],'auto_strategy':payload.get('auto_strategy',True),'favorites':list(dict.fromkeys(favorites)),
             'favorite_services':list(dict.fromkeys(favorite_services)),'notifications':payload['notifications'],'simple_mode':payload['simple_mode']}
 
 
@@ -118,13 +120,52 @@ def probe(url, interface=None, proxy=None):
             'ms': round(float(parts[1]) * 1000) if len(parts) == 2 else None}
 
 
+def ping_vpn_server(profile,interface=None):
+    """Send one bounded ICMP echo to a saved profile's VPN server."""
+    kind=profile.get('kind')
+    if kind=='wireguard':
+        endpoint=profile.get('endpoint')
+        peers=endpoint.get('peers',[]) if isinstance(endpoint,dict) else []
+        host=peers[0].get('address') if peers and isinstance(peers[0],dict) else None
+    elif kind=='openvpn':
+        host=None
+        for line in profile.get('config','').splitlines():
+            try:parts=shlex.split(line)
+            except ValueError:continue
+            if len(parts)>=2 and parts[0].lstrip('-')=='remote':
+                host=parts[1];break
+    else:
+        outbound=profile.get('outbound')
+        host=outbound.get('server') if isinstance(outbound,dict) else None
+    if isinstance(host,str) and host.startswith('[') and host.endswith(']'):
+        host=host[1:-1]
+    if not isinstance(host,str) or not host or len(host)>253 or any(ord(character)<33 or ord(character)==127 for character in host) or any(character in host for character in '/\\@?#[]'):
+        raise ValueError('В профиле не найден корректный адрес VPN-сервера.')
+    try:
+        command=['ping','-n','-c','1','-W','2']
+        if interface:command.extend(['-I',interface])
+        command.extend(['--',host])
+        result=subprocess.run(command,capture_output=True,text=True,timeout=4,env={**os.environ,'LC_ALL':'C'})
+    except subprocess.TimeoutExpired:
+        return {'ok':False,'ms':None,'detail':'Истёк таймаут ICMP-пинга.'}
+    except OSError:
+        return {'ok':False,'ms':None,'detail':'Не удалось запустить ping. Проверь наличие iputils.'}
+    output=result.stdout or ''
+    match=re.search(r'time([=<])\s*(\d+(?:\.\d+)?)\s*ms',output)
+    if result.returncode==0:
+        measured=float(match.group(2)) if match else None
+        under_1ms=bool(match and ((match.group(1)=='<' and measured<=1) or (match.group(1)=='=' and measured<1)))
+        return {'ok':True,'ms':round(measured,1) if measured is not None else None,'under_1ms':under_1ms,'detail':'ICMP-ответ получен.'}
+    return {'ok':False,'ms':None,'detail':'Нет ICMP-ответа. Сервер может блокировать ping.'}
+
+
 class Hub(StrategyEngine):
     def __init__(self):
         DATA.mkdir(mode=0o700, exist_ok=True)
         self.lock = threading.Lock(); self.busy = ''; self.processes = []
         self.cancel=threading.Event(); self.shutdown=threading.Event()
         self.config_path=Path('/opt/zapret/config')
-        self.state = {'auto': True, 'mode': 'zapret', 'strategy': strategies()[0]['id'], 'profiles': [],
+        self.state = {'auto': True, 'auto_strategy': True, 'mode': 'zapret', 'strategy': strategies()[0]['id'], 'profiles': [],
                       'rules': [], 'default_route': 'vpn', 'results': {}, 'history': [], 'ratings': {}, 'next_check': time.time()+3600,
                       'favorites': [], 'favorite_services': [], 'notifications': True, 'simple_mode': True,
                       'last_manual_check_at': 0,
@@ -377,6 +418,12 @@ class Hub(StrategyEngine):
                 self.check_failed()
                 self.state['last_manual_check_at']=self.state.get('checked_at',0)
             elif op == 'failover': self.failover(request.get('id'),bool(request.get('force',False)))
+            elif op == 'ping_vpn':
+                profile_id=request.get('id')
+                profile=next((item for item in self.state.get('profiles',[]) if item.get('id')==profile_id),None)
+                if profile is None:raise ValueError('VPN-профиль не найден.')
+                ping=ping_vpn_server(profile,self.interface())|{'checked_at':time.time()}
+                self.state.setdefault('vpn_pings',{})[profile_id]=ping
             elif op == 'undo_strategy': self.undo_last_strategy()
             elif op == 'backup_export':
                 encrypted=encrypt_backup(snapshot_settings(self.state),request.get('passphrase'))
@@ -438,21 +485,24 @@ class Hub(StrategyEngine):
             elif op == 'delete_vpn':
                 if self.state['mode']=='vpn' and self.state.get('active_profile')==request['id']:raise RuntimeError('Сначала отключи профиль')
                 self.state['profiles']=[p for p in self.state['profiles'] if p['id']!=request['id']]
+                self.state.get('vpn_pings',{}).pop(request['id'],None)
             elif op == 'settings':
                 services=request.get('services');favorite_services=request.get('favorite_services',self.state.get('favorite_services',[]));valid={s['id'] for s in catalog()}
                 notifications=request.get('notifications',self.state.get('notifications',True))
+                auto=request.get('auto',self.state.get('auto',True));auto_strategy=request.get('auto_strategy',self.state.get('auto_strategy',True))
                 if not isinstance(services,list) or not services or any(not isinstance(item,str) for item in services) or not set(services)<=valid:raise ValueError('Выбери хотя бы один сервис')
                 if not isinstance(favorite_services,list) or any(not isinstance(item,str) for item in favorite_services) or not set(favorite_services)<=valid:raise ValueError('Список избранных сервисов некорректен.')
                 if not set(favorite_services)<=set(services):raise ValueError('Избранные сервисы должны входить в мониторинг.')
                 if not isinstance(notifications,bool):raise ValueError('Настройка уведомлений должна быть логическим значением.')
-                previous_services=self.state['services'];previous_auto=self.state['auto']
+                if not isinstance(auto,bool) or not isinstance(auto_strategy,bool):raise ValueError('Настройки автопроверки и выбора стратегии должны быть логическими значениями.')
+                previous_services=self.state['services'];previous_auto=self.state['auto'];previous_auto_strategy=self.state.get('auto_strategy',True)
                 previous_favorites=self.state.get('favorite_services',[]);previous_notifications=self.state.get('notifications',True)
-                self.state['services']=services;self.state['auto']=bool(request['auto'])
+                self.state['services']=services;self.state['auto']=auto;self.state['auto_strategy']=auto_strategy
                 self.state['favorite_services']=list(dict.fromkeys(favorite_services));self.state['notifications']=notifications
                 try:
                     if set(services)!=set(previous_services):self.update_hosts()
                 except Exception:
-                    self.state['services']=previous_services;self.state['auto']=previous_auto
+                    self.state['services']=previous_services;self.state['auto']=previous_auto;self.state['auto_strategy']=previous_auto_strategy
                     self.state['favorite_services']=previous_favorites;self.state['notifications']=previous_notifications
                     self.save();raise
             elif op == 'rules':
@@ -484,7 +534,8 @@ class Hub(StrategyEngine):
         now=time.time() if now is None else now
         if self.lock.locked():return
         if now>=self.state['next_check'] and self.state['auto'] and self.state['mode']=='zapret':
-            try:self.action({'op':'failover'})
+            operation='failover' if self.state.get('auto_strategy',True) else 'check'
+            try:self.action({'op':operation})
             except Exception as e:self.log('Автопроверка: '+str(e)[:250])
             finally:
                 self.state['next_check']=now+3600*max(1,int((time.time()-now)//3600)+1);self.save()

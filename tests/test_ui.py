@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 from PySide6.QtWidgets import QApplication
 from zapret_hub import app as ui
 
-STATE={'installed':True,'api_version':6,'mode':'zapret','zapret_active':True,'busy':'','auto':True,'next_check':9999999999,
+STATE={'installed':True,'api_version':7,'mode':'zapret','zapret_active':True,'busy':'','auto':True,'auto_strategy':True,'next_check':9999999999,
        'favorites':[],'favorite_services':[],'notifications':True,'simple_mode':True,'undo_available':False,
        'strategy':'one','strategies':[{'id':'one','name':'Original'}], 'catalog':[{'id':'youtube','name':'YouTube','checks':['https://www.youtube.com/generate_204']}],
        'services':['youtube'],'profiles':[{'id':'vpn1','name':'Example','kind':'vless'}],'rules':[],'history':[]}
@@ -61,6 +61,31 @@ class UITests(unittest.TestCase):
   self.assertEqual(self.w.nav.currentRow(),3);self.assertIn('Добавь VPN-сервер',self.w.banner.text())
   connected=dict(STATE);connected.update(mode='vpn',active_profile='vpn1');self.w.render(connected)
   self.assertFalse(self.w.tray_vpn.isEnabled());self.assertEqual(self.w.tray_vpn.text(),'VPN подключён')
+ def test_auto_check_and_auto_strategy_selection_are_saved_separately(self):
+  self.w.render(dict(STATE));self.w.auto.setChecked(False);self.w.auto_strategy.setChecked(False)
+  self.w.save_services()
+  self.assertEqual(self.requests[-1][0],'settings')
+  self.assertFalse(self.requests[-1][1]['auto']);self.assertFalse(self.requests[-1][1]['auto_strategy'])
+ def test_new_auto_settings_wait_for_updated_service(self):
+  self.w.render(dict(STATE,api_version=6));self.assertFalse(self.w.save_monitor_button.isEnabled())
+  with patch.object(ui.QMessageBox,'warning') as warning:
+   ui.Window.save_services(self.w)
+  self.assertEqual(self.requests,[]);warning.assert_called_once()
+ def test_vpn_ping_button_targets_selected_profile(self):
+  self.w.vpns.selectRow(0);self.w.update_controls();self.assertTrue(self.w.ping_vpn_button.isEnabled())
+  self.w.ping_vpn();self.assertEqual(self.requests[-1],('ping_vpn',{'id':'vpn1'}))
+ def test_vpn_ping_requires_api_seven(self):
+  self.w.render(dict(STATE,api_version=6));self.w.vpns.selectRow(0);self.w.update_controls()
+  self.assertFalse(self.w.ping_vpn_button.isEnabled())
+  scheduled=[];self.w.task=lambda *args:scheduled.append(args)
+  with patch.object(ui.QMessageBox,'warning') as warning:
+   ui.Window.call(self.w,'ping_vpn',id='vpn1')
+  self.assertFalse(scheduled);warning.assert_called_once()
+  self.assertIn('API 7',warning.call_args.args[2])
+ def test_vpn_ping_result_is_rendered_in_server_table(self):
+  state=dict(STATE);state['vpn_pings']={'vpn1':{'ok':True,'ms':24}}
+  self.w.render(state)
+  self.assertEqual(self.w.vpns.item(0,3).text(),'24 мс')
  def test_initial_ui_mode_matches_saved_vpn_mode(self):
   state=dict(STATE);state.update(mode='vpn',active_profile='vpn1',zapret_active=False)
   self.w.loaded=False;self.w.render(state)

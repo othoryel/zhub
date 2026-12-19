@@ -6,7 +6,7 @@ class BackupTests(unittest.TestCase):
  def payload(self):
   return {'schema':1,'profiles':[{'id':'profile1','name':'Personal','kind':'vless','outbound':{'password':'secret-value'}}],
           'rules':[{'process':'browser','route':'direct'}],'default_route':'vpn','services':['youtube'],
-          'auto':True,'favorites':['strategy1'],'favorite_services':['youtube'],'notifications':True,'simple_mode':False}
+          'auto':True,'auto_strategy':False,'favorites':['strategy1'],'favorite_services':['youtube'],'notifications':True,'simple_mode':False}
 
  def test_encrypted_backup_round_trips_without_exposing_secrets(self):
   payload=self.payload();blob=encrypt_backup(payload,'a-long-test-passphrase')

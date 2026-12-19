@@ -205,7 +205,10 @@ class Window(QMainWindow):
         self.favorite_service_check_button=self.button(r,'Проверить сервис',self.check_selected_favorite_service)
         body.addWidget(rail);page.addLayout(body,1)
         page=self.page('Сервисы','Проверяем каждый адрес. Доступность важнее скорости.')
-        self.auto=QCheckBox('Проверять каждый час и выбирать лучшую стратегию при сбое');page.addWidget(self.auto)
+        self.auto=QCheckBox('Проверять сервисы каждый час');self.auto.setAccessibleName('Автоматическая проверка сервисов');page.addWidget(self.auto)
+        self.auto_strategy=QCheckBox('При сбое автоматически выбирать лучшую стратегию');self.auto_strategy.setAccessibleName('Автоматический выбор стратегии');page.addWidget(self.auto_strategy)
+        auto_note=QLabel('Если автовыбор выключен то Zhub будет только проверять сервисы. Стратегию можно запустить вручную на вкладке «Стратегии».')
+        auto_note.setObjectName('subtitle');auto_note.setWordWrap(True);page.addWidget(auto_note)
         service_filters=QHBoxLayout()
         self.services_search=QLineEdit();self.services_search.setClearButtonEnabled(True);self.services_search.setPlaceholderText('Найти сервис');self.services_search.setAccessibleName('Поиск сервиса');self.services_search.textChanged.connect(self.filter_services);service_filters.addWidget(self.services_search,2)
         self.service_filter=QComboBox();self.service_filter.addItems(['Все сервисы','Есть сбои','Не проверены']);self.service_filter.setAccessibleName('Фильтр состояния сервисов');self.service_filter.currentIndexChanged.connect(self.filter_services);service_filters.addWidget(self.service_filter,1)
@@ -215,7 +218,7 @@ class Window(QMainWindow):
         self.services.itemChanged.connect(self.update_favorite_services)
         self.notify_failures=QCheckBox('Показывать уведомления о сбоях и восстановлении');page.addWidget(self.notify_failures)
         self.retry_failed_button=self.button(page,'Перепроверить только сбои',lambda:self.call('check_failed'))
-        self.save_monitor_button=self.button(page,'Сохранить мониторинг',self.save_services,True)
+        self.save_monitor_button=self.button(page,'Сохранить настройки проверок',self.save_services,True)
         page=self.page('Стратегии','Сначала доступность всех адресов. Затем меньшая задержка.')
         self.strategy_search=QLineEdit();self.strategy_search.setClearButtonEnabled(True);self.strategy_search.setPlaceholderText('Найти стратегию');self.strategy_search.setAccessibleName('Поиск стратегии');self.strategy_search.textChanged.connect(self.filter_strategies);page.addWidget(self.strategy_search)
         preset_filters=QHBoxLayout();self.favorite_filter=QComboBox();self.favorite_filter.addItems(['Все стратегии','Избранные']);self.favorite_filter.currentIndexChanged.connect(self.filter_strategies);preset_filters.addWidget(self.favorite_filter)
@@ -226,8 +229,11 @@ class Window(QMainWindow):
         page=self.page('VPN-серверы','Одна ссылка на сервер или подписку. Всё сохраняется на компьютере.')
         self.link=QLineEdit();self.link.setEchoMode(QLineEdit.PasswordEchoOnEdit);self.link.setPlaceholderText('Вставь https://подписку или vless:// / vmess:// / trojan:// / ss://')
         row=QHBoxLayout();row.addWidget(self.link,1);self.button(row,'Добавить',self.add_link,True);page.addLayout(row)
-        self.vpns=self.table(['Сервер','Протокол','Состояние']);self.vpns.setProperty('weatherSurface',True);page.addWidget(self.vpns)
-        row=QHBoxLayout();self.button(row,'Подключить выбранный',self.connect_vpn,True);self.button(row,'Удалить',self.delete_vpn);page.addLayout(row)
+        self.vpns=self.table(['Сервер','Протокол','Состояние','Пинг']);self.vpns.setProperty('weatherSurface',True);page.addWidget(self.vpns)
+        self.vpns.itemSelectionChanged.connect(self.update_ping_button)
+        ping_note=QLabel('Пинг отправляет один ICMP-запрос через обычную сеть. Некоторые VPN-серверы блокируют ICMP и не отвечают даже когда подключение работает.')
+        ping_note.setObjectName('subtitle');ping_note.setWordWrap(True);page.addWidget(ping_note)
+        row=QHBoxLayout();self.button(row,'Подключить выбранный',self.connect_vpn,True);self.ping_vpn_button=self.button(row,'Пинг выбранного',self.ping_vpn);self.button(row,'Удалить',self.delete_vpn);page.addLayout(row)
         backup_row=QHBoxLayout();self.export_backup_button=self.button(backup_row,'Экспортировать настройки',self.export_backup);self.import_backup_button=self.button(backup_row,'Восстановить из копии',self.import_backup);page.addLayout(backup_row)
         page=self.page('Приложения','Выбери установленные приложения и реши какие пойдут через VPN.')
         row=QHBoxLayout();row.addWidget(QLabel('Остальные приложения'));self.default_route=QComboBox();self.default_route.addItems(['Через VPN','Напрямую']);row.addWidget(self.default_route);page.addLayout(row)
@@ -425,6 +431,8 @@ class Window(QMainWindow):
         if op in {'preferences','check_failed','undo_strategy'} and self.state.get('api_version',0)<3:self.error('Нужно обновить системную службу: запусти update.sh из папки Zapret Hub.');return
         if op=='check' and args.get('services') and self.state.get('api_version',0)<4:self.error('Для проверки одного сервиса обнови системную службу через update.sh.');return
         if op=='import' and self.state and self.state.get('api_version',0)<6:self.error('Обнови системную службу до API 6 через update.sh чтобы импортировать Hysteria2 и большие подписки.');return
+        if op=='ping_vpn' and self.state.get('api_version',0)<7:self.error('Обнови системную службу до API 7 через update.sh чтобы проверять VPN-серверы.');return
+        if op=='settings' and self.state.get('api_version',0)<7:self.error('Обнови системную службу до API 7 через update.sh чтобы сохранять раздельные настройки автопроверки и выбора стратегии.');return
         if op in {'backup_export','backup_import'} and self.state.get('api_version',0)<5:self.error('Нужно обновить системную службу через update.sh.');return
         if op!='cancel':self.inflight=True
         self.banner.setText('Выполняется операция…');self.update_controls()
@@ -438,6 +446,12 @@ class Window(QMainWindow):
             self.render(s)
             if op=='rules':self.populate_apps(s.get('rules',[]))
             if op=='import':self.link.clear()
+            if op=='ping_vpn':
+                result=s.get('vpn_pings',{}).get(args.get('id'),{})
+                if result.get('ok'):
+                    latency='<1 мс' if result.get('under_1ms') else (f"{result['ms']:g} мс" if result.get('ms') is not None else 'ответ получен')
+                    self.banner.setText('Пинг VPN-сервера: '+latency)
+                else:self.banner.setText('VPN-сервер не ответил на ICMP-пинг. Он может блокировать такие запросы.')
             if import_summary is not None:
                 accepted=int(import_summary.get('accepted',0));skipped=int(import_summary.get('skipped',0))
                 message=f'Добавлено VPN-профилей: {accepted}.'
@@ -498,7 +512,15 @@ class Window(QMainWindow):
         if hasattr(self,'favorite_service_check_button'):
             self.update_favorite_service_button()
         if hasattr(self,'save_monitor_button'):
-            self.save_monitor_button.setEnabled(self.state.get('api_version',0)>=4 and not self.inflight and not self.state.get('busy'))
+            self.save_monitor_button.setEnabled(self.state.get('api_version',0)>=7 and not self.inflight and not self.state.get('busy'))
+            if self.state.get('api_version',0)<7:self.save_monitor_button.setToolTip('Обнови системную службу через update.sh чтобы сохранять настройки автопроверки и выбора стратегии.')
+        if hasattr(self,'ping_vpn_button'):
+            self.update_ping_button()
+    def update_ping_button(self):
+        if not hasattr(self,'ping_vpn_button'):return
+        selected=self.vpns.currentRow()>=0 and self.vpns.currentRow()<self.vpns.rowCount()
+        ready=self.state.get('api_version',0)>=7 and selected and not self.inflight and not self.state.get('busy')
+        self.ping_vpn_button.setEnabled(bool(ready))
     def toggle_zapret(self):self.call('mode',mode='off' if self.state.get('zapret_active') else 'zapret')
     def tray_connect_vpn(self):
         if self.state.get('mode') == 'vpn':return
@@ -615,6 +637,7 @@ class Window(QMainWindow):
         self.state=s;self.connection.setText('Служба подключена' if s.get('installed') else 'Режим просмотра')
         if not self.loaded:self.select_mode('vpn' if s.get('mode')=='vpn' else 'zapret')
         if s.get('api_version',0)<6:message='Нужно обновить системную службу до API 6. Интерфейс уже обновлён.'
+        elif s.get('api_version',0)<7:message='Обнови системную службу до API 7 чтобы раздельно управлять автопроверкой и проверять пинг VPN-серверов.'
         elif s.get('busy'):message=s['busy']
         elif s.get('external_vpn'):message='Обнаружен внешний VPN. Zhub не управляет им.'
         elif s.get('mode')=='zapret' and not s.get('zapret_active'):message='Служба Zapret остановлена. Нажми кнопку для запуска и проверь журнал при повторной ошибке.'
@@ -633,16 +656,19 @@ class Window(QMainWindow):
         if not s['profiles']:self.home_servers.addItem('Сначала добавь ссылку',None)
         self.home_servers.setCurrentIndex(max(0,self.home_servers.findData(selected or s.get('active_profile'))));self.home_servers.blockSignals(False)
         scan=s.get('scan',{});scanning=scan.get('running',False)
-        self.auto_status.setText('Проверяем каждый час' if s.get('auto',False) else 'Автопроверка выключена')
-        self.next_check.setText('Следующая проверка\n'+time.strftime('%H:%M',time.localtime(s['next_check'])) if s.get('next_check') else 'Расписание появится после установки')
+        if not s.get('auto',False):auto_status='Автопроверка выключена'
+        elif s.get('auto_strategy',True):auto_status='Ежечасная проверка и автоматический подбор при сбое включены'
+        else:auto_status='Ежечасная проверка включена. Автовыбор стратегии выключен'
+        self.auto_status.setText(auto_status)
+        self.next_check.setText(('Следующая проверка\n'+time.strftime('%H:%M',time.localtime(s['next_check'])) if s.get('next_check') else 'Расписание появится после установки') if s.get('auto',False) else 'Расписание отключено')
         self.progress.setRange(0,max(1,scan.get('total',1)));self.progress.setValue(scan.get('done',0));self.progress.setVisible(scanning)
-        self.scan_label.setText(f"{scan.get('done',0)} из {scan.get('total',0)}\\n{scan.get('current','')}".replace('\\n','\n') if scanning else 'При сбое сравним все стратегии и подтвердим лучший результат.')
+        self.scan_label.setText(f"{scan.get('done',0)} из {scan.get('total',0)}\\n{scan.get('current','')}".replace('\\n','\n') if scanning else ('Автовыбор выключен. Для ручного подбора открой вкладку «Стратегии».' if not s.get('auto_strategy',True) else 'При сбое сравним все стратегии и подтвердим лучший результат.'))
         self.cancel_button.setVisible(scanning);self.scan_button.setEnabled(s.get('api_version',0)>=2 and not self.inflight and not s.get('busy') and s.get('mode')=='zapret' and s.get('zapret_active'))
         self.check_button.setEnabled(bool(s.get('installed')) and not self.inflight and not s.get('busy'))
         self.current_strategy.setText(next((x['name'] for x in s['strategies'] if x['id']==s.get('strategy')),'Не определена'))
         self.last_check.setText('Последняя проверка\n'+time.strftime('%d.%m %H:%M',time.localtime(s['checked_at'])) if s.get('checked_at') else 'Ещё не проверяли')
         if not self.loaded:
-            self.auto.setChecked(s.get('auto',True));self.notify_failures.setChecked(s.get('notifications',True));self.services.setRowCount(len(s['catalog']))
+            self.auto.setChecked(s.get('auto',True));self.auto_strategy.setChecked(s.get('auto_strategy',True));self.notify_failures.setChecked(s.get('notifications',True));self.services.setRowCount(len(s['catalog']))
             for i,c in enumerate(s['catalog']):
                 item=QTableWidgetItem();item.setFlags(Qt.ItemIsEnabled|Qt.ItemIsUserCheckable);item.setCheckState(Qt.Checked if c['id'] in s['services'] else Qt.Unchecked);self.services.setItem(i,0,item)
                 favorite=QTableWidgetItem();favorite.setFlags(Qt.ItemIsEnabled|Qt.ItemIsUserCheckable);favorite.setCheckState(Qt.Checked if c['id'] in s.get('favorite_services',[]) else Qt.Unchecked);self.services.setItem(i,1,favorite)
@@ -659,7 +685,16 @@ class Window(QMainWindow):
         self.fill(self.presets,rows,[x['id'] for x in s['strategies']])
         self.filter_strategies()
         self.update_favorite_button()
-        self.fill(self.vpns,[(x['name'],x['kind'],'Подключён' if s.get('mode')=='vpn' and x['id']==s.get('active_profile') else 'Готов') for x in s['profiles']],[x['id'] for x in s['profiles']])
+        pings=s.get('vpn_pings',{})
+        vpn_rows=[]
+        for profile in s['profiles']:
+            result=pings.get(profile['id'])
+            ping_text=('<1 мс' if result and result.get('ok') and result.get('under_1ms') else (f"{result['ms']:g} мс" if result and result.get('ok') and result.get('ms') is not None else ('Ответ есть' if result and result.get('ok') else ('Нет ответа' if result else 'Не проверен'))))
+            vpn_rows.append((profile['name'],profile['kind'],'Подключён' if s.get('mode')=='vpn' and profile['id']==s.get('active_profile') else 'Готов',ping_text))
+        self.fill(self.vpns,vpn_rows,[x['id'] for x in s['profiles']])
+        for row,profile in enumerate(s['profiles']):
+            result=pings.get(profile['id'])
+            self.vpns.item(row,3).setToolTip(result.get('detail','') if result else 'Нажми «Пинг выбранного» чтобы проверить ICMP-ответ.')
         history=s.get('history',[]);self.history.setRowCount(len(history))
         for i,entry in enumerate(history):
             comparison=entry.get('comparison',{});before=comparison.get('before',{});after=comparison.get('after',{})
@@ -732,11 +767,11 @@ class Window(QMainWindow):
         try:self.call('rules',rules=self.collect_rules(),default_route='vpn' if self.default_route.currentIndex()==0 else 'direct')
         except ValueError as e:self.error(str(e))
     def save_services(self):
-        if self.state.get('api_version',0)<4:self.error('Нужно обновить системную службу через update.sh чтобы сохранить новые настройки.');return
+        if self.state.get('api_version',0)<7:self.error('Нужно обновить системную службу до API 7 через update.sh чтобы сохранить новые настройки.');return
         monitored=[c['id'] for i,c in enumerate(self.state['catalog']) if self.services.item(i,0).checkState()==Qt.Checked]
         favorite=[c['id'] for i,c in enumerate(self.state['catalog']) if self.services.item(i,1).checkState()==Qt.Checked]
         if not monitored:self.error('Оставь выбранным хотя бы один сервис.');return
-        self.call('settings',auto=self.auto.isChecked(),services=monitored,favorite_services=favorite,notifications=self.notify_failures.isChecked())
+        self.call('settings',auto=self.auto.isChecked(),auto_strategy=self.auto_strategy.isChecked(),services=monitored,favorite_services=favorite,notifications=self.notify_failures.isChecked())
     def selected(self,table):
         if table.currentRow()<0 or table.isRowHidden(table.currentRow()):raise ValueError('Сначала выбери видимую строку')
         return table.item(table.currentRow(),0).data(Qt.UserRole)
@@ -745,6 +780,9 @@ class Window(QMainWindow):
         except ValueError as e:self.error(str(e))
     def connect_vpn(self):
         try:self.call('vpn',id=self.selected(self.vpns))
+        except ValueError as e:self.error(str(e))
+    def ping_vpn(self):
+        try:self.call('ping_vpn',id=self.selected(self.vpns))
         except ValueError as e:self.error(str(e))
     def delete_vpn(self):
         try:self.call('delete_vpn',id=self.selected(self.vpns))

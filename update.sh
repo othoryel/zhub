@@ -3,7 +3,7 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 if [[ $EUID -ne 0 ]]; then exec sudo bash "$PWD/update.sh"; fi
 [[ -d /opt/zapret-hub && -f /etc/zapret-hub-owner ]] || { echo 'Сначала запусти install.sh'; exit 1; }
-pacman -S --needed python-cryptography yt-dlp
+pacman -S --needed python-cryptography yt-dlp iputils
 # Do not terminate an ongoing scan or a VPN connection owned by this service.
 python3 - <<'PY'
 import json,socket
@@ -40,11 +40,11 @@ for _ in range(30):
  try:
   with socket.socket(socket.AF_UNIX) as s:
    s.settimeout(5);s.connect('/run/zapret-hub/control.sock');s.sendall(b'{"op":"status"}\n');r=json.loads(s.makefile('rb').readline())
-  if r.get('ok') and r['data'].get('api_version')==6:break
+  if r.get('ok') and r['data'].get('api_version')==7:break
  except (OSError,ValueError):pass
  time.sleep(.5)
 else:raise SystemExit('Новая служба не ответила')
-print('Служба обновлена до API v6. Почасовой подбор всех стратегий активен согласно настройкам Hub.')
+print('Служба обновлена до API v7. Автопроверка и подбор стратегии настраиваются отдельно.')
 PY
 cat > /usr/share/applications/zapret-hub.desktop <<'DESKTOP'
 [Desktop Entry]

@@ -10,7 +10,7 @@ from zapret_hub.backup import encrypt_backup, snapshot_settings
 class ServiceTests(unittest.TestCase):
  def hub(self):
   h=object.__new__(service.Hub);h.lock=threading.Lock();h.busy='';h.processes=[]
-  h.state={'mode':'zapret','strategy':'old','services':['google'],'ratings':{},'history':[],'favorites':[],'favorite_services':[],'notifications':True,'simple_mode':True,'auto':True,'rules':[],'profiles':[]}
+  h.state={'mode':'zapret','strategy':'old','services':['google'],'ratings':{},'history':[],'favorites':[],'favorite_services':[],'notifications':True,'simple_mode':True,'auto':True,'auto_strategy':True,'rules':[],'profiles':[]}
   h.cancel=threading.Event();h.shutdown=threading.Event();h.zapret_running=lambda:True;h.transactions=[];h.logs=[]
   h.save=lambda:None;h.log=lambda message,comparison=None:h.logs.append((message,comparison));h.interface=lambda:'eth0'
   h.write_transaction=lambda tx:h.transactions.append(tx);h.clear_transaction=lambda:None;return h
@@ -101,6 +101,12 @@ class ServiceTests(unittest.TestCase):
    'auto':True,'favorites':[],'favorite_services':[],'notifications':True,'simple_mode':True})
   cleaned=service.validate_backup_payload(payload)
   self.assertEqual(len(cleaned['profiles']),501);self.assertTrue(all(p['kind']=='hysteria2' for p in cleaned['profiles']))
+ def test_backup_validation_keeps_older_exports_compatible(self):
+  payload=snapshot_settings({'profiles':[],'rules':[],'default_route':'vpn','services':['google'],'auto':True,
+   'favorites':[],'favorite_services':[],'notifications':True,'simple_mode':True})
+  payload.pop('auto_strategy')
+  cleaned=service.validate_backup_payload(payload)
+  self.assertTrue(cleaned['auto_strategy'])
  def test_youtube_checks_include_a_bounded_video_cdn_result(self):
   h=self.hub();h.state['services']=['youtube'];h.status=lambda:{'api_version':service.API_VERSION}
   fake_catalog=[{'id':'youtube','checks':['https://www.youtube.test/generate_204']}]
@@ -125,14 +131,14 @@ class ServiceTests(unittest.TestCase):
   h=self.hub();h.state.update(mode='off',services=['google'],profiles=[]);h.status=lambda:{'api_version':service.API_VERSION}
   hostlist_updates=[];h.update_hosts=lambda:hostlist_updates.append(list(h.state['services']))
   payload=snapshot_settings({'profiles':[{'id':'b'*32,'name':'Restored','kind':'vless','outbound':{'type':'vless','uuid':'secret'}}],
-   'rules':[{'process':'browser','route':'direct'}],'default_route':'direct','services':['youtube'],'auto':False,
+   'rules':[{'process':'browser','route':'direct'}],'default_route':'direct','services':['youtube'],'auto':False,'auto_strategy':False,
    'favorites':[],'favorite_services':['youtube'],'notifications':False,'simple_mode':False})
   import base64
   encoded=base64.b64encode(encrypt_backup(payload,'a-very-long-backup-password')).decode('ascii')
   reply=h.action({'op':'backup_import','encrypted':encoded,'passphrase':'a-very-long-backup-password'})
   self.assertEqual(reply['api_version'],service.API_VERSION);self.assertEqual(h.state['mode'],'off')
   self.assertEqual(h.state['profiles'][0]['name'],'Restored');self.assertEqual(h.state['rules'][0]['route'],'direct')
-  self.assertEqual(h.state['services'],['youtube']);self.assertFalse(h.state['auto']);self.assertFalse(h.state['notifications'])
+  self.assertEqual(h.state['services'],['youtube']);self.assertFalse(h.state['auto']);self.assertFalse(h.state['auto_strategy']);self.assertFalse(h.state['notifications'])
   self.assertEqual(hostlist_updates,[['youtube']])
  def test_backup_import_rejects_invalid_payload_and_vpn_mode(self):
   h=self.hub();h.state.update(mode='off',services=['google']);h.status=lambda:{'api_version':service.API_VERSION}
@@ -152,12 +158,53 @@ class ServiceTests(unittest.TestCase):
   h=self.hub();h.state['services']=['youtube','discord'];h.status=lambda:{'api_version':service.API_VERSION};h.update_hosts=lambda:None
   fake_catalog=[{'id':'youtube','checks':['https://youtube.test'],'domains':[]},{'id':'discord','checks':['https://discord.test'],'domains':[]}]
   with patch.object(service,'catalog',return_value=fake_catalog),patch.object(h,'update_hosts') as update_hosts:
-   reply=h.action({'op':'settings','services':['youtube','discord'],'favorite_services':['discord'],'notifications':False,'auto':False})
+   reply=h.action({'op':'settings','services':['youtube','discord'],'favorite_services':['discord'],'notifications':False,'auto':False,'auto_strategy':False})
    self.assertEqual(reply['api_version'],service.API_VERSION)
    self.assertEqual(h.state['favorite_services'],['discord']);self.assertFalse(h.state['notifications'])
+   self.assertFalse(h.state['auto']);self.assertFalse(h.state['auto_strategy'])
    update_hosts.assert_not_called()
    with self.assertRaisesRegex(ValueError,'входить в мониторинг'):
     h.action({'op':'settings','services':['youtube'],'favorite_services':['discord'],'notifications':True,'auto':True})
+ def test_settings_reject_non_boolean_auto_options(self):
+  h=self.hub();h.status=lambda:{'api_version':service.API_VERSION}
+  with self.assertRaisesRegex(ValueError,'логическими'):
+   h.action({'op':'settings','services':['google'],'favorite_services':[],'notifications':True,'auto':True,'auto_strategy':'yes'})
+ def test_vpn_ping_returns_selected_profile_icmp_result(self):
+  h=self.hub();h.state['profiles']=[{'id':'profile-1','kind':'vless','outbound':{'server':'vpn.example','server_port':443}}]
+  h.status=lambda:{'api_version':service.API_VERSION,'vpn_pings':h.state.get('vpn_pings',{})}
+  result=SimpleNamespace(returncode=0,stdout='64 bytes from vpn.example: icmp_seq=1 ttl=52 time=42.7 ms',stderr='')
+  with patch.object(service.subprocess,'run',return_value=result) as ping:
+   reply=h.action({'op':'ping_vpn','id':'profile-1'})
+  self.assertAlmostEqual(reply['vpn_pings']['profile-1']['ms'],42.7)
+  self.assertTrue(reply['vpn_pings']['profile-1']['ok'])
+  self.assertEqual(ping.call_args.args[0],['ping','-n','-c','1','-W','2','-I','eth0','--','vpn.example'])
+ def test_vpn_ping_rejects_unknown_profile(self):
+  h=self.hub()
+  with self.assertRaisesRegex(ValueError,'не найден'):
+   h.action({'op':'ping_vpn','id':'missing'})
+ def test_vpn_ping_handles_servers_that_ignore_icmp(self):
+  h=self.hub();h.state['profiles']=[{'id':'profile-1','kind':'wireguard','endpoint':{'peers':[{'address':'vpn.example','port':51820}]}}]
+  h.status=lambda:{'api_version':service.API_VERSION,'vpn_pings':h.state.get('vpn_pings',{})}
+  with patch.object(service.subprocess,'run',return_value=SimpleNamespace(returncode=1,stdout='',stderr='100% packet loss')):
+   reply=h.action({'op':'ping_vpn','id':'profile-1'})
+  self.assertFalse(reply['vpn_pings']['profile-1']['ok'])
+  self.assertIn('ICMP',reply['vpn_pings']['profile-1']['detail'])
+ def test_vpn_ping_reads_openvpn_remote_host(self):
+  profile={'kind':'openvpn','config':'client\nremote vpn.example 1194 udp\n'}
+  with patch.object(service.subprocess,'run',return_value=SimpleNamespace(returncode=0,stdout='time<1 ms',stderr='')) as ping:
+   result=service.ping_vpn_server(profile)
+  self.assertTrue(result['ok']);self.assertTrue(result['under_1ms'])
+  self.assertEqual(ping.call_args.args[0][-1],'vpn.example')
+ def test_vpn_ping_formats_sub_millisecond_response_without_rounding_to_zero(self):
+  output=SimpleNamespace(returncode=0,stdout='time=0.04 ms',stderr='')
+  with patch.object(service.subprocess,'run',return_value=output):
+   result=service.ping_vpn_server({'kind':'vless','outbound':{'server':'vpn.example'}})
+  self.assertEqual(result['ms'],0.0);self.assertTrue(result['under_1ms'])
+ def test_vpn_ping_rejects_control_characters_in_server_address(self):
+  profile={'kind':'vless','outbound':{'server':'vpn.example\x00--help'}}
+  with patch.object(service.subprocess,'run') as ping, self.assertRaisesRegex(ValueError,'корректный адрес'):
+   service.ping_vpn_server(profile,'eth0')
+  ping.assert_not_called()
  def test_settings_restart_zapret_only_when_monitored_services_change(self):
   h=self.hub();h.status=lambda:{'api_version':service.API_VERSION};fake_catalog=[{'id':'google','checks':['https://google.test'],'domains':[]},{'id':'reddit','checks':['https://reddit.test'],'domains':[]}]
   with patch.object(service,'catalog',return_value=fake_catalog),patch.object(h,'update_hosts') as update_hosts:

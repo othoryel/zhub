@@ -96,3 +96,7 @@ class ScheduleTests(unittest.TestCase):
  def test_disabled_or_vpn_does_not_scan(self):
   h=self.hub();h.state['mode']='vpn';h.tick(100);self.assertFalse(h.calls)
   h.state.update(mode='zapret',auto=False);h.tick(100);self.assertFalse(h.calls)
+ def test_due_check_does_not_select_strategy_when_auto_selection_is_disabled(self):
+  h=self.hub();h.state['auto_strategy']=False
+  h.tick(100)
+  self.assertEqual(h.calls,[{'op':'check'}])
