@@ -9,7 +9,8 @@ from PySide6.QtWidgets import QWidget
 
 WEATHER_MODES = ('off', 'snow', 'rain')
 SNOW_SEGMENT_WIDTH = 8.0
-MAX_SNOW_DEPTH = 20.0
+MAX_SNOW_DEPTH = 8.0
+SNOW_SOFT_LIMIT = 5.4
 
 
 class WeatherSimulation:
@@ -20,6 +21,7 @@ class WeatherSimulation:
         self.particles = []
         self.surface_layers = {}
         self._visible_surface_keys = set()
+        self._active_surfaces = []
         self._spawn_credit = 0.0
         self._rng = random.Random(seed)
         self._elapsed = 0.0
@@ -33,6 +35,7 @@ class WeatherSimulation:
         self.particles.clear()
         self.surface_layers.clear()
         self._visible_surface_keys.clear()
+        self._active_surfaces.clear()
         self._spawn_credit = 0.0
         self._elapsed = 0.0
 
@@ -46,7 +49,12 @@ class WeatherSimulation:
             count = max(1, math.ceil(width / SNOW_SEGMENT_WIDTH))
             layer = self.surface_layers.get(key)
             if layer is None:
-                heights = [0.0] * count
+                phase = self._rng.uniform(0, math.tau)
+                baseline = self._rng.uniform(2.2, 2.9)
+                heights = [
+                    baseline + 0.35 * (1 + math.sin(index * 0.24 + phase)) + self._rng.uniform(-0.15, 0.15)
+                    for index in range(count)
+                ]
             elif len(layer['heights']) == count:
                 heights = layer['heights']
             else:
@@ -62,6 +70,10 @@ class WeatherSimulation:
                 'height': float(height), 'heights': heights,
             }
         self._visible_surface_keys = visible
+        self._active_surfaces = [
+            self.surface_layers[key] | {'key': key}
+            for key in visible if key in self.surface_layers
+        ]
 
     def snow_depth(self, key):
         layer = self.surface_layers.get(key)
@@ -80,7 +92,9 @@ class WeatherSimulation:
             deposits.append((index + 1, 0.25))
         weight_total = sum(weight for _, weight in deposits)
         for segment, weight in deposits:
-            depth = amount * weight / weight_total
+            packed = layer['heights'][segment]
+            room_factor = max(0.0, (SNOW_SOFT_LIMIT - packed) / SNOW_SOFT_LIMIT)
+            depth = amount * weight / weight_total * room_factor
             layer['heights'][segment] = min(MAX_SNOW_DEPTH, layer['heights'][segment] + depth)
         return True
 
@@ -99,8 +113,7 @@ class WeatherSimulation:
         else:
             self._spawn_credit = min(self._spawn_credit, 1.0)
 
-        active = [self.surface_layers[key] | {'key': key} for key in self._visible_surface_keys
-                  if key in self.surface_layers]
+        active = self._active_surfaces
         survivors = []
         for particle in self.particles:
             kind = particle['kind']
@@ -153,10 +166,11 @@ class WeatherSimulation:
                 'vy': self._rng.uniform(36, 86), 'radius': self._rng.uniform(1.2, 3.2),
                 'alpha': self._rng.randint(135, 235), 'phase': self._rng.uniform(0, math.tau),
             }
+        vy = self._rng.uniform(480, 720)
         return {
             'kind': kind, 'x': self._rng.uniform(0, max(1, width)),
-            'y': self._rng.uniform(-36, -2), 'vx': self._rng.uniform(-118, -55),
-            'vy': self._rng.uniform(390, 680), 'radius': self._rng.uniform(0.8, 1.4),
+            'y': self._rng.uniform(-36, -2), 'vx': vy * self._rng.uniform(0.45, 0.62),
+            'vy': vy, 'radius': self._rng.uniform(0.8, 1.4),
             'alpha': self._rng.randint(115, 205),
         }
 
@@ -185,7 +199,13 @@ class WeatherSimulation:
         emitted = 0
         for layer in surfaces:
             count = len(layer['heights'])
-            for index, depth in enumerate(layer['heights']):
+            if not layer['x'] <= cursor_x < layer['x'] + layer['width']:
+                continue
+            center_index = int((cursor_x - layer['x']) / layer['width'] * count)
+            start = max(0, center_index - 2)
+            stop = min(count, center_index + 3)
+            for index in range(start, stop):
+                depth = layer['heights'][index]
                 if depth <= 0 or emitted >= 2:
                     continue
                 center_x = layer['x'] + (index + 0.5) * layer['width'] / count
@@ -194,12 +214,28 @@ class WeatherSimulation:
                     continue
                 shed = min(depth, shed_per_segment)
                 layer['heights'][index] -= shed
-                self.particles.append({
-                    'kind': 'snow', 'x': center_x, 'y': pile_top,
-                    'vx': self._rng.uniform(-48, 48), 'vy': self._rng.uniform(36, 92),
-                    'radius': self._rng.uniform(1.3, 2.6), 'alpha': self._rng.randint(175, 245),
-                    'phase': self._rng.uniform(0, math.tau),
-                })
+                away = -1 if cursor_x > center_x else 1
+                if abs(cursor_x - center_x) < 1.0:
+                    away = self._rng.choice((-1, 1))
+                lower_neighbors = [
+                    neighbor for neighbor in (index + away, index - away)
+                    if 0 <= neighbor < count
+                    and layer['heights'][neighbor] < layer['heights'][index] - 0.05
+                ]
+                moved = 0.0
+                if lower_neighbors:
+                    target = min(lower_neighbors, key=lambda neighbor: layer['heights'][neighbor])
+                    room = MAX_SNOW_DEPTH - layer['heights'][target]
+                    moved = min(shed * 0.72, max(0.0, room))
+                    layer['heights'][target] += moved
+                falling = shed - moved
+                if falling > 0.04:
+                    self.particles.append({
+                        'kind': 'snow', 'x': center_x, 'y': pile_top,
+                        'vx': away * self._rng.uniform(45, 105), 'vy': self._rng.uniform(36, 92),
+                        'radius': self._rng.uniform(1.3, 2.6), 'alpha': self._rng.randint(175, 245),
+                        'phase': self._rng.uniform(0, math.tau),
+                    })
                 emitted += 1
 
 
@@ -218,8 +254,10 @@ class WeatherLayer(QWidget):
         self.mode = 'off'
         self._visible_keys = []
         self._last_tick = None
+        self._surfaces_dirty = True
         self.timer = QTimer(self)
-        self.timer.setInterval(33)
+        self.timer.setInterval(16)
+        self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.timeout.connect(self._advance)
         self.hide()
 
@@ -231,13 +269,18 @@ class WeatherLayer(QWidget):
         self.mode = mode
         self.simulation.set_mode(mode)
         self._last_tick = None
+        self._surfaces_dirty = True
         if mode == 'off':
             self.hide()
             self.timer.stop()
         else:
             self.show()
+            self.raise_()
             self._sync_timer()
         self.update()
+
+    def refresh_surfaces(self):
+        self._surfaces_dirty = True
 
     def _sync_timer(self):
         if self.mode != 'off' and self.isVisible():
@@ -279,18 +322,24 @@ class WeatherLayer(QWidget):
             return
         if self.geometry() != root.rect():
             self.setGeometry(root.rect())
-        surfaces = self._collect_surfaces()
-        self._visible_keys = [surface[0] for surface in surfaces]
+            self._surfaces_dirty = True
+        if self._surfaces_dirty:
+            surfaces = self._collect_surfaces()
+            self._visible_keys = [surface[0] for surface in surfaces]
+            self.simulation.set_surfaces(surfaces)
+            self._surfaces_dirty = False
         now = self._clock()
         if self._last_tick is None:
             dt = self.timer.interval() / 1000.0
         else:
             dt = max(0.001, min(0.1, now - self._last_tick))
         self._last_tick = now
-        cursor = self.mapFromGlobal(QCursor.pos())
-        self.simulation.set_surfaces(surfaces)
-        self.simulation.step(dt, self.width(), self.height(), (cursor.x(), cursor.y()))
-        self.raise_()
+        if self.mode == 'snow':
+            cursor = self.mapFromGlobal(QCursor.pos())
+            cursor_position = (cursor.x(), cursor.y())
+        else:
+            cursor_position = None
+        self.simulation.step(dt, self.width(), self.height(), cursor_position)
         self.update()
 
     @staticmethod
@@ -350,13 +399,21 @@ class WeatherLayer(QWidget):
                                 particle['radius'] * 2, particle['radius'] * 2)
 
     def _paint_rain(self, painter):
+        rain_strokes = [QPainterPath(), QPainterPath(), QPainterPath()]
+        splash_strokes = QPainterPath()
         for particle in self.simulation.particles:
             if particle['kind'] == 'rain':
-                painter.setPen(QPen(QColor(180, 212, 255, particle['alpha']), particle['radius']))
-                length = min(14.0, particle['vy'] * 0.022)
-                painter.drawLine(particle['x'], particle['y'], particle['x'] - length * 0.34,
-                                 particle['y'] - length)
+                length = min(16.0, particle['vy'] * 0.022)
+                slant = length * particle['vx'] / max(1.0, particle['vy'])
+                shade = 0 if particle['alpha'] < 150 else (1 if particle['alpha'] < 190 else 2)
+                rain_strokes[shade].moveTo(particle['x'] - slant, particle['y'] - length)
+                rain_strokes[shade].lineTo(particle['x'], particle['y'])
             elif particle['kind'] == 'splash':
-                painter.setPen(QPen(QColor(205, 227, 255, int(particle['alpha'] * particle['life'] * 5)), 1.1))
-                painter.drawLine(particle['x'], particle['y'], particle['x'] + particle['vx'] * 0.045,
-                                 particle['y'] + particle['vy'] * 0.025)
+                splash_strokes.moveTo(particle['x'], particle['y'])
+                splash_strokes.lineTo(particle['x'] + particle['vx'] * 0.045,
+                                      particle['y'] + particle['vy'] * 0.025)
+        for path, alpha in zip(rain_strokes, (115, 165, 215)):
+            painter.setPen(QPen(QColor(180, 212, 255, alpha), 1.25))
+            painter.drawPath(path)
+        painter.setPen(QPen(QColor(205, 227, 255, 160), 1.1))
+        painter.drawPath(splash_strokes)

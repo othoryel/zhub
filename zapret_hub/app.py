@@ -252,6 +252,7 @@ class Window(QMainWindow):
         if saved_weather not in WEATHER_MODES:saved_weather='off'
         self.weather_mode.setCurrentIndex(max(0,self.weather_mode.findData(saved_weather)))
         self.weather_layer=WeatherLayer(root);self.weather_layer.setGeometry(root.rect());self.weather_layer.set_mode(saved_weather)
+        self.stack.currentChanged.connect(lambda _index:self.weather_layer.refresh_surfaces())
         self.weather_mode.currentIndexChanged.connect(self.change_weather_mode)
         self.nav.setCurrentRow(0);self.select_mode('zapret');self.populate_apps([])
         icon_path=Path(__file__).resolve().parent.parent/'assets'/'zhub.svg'
@@ -463,6 +464,7 @@ class Window(QMainWindow):
         for k,b in self.mode_buttons.items():b.setChecked(k==key)
         self.server_box.setVisible(key=='vpn')
         self.favorite_services_list.setVisible(key=='zapret')
+        if hasattr(self,'weather_layer'):self.weather_layer.refresh_surfaces()
         self.update_controls()
     def update_controls(self):
         if not hasattr(self,'power'):return

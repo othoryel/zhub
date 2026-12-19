@@ -10,7 +10,7 @@ from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QApplication
 
 from zapret_hub import app as ui
-from zapret_hub.weather import WeatherSimulation
+from zapret_hub.weather import MAX_SNOW_DEPTH, SNOW_SOFT_LIMIT, WeatherSimulation
 
 
 class WeatherSimulationTests(unittest.TestCase):
@@ -38,13 +38,45 @@ class WeatherSimulationTests(unittest.TestCase):
         self.assertLess(self.weather.snow_depth('panel'), before)
         self.assertTrue(any(p['kind'] == 'snow' and p['vy'] > 0 for p in self.weather.particles))
 
+    def test_new_panels_start_with_small_snow_mounds(self):
+        heights = self.weather.surface_layers['panel']['heights']
+
+        self.assertGreater(self.weather.snow_depth('panel'), 0)
+        self.assertTrue(all(depth > 0 for depth in heights))
+        self.assertLess(max(heights), 6)
+
+    def test_cursor_pushes_snow_sideways_like_a_small_avalanche(self):
+        heights = self.weather.surface_layers['panel']['heights']
+        heights[:] = [0.0] * len(heights)
+        heights[2] = 8.0
+
+        self.weather.step(1 / 60, 80, 100, cursor=(25, 2))
+
+        self.assertLess(heights[2], 8.0)
+        self.assertGreater(heights[1], 0.0)
+
     def test_snow_deposit_spreads_over_neighbouring_segments(self):
+        before = self.weather.snow_depth('panel')
+        initial_heights = list(self.weather.surface_layers['panel']['heights'])
         self.weather.deposit_snow('panel', 18, 8)
 
         heights = self.weather.surface_layers['panel']['heights']
+        changed = [after > initial for after, initial in zip(heights, initial_heights)]
 
-        self.assertAlmostEqual(self.weather.snow_depth('panel'), 8)
-        self.assertEqual(sum(depth > 0 for depth in heights), 3)
+        deposited = self.weather.snow_depth('panel') - before
+        self.assertGreater(deposited, 0)
+        self.assertLess(deposited, 8)
+        self.assertEqual(sum(changed), 3)
+
+    def test_long_snowfall_keeps_piles_under_the_soft_depth_limit(self):
+        for _ in range(1800):
+            self.weather.step(1 / 60, 80, 100)
+
+        heights = self.weather.surface_layers['panel']['heights']
+
+        self.assertGreater(max(heights), 3.5)
+        self.assertLess(max(heights), MAX_SNOW_DEPTH)
+        self.assertLessEqual(max(heights), SNOW_SOFT_LIMIT)
 
     def test_rain_impact_on_panel_creates_splash(self):
         self.weather.set_mode('rain')
@@ -61,6 +93,13 @@ class WeatherSimulationTests(unittest.TestCase):
     def test_invalid_weather_mode_is_rejected(self):
         with self.assertRaises(ValueError):
             self.weather.set_mode('hail')
+
+    def test_rain_particles_have_a_visible_consistent_diagonal(self):
+        self.weather.set_mode('rain')
+        particle = self.weather._new_particle('rain', 1000)
+
+        self.assertGreater(particle['vx'] / particle['vy'], 0.4)
+        self.assertLess(particle['vx'] / particle['vy'], 0.7)
 
 
 class WeatherSettingsUITests(unittest.TestCase):
@@ -133,6 +172,12 @@ class WeatherSettingsUITests(unittest.TestCase):
     def test_weather_overlay_does_not_intercept_mouse_input(self):
         self.assertTrue(self.window.weather_layer.testAttribute(Qt.WA_TransparentForMouseEvents))
 
+    def test_weather_animation_targets_sixty_fps_with_precise_timer(self):
+        timer = self.window.weather_layer.timer
+
+        self.assertEqual(timer.interval(), 16)
+        self.assertEqual(timer.timerType(), Qt.PreciseTimer)
+
     def test_visible_weather_layer_tracks_panels_and_stops_when_hidden(self):
         self.window.weather_mode.setCurrentIndex(1)
         self.window.show()
@@ -143,6 +188,21 @@ class WeatherSettingsUITests(unittest.TestCase):
         self.assertTrue(self.window.weather_layer.timer.isActive())
         self.window.weather_layer.hide()
         self.assertFalse(self.window.weather_layer.timer.isActive())
+
+    def test_entering_a_tab_adds_small_drifts_and_keeps_existing_snow(self):
+        self.window.weather_mode.setCurrentIndex(1)
+        self.window.show()
+        self.qt.processEvents()
+        self.window.weather_layer._advance()
+        sidebar_depth = self.window.weather_layer.simulation.snow_depth('sidebar')
+
+        self.window.nav.setCurrentRow(1)
+        self.assertTrue(self.window.weather_layer._surfaces_dirty)
+        self.window.weather_layer._advance()
+        services_key = f'surface-{id(self.window.services)}'
+
+        self.assertGreater(self.window.weather_layer.simulation.snow_depth(services_key), 0)
+        self.assertEqual(self.window.weather_layer.simulation.snow_depth('sidebar'), sidebar_depth)
 
 
 if __name__ == '__main__':
