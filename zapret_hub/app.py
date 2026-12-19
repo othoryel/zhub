@@ -242,7 +242,7 @@ class Window(QMainWindow):
         self.button(page,'Скопировать безопасную диагностику',self.copy_diagnostics)
         page=self.page('Настройки','Выбирай погодный эффект для интерфейса.')
         page.addWidget(QLabel('Погодный эффект'))
-        weather_hint=QLabel('Снег ложится на закруглённые края и осыпается с кромок. Проведи курсором по сугробу чтобы сдвинуть его.')
+        weather_hint=QLabel('Снег сохраняет волнистый рельеф даже в плотных сугробах. Проведи курсором по снегу чтобы он разлетелся и растаял.')
         weather_hint.setObjectName('subtitle');weather_hint.setWordWrap(True);page.addWidget(weather_hint)
         self.weather_mode=QComboBox();self.weather_mode.setAccessibleName('Погодный эффект в интерфейсе')
         for mode,title in [('off','Выключено'),('snow','Снег'),('rain','Дождь')]:self.weather_mode.addItem(title,mode)

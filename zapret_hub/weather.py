@@ -11,6 +11,7 @@ WEATHER_MODES = ('off', 'snow', 'rain')
 SNOW_SEGMENT_WIDTH = 4.0
 MAX_SNOW_DEPTH = 15.0
 SNOW_SOFT_LIMIT = 12.0
+MAX_WEATHER_PARTICLES = 220
 
 
 class WeatherSimulation:
@@ -26,6 +27,7 @@ class WeatherSimulation:
         self._rng = random.Random(seed)
         self._elapsed = 0.0
         self._last_cursor = None
+        self._touching_snow = set()
 
     def set_mode(self, mode):
         if mode not in WEATHER_MODES:
@@ -40,6 +42,7 @@ class WeatherSimulation:
         self._spawn_credit = 0.0
         self._elapsed = 0.0
         self._last_cursor = None
+        self._touching_snow.clear()
 
     def set_surfaces(self, surfaces):
         """Update surfaces from (key, x, y, width, height[, corner_radius]) tuples."""
@@ -84,10 +87,12 @@ class WeatherSimulation:
             spill_credit = layer.get('spill_credit', {'left': 0.0, 'right': 0.0}) if layer else {
                 'left': 0.0, 'right': 0.0,
             }
+            ripple_phase = layer['ripple_phase'] if layer and 'ripple_phase' in layer else self._rng.uniform(0, math.tau)
             self.surface_layers[key] = {
                 'x': float(x), 'y': float(y), 'width': float(width),
                 'height': float(height), 'radius': max(0.0, radius),
                 'heights': heights, 'spill_credit': spill_credit,
+                'ripple_phase': ripple_phase,
             }
         self._visible_surface_keys = visible
         self._active_surfaces = [
@@ -134,6 +139,26 @@ class WeatherSimulation:
             return layer['y']
         return layer['y'] + radius - math.sqrt(max(0.0, radius * radius - dx * dx))
 
+    @staticmethod
+    def wavy_snow_depth(layer, index):
+        """Return the visible snow height at a segment, including its ripple."""
+        phase = layer.get('ripple_phase', 0.0)
+        depth = layer['heights'][index]
+        amplitude = min(2.4, depth * 0.2)
+        wave = (
+            0.65 * math.sin(index * 0.34 + phase)
+            + 0.35 * math.sin(index * 0.78 + phase * 1.7)
+        )
+        return max(0.0, min(MAX_SNOW_DEPTH, depth + amplitude * wave))
+
+    @staticmethod
+    def wavy_snow_profile(layer):
+        """Add a shallow, persistent contour ripple even on packed snow."""
+        return [
+            WeatherSimulation.wavy_snow_depth(layer, index)
+            for index in range(len(layer['heights']))
+        ]
+
     def step(self, dt, width, height, cursor=None):
         if self.mode == 'off' or dt <= 0:
             return
@@ -150,9 +175,24 @@ class WeatherSimulation:
             self._spawn_credit = min(self._spawn_credit, 1.0)
 
         active = self._active_surfaces
+        snow_profiles = {
+            layer['key']: self.wavy_snow_profile(layer)
+            for layer in active
+        } if self.mode == 'snow' else {}
         survivors = []
         for particle in self.particles:
             kind = particle['kind']
+            if kind == 'snow_puff':
+                particle['life'] -= dt
+                if particle['life'] > 0:
+                    particle['x'] += particle['vx'] * dt
+                    particle['y'] += particle['vy'] * dt
+                    particle['vx'] *= max(0.0, 1.0 - dt * 1.1)
+                    particle['vy'] += 165.0 * dt
+                    fraction = particle['life'] / max(0.01, particle['max_life'])
+                    particle['alpha'] = int(particle['start_alpha'] * fraction)
+                    survivors.append(particle)
+                continue
             if kind == 'splash':
                 particle['life'] -= dt
                 particle['x'] += particle['vx'] * dt
@@ -172,15 +212,17 @@ class WeatherSimulation:
             particle['x'] += particle['vx'] * dt
             particle['y'] += particle['vy'] * dt
 
-            impact = self._find_impact(particle, old_y, active)
+            impact = self._find_impact(particle, old_y, active, snow_profiles)
             if impact:
                 layer, hit_x, hit_y = impact
                 if kind == 'snow':
                     amount = particle.get('snow_amount', 0.55 + particle['radius'] * 0.38)
                     self.deposit_snow(layer['key'], hit_x, amount)
+                    if layer['key'] in snow_profiles:
+                        snow_profiles[layer['key']] = self.wavy_snow_profile(layer)
                 else:
                     for _ in range(2):
-                        if len(survivors) + len(self.particles) < 220:
+                        if len(survivors) + len(self.particles) < MAX_WEATHER_PARTICLES:
                             survivors.append({
                                 'kind': 'splash', 'x': hit_x, 'y': hit_y,
                                 'vx': self._rng.choice((-1, 1)) * self._rng.uniform(22.0, 70.0),
@@ -196,6 +238,7 @@ class WeatherSimulation:
             self._move_snow_with_cursor(cursor, dt, active)
         elif cursor is None:
             self._last_cursor = None
+            self._touching_snow.clear()
         if self.mode == 'snow':
             self._slide_snow_from_rounded_edges(dt, active)
 
@@ -216,7 +259,7 @@ class WeatherSimulation:
         }
 
     @staticmethod
-    def _find_impact(particle, old_y, surfaces):
+    def _find_impact(particle, old_y, surfaces, snow_profiles=None):
         kind = particle['kind']
         x = particle['x']
         candidates = []
@@ -226,7 +269,9 @@ class WeatherSimulation:
                 if kind == 'snow':
                     index = min(len(layer['heights']) - 1,
                                 int((x - layer['x']) / layer['width'] * len(layer['heights'])))
-                    top -= layer['heights'][index]
+                    profile = (snow_profiles or {}).get(layer.get('key'))
+                    depth = profile[index] if profile and index < len(profile) else layer['heights'][index]
+                    top -= depth
                 if old_y <= top <= particle['y']:
                     candidates.append((top, layer))
         if not candidates:
@@ -312,6 +357,7 @@ class WeatherSimulation:
         push_direction = (1 if cursor_delta > 0.5 else -1 if cursor_delta < -0.5 else 0)
         self._last_cursor = (cursor_x, cursor_y)
         move_per_segment = min(2.0, max(0.35, dt * 90.0))
+        touched_snow = set()
         for layer in surfaces:
             count = len(layer['heights'])
             if not layer['x'] - 12 <= cursor_x < layer['x'] + layer['width'] + 12:
@@ -326,31 +372,67 @@ class WeatherSimulation:
                 if depth <= 0 or moved_segments >= 3:
                     continue
                 center_x = layer['x'] + (index + 0.5) * layer['width'] / count
-                pile_top = layer['y'] - depth
-                if abs(cursor_x - center_x) > 15 or not (pile_top - 7 <= cursor_y <= layer['y'] + 10):
+                support_y = self.surface_y(layer, center_x)
+                pile_top = support_y - depth
+                if abs(cursor_x - center_x) > 15 or not (pile_top - 7 <= cursor_y <= support_y + 10):
                     continue
+                contact_key = (layer.get('key', id(layer)), index)
+                first_contact = contact_key not in self._touching_snow
+                touched_snow.add(contact_key)
                 if push_direction:
                     direction = push_direction
                 else:
                     neighbors = [neighbor for neighbor in (index - 1, index + 1) if 0 <= neighbor < count]
                     lower = [neighbor for neighbor in neighbors if layer['heights'][neighbor] < depth - 0.04]
-                    if not lower:
-                        continue
-                    direction = min(lower, key=lambda neighbor: layer['heights'][neighbor]) - index
+                    if lower:
+                        direction = min(lower, key=lambda neighbor: layer['heights'][neighbor]) - index
+                    elif neighbors:
+                        direction = self._rng.choice(neighbors) - index
+                    else:
+                        direction = 0
                 target = index + direction
                 if not 0 <= target < count:
                     target = index - direction
-                if not 0 <= target < count:
+                available = max(0.0, MAX_SNOW_DEPTH - layer['heights'][target] - changes[target]) if 0 <= target < count else 0.0
+                budget = min(depth, move_per_segment)
+                burst = budget * 0.6 if first_contact else 0.0
+                if burst > 0 and not self._emit_snow_puff(center_x, pile_top, burst):
+                    burst = 0.0
+                transferred = min(budget - burst, available)
+                removed = burst + transferred
+                if removed <= 0:
                     continue
-                available = max(0.0, MAX_SNOW_DEPTH - layer['heights'][target] - changes[target])
-                moved = min(depth, move_per_segment, available)
-                if moved <= 0:
-                    continue
-                changes[index] -= moved
-                changes[target] += moved
+                changes[index] -= removed
+                if transferred > 0:
+                    changes[target] += transferred
                 moved_segments += 1
             for index, change in enumerate(changes):
                 layer['heights'][index] = max(0.0, min(MAX_SNOW_DEPTH, layer['heights'][index] + change))
+        self._touching_snow = touched_snow
+
+    def _emit_snow_puff(self, x, y, amount):
+        if amount <= 0 or len(self.particles) >= MAX_WEATHER_PARTICLES:
+            return False
+        count = min(8, max(3, round(amount * 4)))
+        emitted = 0
+        for _ in range(count):
+            if len(self.particles) >= MAX_WEATHER_PARTICLES:
+                break
+            angle = self._rng.uniform(0.0, math.tau)
+            speed = self._rng.uniform(35.0, 115.0)
+            life = self._rng.uniform(0.32, 0.68)
+            alpha = self._rng.randint(190, 250)
+            self.particles.append({
+                'kind': 'snow_puff', 'x': x + self._rng.uniform(-2.0, 2.0),
+                'y': y + self._rng.uniform(-1.5, 1.5),
+                'vx': math.cos(angle) * speed,
+                'vy': math.sin(angle) * speed - 24.0,
+                'radius': self._rng.uniform(1.0, 2.0),
+                'alpha': alpha, 'start_alpha': alpha,
+                'life': life, 'max_life': life,
+            })
+            emitted += 1
+        return emitted > 0
 
 
 class WeatherLayer(QWidget):
@@ -480,9 +562,10 @@ class WeatherLayer(QWidget):
             if key not in active or not any(layer['heights']):
                 continue
             count = len(layer['heights'])
+            wavy = self.simulation.wavy_snow_profile(layer)
             smooth = [
-                (layer['heights'][max(0, i - 1)] + 2 * depth + layer['heights'][min(count - 1, i + 1)]) / 4
-                for i, depth in enumerate(layer['heights'])
+                (wavy[max(0, i - 1)] + 2 * depth + wavy[min(count - 1, i + 1)]) / 4
+                for i, depth in enumerate(wavy)
             ]
             left = layer['x']
             segment_width = layer['width'] / count
@@ -535,6 +618,17 @@ class WeatherLayer(QWidget):
             painter.drawPath(contour)
             painter.setPen(Qt.NoPen)
         for particle in self.simulation.particles:
+            if particle['kind'] == 'snow_puff':
+                alpha = particle['alpha']
+                radius = particle['radius']
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(205, 222, 249, alpha // 3))
+                painter.drawEllipse(particle['x'] - radius * 1.8, particle['y'] - radius * 1.8,
+                                    radius * 3.6, radius * 3.6)
+                painter.setBrush(QColor(248, 251, 255, alpha))
+                painter.drawEllipse(particle['x'] - radius, particle['y'] - radius,
+                                    radius * 2, radius * 2)
+                continue
             if particle['kind'] != 'snow':
                 continue
             color = QColor(245, 249, 255, particle['alpha'])

@@ -10,7 +10,7 @@ from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QApplication
 
 from zapret_hub import app as ui
-from zapret_hub.weather import MAX_SNOW_DEPTH, SNOW_SOFT_LIMIT, WeatherSimulation
+from zapret_hub.weather import MAX_SNOW_DEPTH, MAX_WEATHER_PARTICLES, SNOW_SOFT_LIMIT, WeatherSimulation
 
 
 class WeatherSimulationTests(unittest.TestCase):
@@ -71,6 +71,39 @@ class WeatherSimulationTests(unittest.TestCase):
         self.assertTrue(saw_edge_fall)
         self.assertAlmostEqual(remaining_mass, initial_mass, places=5)
 
+    def test_snow_profile_stays_wavy_at_the_maximum_depth(self):
+        layer = self.weather.surface_layers['panel']
+        layer['heights'][:] = [MAX_SNOW_DEPTH] * len(layer['heights'])
+
+        profile = self.weather.wavy_snow_profile(layer)
+
+        self.assertGreater(max(profile) - min(profile), 1.0)
+        self.assertLessEqual(max(profile), MAX_SNOW_DEPTH)
+        self.assertGreater(min(profile), MAX_SNOW_DEPTH - 3.0)
+
+    def test_snow_puffs_fade_and_disappear(self):
+        self.weather._spawn_credit = -1000
+        self.weather.particles.append({
+            'kind': 'snow_puff', 'x': 30.0, 'y': 10.0, 'vx': 40.0, 'vy': -20.0,
+            'radius': 1.2, 'alpha': 230, 'start_alpha': 230, 'life': 0.15, 'max_life': 0.15,
+        })
+
+        self.weather.step(0.05, 80, 100)
+        puff = next(particle for particle in self.weather.particles if particle['kind'] == 'snow_puff')
+        self.assertLess(puff['alpha'], puff['start_alpha'])
+
+        self.weather.step(0.1, 80, 100)
+
+        self.assertFalse(any(particle['kind'] == 'snow_puff' for particle in self.weather.particles))
+
+    def test_cursor_puffs_respect_the_particle_limit(self):
+        self.weather.particles = [{'kind': 'snow'}] * MAX_WEATHER_PARTICLES
+
+        emitted = self.weather._emit_snow_puff(20.0, 10.0, 2.0)
+
+        self.assertFalse(emitted)
+        self.assertEqual(len(self.weather.particles), MAX_WEATHER_PARTICLES)
+
     def test_excess_snow_falls_from_square_panel_edges_too(self):
         self.weather.set_surfaces([('square', 500, 20, 100, 60)])
         layer = self.weather.surface_layers['square']
@@ -83,16 +116,30 @@ class WeatherSimulationTests(unittest.TestCase):
 
         self.assertTrue(any(particle.get('snow_amount', 0) > 0 for particle in self.weather.particles))
 
-    def test_cursor_contact_moves_existing_snow_without_adding_particles(self):
+    def test_cursor_contact_scatters_existing_snow_as_fading_puffs(self):
         self.weather.deposit_snow('panel', 18, 8)
         before = self.weather.snow_depth('panel')
         old_heights = list(self.weather.surface_layers['panel']['heights'])
 
         self.weather.step(1 / 60, 80, 100, cursor=(18, 2))
 
-        self.assertAlmostEqual(self.weather.snow_depth('panel'), before)
+        self.assertLess(self.weather.snow_depth('panel'), before)
         self.assertNotEqual(self.weather.surface_layers['panel']['heights'], old_heights)
-        self.assertEqual(len(self.weather.particles), 0)
+        self.assertTrue(any(particle['kind'] == 'snow_puff' for particle in self.weather.particles))
+
+    def test_cursor_brush_reaches_snow_on_a_rounded_corner(self):
+        self.weather.set_surfaces([('rounded', 100, 20, 100, 60, 20)])
+        layer = self.weather.surface_layers['rounded']
+        layer['heights'][:] = [0.0] * len(layer['heights'])
+        layer['heights'][0] = 8.0
+        cursor_x = 102.0
+        cursor_y = self.weather.surface_y(layer, cursor_x) - 8.0
+        before = sum(layer['heights'])
+
+        self.weather._move_snow_with_cursor((cursor_x, cursor_y), 1 / 60, [layer])
+
+        self.assertLess(sum(layer['heights']), before)
+        self.assertTrue(any(particle['kind'] == 'snow_puff' for particle in self.weather.particles))
 
     def test_new_panels_start_with_visible_separate_snow_drifts(self):
         heights = self.weather.surface_layers['panel']['heights']
@@ -120,7 +167,7 @@ class WeatherSimulationTests(unittest.TestCase):
         self.assertLess(heights[source], 8.0)
         self.assertGreater(heights[target], 0.0)
 
-    def test_cursor_moves_existing_snow_forward_without_creating_more(self):
+    def test_cursor_moves_and_scatters_existing_snow_forward(self):
         layer = self.weather.surface_layers['panel']
         heights = layer['heights']
         heights[:] = [0.0] * len(heights)
@@ -135,12 +182,12 @@ class WeatherSimulationTests(unittest.TestCase):
 
         self.weather.step(1 / 60, 80, 100, cursor=(cursor_x, cursor_y))
 
-        self.assertAlmostEqual(self.weather.snow_depth('panel'), before)
+        self.assertLess(self.weather.snow_depth('panel'), before)
         self.assertLess(heights[source], 5.0)
         self.assertGreater(heights[target], 0.0)
-        self.assertEqual(len(self.weather.particles), 0)
+        self.assertTrue(any(particle['kind'] == 'snow_puff' for particle in self.weather.particles))
 
-    def test_cursor_brushing_preserves_snow_mass_across_a_drag(self):
+    def test_cursor_brushing_scatters_snow_across_a_drag(self):
         layer = self.weather.surface_layers['panel']
         heights = layer['heights']
         heights[:] = [0.0] * len(heights)
@@ -154,10 +201,10 @@ class WeatherSimulationTests(unittest.TestCase):
         for offset in range(-6, 13, 2):
             self.weather._move_snow_with_cursor((center_x + offset, cursor_y), 1 / 60, [layer])
 
-        self.assertAlmostEqual(sum(heights), before, places=6)
+        self.assertLess(sum(heights), before)
         self.assertLess(heights[source], 10.0)
         self.assertNotEqual(heights, [0.0] * len(heights))
-        self.assertEqual(self.weather.particles, [])
+        self.assertTrue(any(particle['kind'] == 'snow_puff' for particle in self.weather.particles))
 
     def test_snow_deposit_spreads_over_neighbouring_segments(self):
         before = self.weather.snow_depth('panel')
@@ -318,7 +365,7 @@ class WeatherSettingsUITests(unittest.TestCase):
         services_key = f'surface-{id(self.window.services)}'
 
         self.assertGreater(self.window.weather_layer.simulation.snow_depth(services_key), 0)
-        self.assertEqual(self.window.weather_layer.simulation.snow_depth('sidebar'), sidebar_depth)
+        self.assertAlmostEqual(self.window.weather_layer.simulation.snow_depth('sidebar'), sidebar_depth)
 
 
 if __name__ == '__main__':
