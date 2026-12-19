@@ -1,7 +1,7 @@
 import os
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from PySide6.QtWidgets import QApplication
 from zapret_hub import app as ui
 
@@ -23,6 +23,20 @@ class UITests(unittest.TestCase):
   self.w.tray.hide();self.w.hide();self.w.deleteLater();self.qt.processEvents();self.p1.stop();self.p2.stop()
  def test_power_animation_runs_continuously(self):
   self.assertTrue(self.w.power._animation_timer.isActive());self.assertLessEqual(self.w.power._animation_timer.interval(),50)
+ def test_application_identity_matches_the_desktop_launcher(self):
+  qt_app=Mock()
+  with patch.object(ui,'QApplication',return_value=qt_app),patch.object(ui,'Window') as window_type,patch.object(ui.sys,'exit'):
+   ui.main()
+  qt_app.setApplicationName.assert_called_once_with('zhub')
+  qt_app.setDesktopFileName.assert_called_once_with('zapret-hub')
+  window_type.return_value.show.assert_called_once_with()
+  self.assertFalse(self.w.windowIcon().isNull())
+  from pathlib import Path
+  root=Path(__file__).resolve().parents[1]
+  for installer in ('install.sh','update.sh'):
+   desktop_source=(root/installer).read_text()
+   self.assertIn('Icon=/opt/zapret-hub/assets/zhub.svg',desktop_source)
+   self.assertIn('StartupWMClass=zhub',desktop_source)
  def test_refresh_coalesces_overlapping_status_requests(self):
   scheduled=[];self.w.task=lambda fn,success,error=None:scheduled.append((fn,success,error))
   self.w.polling=False;self.w.refresh();self.w.refresh()

@@ -776,7 +776,7 @@ class Window(QMainWindow):
 
 
 def main():
-    app=QApplication(sys.argv);app.setStyleSheet(STYLE);window=Window();window.show()
+    app=QApplication(sys.argv);app.setApplicationName('zhub');app.setDesktopFileName('zapret-hub');app.setStyleSheet(STYLE);window=Window();window.show()
     if '--screenshot' in sys.argv:
         def capture():
             if window.tasks:QTimer.singleShot(100,capture);return

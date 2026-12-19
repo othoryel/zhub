@@ -51,6 +51,7 @@ Comment=Purple network and VPN controller
 Exec=/usr/local/bin/zapret-hub
 Icon=/opt/zapret-hub/assets/zhub.svg
 Categories=Network;
+StartupWMClass=zhub
 Terminal=false
 DESKTOP
 systemctl daemon-reload
