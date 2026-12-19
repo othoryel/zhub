@@ -1,0 +1,149 @@
+import os
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtWidgets import QApplication
+
+from zapret_hub import app as ui
+from zapret_hub.weather import WeatherSimulation
+
+
+class WeatherSimulationTests(unittest.TestCase):
+    def setUp(self):
+        self.weather = WeatherSimulation(seed=7)
+        self.weather.set_mode('snow')
+        self.weather.set_surfaces([('panel', 0, 10, 80, 28)])
+
+    def test_snow_lands_and_accumulates_on_panel_top(self):
+        self.weather.particles.append({
+            'kind': 'snow', 'x': 18.0, 'y': 9.0, 'vx': 0.0,
+            'vy': 40.0, 'radius': 2.0, 'alpha': 220,
+        })
+
+        self.weather.step(0.05, 80, 100)
+
+        self.assertGreater(self.weather.snow_depth('panel'), 0)
+
+    def test_cursor_contact_sheds_snow_as_falling_particles(self):
+        self.weather.deposit_snow('panel', 18, 8)
+        before = self.weather.snow_depth('panel')
+
+        self.weather.step(0.05, 80, 100, cursor=(18, 2))
+
+        self.assertLess(self.weather.snow_depth('panel'), before)
+        self.assertTrue(any(p['kind'] == 'snow' and p['vy'] > 0 for p in self.weather.particles))
+
+    def test_snow_deposit_spreads_over_neighbouring_segments(self):
+        self.weather.deposit_snow('panel', 18, 8)
+
+        heights = self.weather.surface_layers['panel']['heights']
+
+        self.assertAlmostEqual(self.weather.snow_depth('panel'), 8)
+        self.assertEqual(sum(depth > 0 for depth in heights), 3)
+
+    def test_rain_impact_on_panel_creates_splash(self):
+        self.weather.set_mode('rain')
+        self.weather.set_surfaces([('panel', 0, 10, 80, 28)])
+        self.weather.particles.append({
+            'kind': 'rain', 'x': 18.0, 'y': 8.0, 'vx': 0.0,
+            'vy': 60.0, 'radius': 1.0, 'alpha': 180,
+        })
+
+        self.weather.step(0.05, 80, 100)
+
+        self.assertTrue(any(p['kind'] == 'splash' for p in self.weather.particles))
+
+    def test_invalid_weather_mode_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.weather.set_mode('hail')
+
+
+class WeatherSettingsUITests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.qt = QApplication.instance() or QApplication([])
+        cls.qt.setStyleSheet(ui.STYLE)
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.settings = QSettings(str(Path(self.temp.name) / 'settings.ini'), QSettings.IniFormat)
+        self.settings.clear()
+        self.settings.sync()
+        self.settings_patch = patch.object(ui, 'QSettings', return_value=self.settings)
+        self.settings_patch.start()
+        self.rpc_patch = patch.object(ui, 'rpc', return_value={
+            'installed': True, 'api_version': 6, 'mode': 'off', 'zapret_active': False,
+            'busy': '', 'auto': True, 'next_check': 0, 'favorites': [],
+            'favorite_services': [], 'notifications': True, 'simple_mode': True,
+            'undo_available': False, 'strategy': '', 'strategies': [], 'catalog': [],
+            'services': [], 'profiles': [], 'rules': [], 'history': [], 'results': {},
+        })
+        self.rpc_patch.start()
+        self.window = ui.Window()
+        self.window.timer.stop()
+        for task in list(self.window.tasks):
+            task.wait()
+        self.qt.processEvents()
+
+    def tearDown(self):
+        self.window.tray.hide()
+        self.window.hide()
+        self.window.deleteLater()
+        self.qt.processEvents()
+        self.rpc_patch.stop()
+        self.settings_patch.stop()
+        self.temp.cleanup()
+
+    def test_settings_switch_between_off_snow_and_rain_and_persist_choice(self):
+        self.assertEqual(self.window.weather_mode.currentData(), 'off')
+        self.window.weather_mode.setCurrentIndex(1)
+        self.assertEqual(self.window.weather_layer.mode, 'snow')
+        self.assertEqual(self.settings.value('weather/mode'), 'snow')
+
+        self.window.weather_mode.setCurrentIndex(2)
+        self.assertEqual(self.window.weather_layer.mode, 'rain')
+        self.assertEqual(self.settings.value('weather/mode'), 'rain')
+
+        self.window.weather_mode.setCurrentIndex(0)
+        self.assertEqual(self.window.weather_layer.mode, 'off')
+        self.assertEqual(self.settings.value('weather/mode'), 'off')
+
+    def test_saved_weather_mode_is_restored_when_window_is_recreated(self):
+        self.window.weather_mode.setCurrentIndex(2)
+        self.settings.sync()
+        reopened = ui.Window()
+        reopened.timer.stop()
+        for task in list(reopened.tasks):
+            task.wait()
+        self.qt.processEvents()
+        try:
+            self.assertEqual(reopened.weather_mode.currentData(), 'rain')
+            self.assertEqual(reopened.weather_layer.mode, 'rain')
+        finally:
+            reopened.tray.hide()
+            reopened.hide()
+            reopened.deleteLater()
+            self.qt.processEvents()
+
+    def test_weather_overlay_does_not_intercept_mouse_input(self):
+        self.assertTrue(self.window.weather_layer.testAttribute(Qt.WA_TransparentForMouseEvents))
+
+    def test_visible_weather_layer_tracks_panels_and_stops_when_hidden(self):
+        self.window.weather_mode.setCurrentIndex(1)
+        self.window.show()
+        self.qt.processEvents()
+        self.window.weather_layer._advance()
+
+        self.assertIn('note', self.window.weather_layer._visible_keys)
+        self.assertTrue(self.window.weather_layer.timer.isActive())
+        self.window.weather_layer.hide()
+        self.assertFalse(self.window.weather_layer.timer.isActive())
+
+
+if __name__ == '__main__':
+    unittest.main()
