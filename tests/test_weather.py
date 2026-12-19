@@ -42,7 +42,8 @@ class WeatherSimulationTests(unittest.TestCase):
         heights = self.weather.surface_layers['panel']['heights']
 
         self.assertGreater(self.weather.snow_depth('panel'), 0)
-        self.assertTrue(all(depth > 0 for depth in heights))
+        self.assertTrue(any(depth == 0 for depth in heights))
+        self.assertTrue(any(depth > 0 for depth in heights))
         self.assertLess(max(heights), 6)
 
     def test_cursor_pushes_snow_sideways_like_a_small_avalanche(self):

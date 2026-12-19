@@ -49,12 +49,17 @@ class WeatherSimulation:
             count = max(1, math.ceil(width / SNOW_SEGMENT_WIDTH))
             layer = self.surface_layers.get(key)
             if layer is None:
-                phase = self._rng.uniform(0, math.tau)
-                baseline = self._rng.uniform(2.2, 2.9)
-                heights = [
-                    baseline + 0.35 * (1 + math.sin(index * 0.24 + phase)) + self._rng.uniform(-0.15, 0.15)
-                    for index in range(count)
-                ]
+                heights = [0.0] * count
+                spacing = self._rng.randint(10, 16)
+                center = self._rng.randrange(count)
+                while center < count:
+                    radius = self._rng.uniform(2.0, 4.0)
+                    peak = self._rng.uniform(3.2, 4.4)
+                    for index in range(max(0, int(center - radius)), min(count, int(center + radius) + 1)):
+                        depth = peak * (1 - abs(index - center) / (radius + 1))
+                        if depth > 0.35:
+                            heights[index] = max(heights[index], depth + self._rng.uniform(-0.12, 0.12))
+                    center += spacing
             elif len(layer['heights']) == count:
                 heights = layer['heights']
             else:
