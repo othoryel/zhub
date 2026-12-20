@@ -6,7 +6,7 @@ ZapretHub (ZHub) runs Zapret 2 and a VPN on Windows and Arch Linux. Choose a rou
 
 **Download  [Windows x64](https://github.com/othoryel/zhub/releases/download/v1.0/ZHub-1.0-Setup-x64.exe) · [Arch Linux](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-arch-linux.sh)**
 
-[Windows ZIP](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64.zip) · [SHA-256](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) · [1.0 source](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-source.zip)
+[Windows Portable (ZIP)](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64-portable.zip) · [SHA-256](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) · [1.0 source](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-source.zip)
 
 ![ZHub routes Firefox through the VPN, Discord through Zapret and Steam directly.](docs/zhub-banner.en.svg)
 
