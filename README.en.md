@@ -16,9 +16,9 @@ ZHub manages VPN profiles and per-app routes on **Arch Linux** and **Windows 10/
 | Arch Linux x86_64 | [zhub-1.0-arch-linux.sh](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-arch-linux.sh) | Run `bash zhub-1.0-arch-linux.sh` in a terminal. |
 | Source code | [ZIP](https://github.com/othoryel/zhub/archive/refs/tags/v1.0.zip) · [tar.gz](https://github.com/othoryel/zhub/archive/refs/tags/v1.0.tar.gz) | See [Build from source](#build-from-source). |
 
-Windows Setup adds ZHub to the Start menu. If Microsoft Edge WebView2 is missing, installing it requires an internet connection. ZHub Setup is unsigned. [Setup SHA-256](https://github.com/othoryel/zhub/releases/download/v1.0/ZHub-1.0-Setup-x64.exe.sha256) · [Optional Windows portable ZIP](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64.zip)
+Windows Setup adds ZHub to the Start menu. If Microsoft Edge WebView2 is missing, installing it requires an internet connection. ZHub Setup is unsigned. [Optional Windows portable ZIP](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64.zip)
 
-For the Arch installer and the Windows portable ZIP, check their hashes against [SHA256SUMS.txt](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) before running it. On Windows, changing network routes may require administrator rights. The Arch installer builds the app locally and asks for elevated permissions when it needs to install system files or configure the background service. Installing over a previous copy keeps your settings, but it’s worth exporting a backup first.
+For either installer or the Windows portable ZIP, check the hash against [SHA256SUMS.txt](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) before running it. On Windows, changing network routes may require administrator rights. The Arch installer builds the app locally and asks for elevated permissions when it needs to install system files or configure the background service. Installing over a previous copy keeps your settings, but it’s worth exporting a backup first.
 
 ## What it does
 
