@@ -54,6 +54,8 @@ LangString WrongPlatform ${LANG_ENGLISH} "ZHub requires 64-bit Windows 10 or Win
 LangString WrongPlatform ${LANG_RUSSIAN} "Для ZHub нужна 64-разрядная Windows 10 или Windows 11 на процессоре x64."
 LangString ExistingFiles ${LANG_ENGLISH} "A different copy of ZHub is already in $INSTDIR. Move it before installing."
 LangString ExistingFiles ${LANG_RUSSIAN} "В $INSTDIR уже есть другая копия ZHub. Перенесите её перед установкой."
+LangString RepairCopy ${LANG_ENGLISH} "ZHub 1.0 was found in $INSTDIR without a matching installation record. Update the program files here and register this copy in Windows?"
+LangString RepairCopy ${LANG_RUSSIAN} "В $INSTDIR найдена копия ZHub 1.0 без соответствующей записи об установке. Обновить файлы программы в этой папке и зарегистрировать её в Windows?"
 LangString CloseApp ${LANG_ENGLISH} "Close ZHub and its background process before continuing."
 LangString CloseApp ${LANG_RUSSIAN} "Закройте ZHub и его фоновый процесс перед продолжением."
 LangString MissingRuntime ${LANG_ENGLISH} "ZHub needs Microsoft Edge WebView2. Setup can install it from Microsoft now (internet required). Continue?"
@@ -114,10 +116,33 @@ Function .onInit
   SetRegView 32
   ReadRegStr $0 HKCU "${ARP}" "InstallLocation"
   ${If} $0 != $INSTDIR
-    IfFileExists "$INSTDIR\zhub.exe" foreign
+    IfFileExists "$INSTDIR\zhub.exe" check_copy
     IfFileExists "$INSTDIR\zhub-daemon.exe" foreign
     IfFileExists "$INSTDIR\Uninstall.exe" foreign
   ${EndIf}
+  Return
+check_copy:
+  ; A portable or orphaned 1.0 install must match the shipped layout.
+  ; Never adopt it silently or redirect an existing registration elsewhere.
+  StrCmp $0 "" 0 foreign
+  IfFileExists "$INSTDIR\zhub-daemon.exe" 0 foreign
+  IfFileExists "$INSTDIR\THIRD_PARTY_NOTICES.md" 0 foreign
+  ClearErrors
+  GetDLLVersion "$INSTDIR\zhub.exe" $1 $2
+  IfErrors foreign
+  IntCmp $1 65536 0 foreign foreign
+  ClearErrors
+  FileOpen $1 "$INSTDIR\README.txt" r
+  IfErrors foreign
+  FileRead $1 $2
+  FileClose $1
+  StrCmp $2 "ZHub 1.0 for Windows 10/11 x64$\r$\n" confirm
+  StrCmp $2 "ZHub 1.0 for Windows 10/11 x64$\n" confirm foreign
+confirm:
+  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "$(RepairCopy)" /SD IDNO IDYES repair
+  SetErrorLevel 1
+  Abort
+repair:
   Return
 foreign:
   MessageBox MB_OK|MB_ICONSTOP "$(ExistingFiles)" /SD IDOK
@@ -139,6 +164,7 @@ FunctionEnd
 Section "ZHub"
   !insertmacro RequireClosed "$INSTDIR\zhub.exe"
   !insertmacro RequireClosed "$INSTDIR\zhub-daemon.exe"
+  !insertmacro RequireClosed "$INSTDIR\Uninstall.exe"
 
   Call WebView2Version
   Pop $0
