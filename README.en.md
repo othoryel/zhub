@@ -68,4 +68,4 @@ npm --prefix ui test
 
 ### Upgrading from an older version
 
-The current Rust and Tauri release is **1.0**. The previous Python app used the tag [v2.0.0](https://github.com/othoryel/zhub/releases/tag/v2.0.0). If its update checker doesn’t offer 1.0, download the release manually.
+If the older Python app doesn’t offer an update, download [ZHub 1.0](https://github.com/othoryel/zhub/releases/tag/v1.0) manually.
