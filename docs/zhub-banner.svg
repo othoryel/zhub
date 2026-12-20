@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="title description">
+  <title id="title">ZHub 1.0</title>
+  <desc id="description">A dark route map with blue and green tracks connecting Firefox and Steam through the ZHub junction.</desc>
+  <defs>
+    <linearGradient id="bg" x2="100%" y2="30%" gradientUnits="objectBoundingBox"><stop stop-color="#0b121d"/><stop offset=".55" stop-color="#0d1928"/><stop offset="1" stop-color="#102035"/></linearGradient>
+    <pattern id="grid" width="26" height="26" patternUnits="userSpaceOnUse"><path d="M26 0H0V26" fill="none" stroke="#90b5d5" stroke-opacity=".10" stroke-width="1"/></pattern>
+    <pattern id="dots" width="13" height="13" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#80b1d0" opacity=".2"/></pattern>
+    <linearGradient id="fade"><stop stop-color="#0c141f"/><stop offset=".72" stop-color="#0c141f" stop-opacity=".85"/><stop offset="1" stop-color="#0c141f" stop-opacity="0"/></linearGradient>
+    <linearGradient id="blue"><stop stop-color="#3989fa"/><stop offset="1" stop-color="#62d8ff"/></linearGradient>
+    <linearGradient id="green"><stop stop-color="#53b8c5"/><stop offset="1" stop-color="#65e4aa"/></linearGradient>
+    <clipPath id="frame"><rect x="1" y="1" width="1278" height="318" rx="22"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <path d="M0 0h1280v320H0z" fill="url(#bg)"/>
+    <path d="M510 0h770v320H510z" fill="url(#grid)"/>
+    <path d="M955 0h325v320H955z" fill="url(#dots)" opacity=".55"/>
+    <g fill="none" stroke="#203950" stroke-width="2">
+      <path d="M520 -2h111l44 44h137l46 46h136l57-57h231M540 321h102l52-52h89l58-58h178l39 39h221"/>
+      <path d="M510 123h151l62 62h48l66-66h146l54-54h243M636 320l63-63h118l26 26h240l56 37"/>
+    </g>
+    <rect x="0" y="0" width="665" height="320" fill="url(#fade)"/>
+    <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M681 99h88c34 0 56 48 92 48h52c43 0 75-62 116-62h166" stroke="#228ade" stroke-opacity=".08" stroke-width="19"/>
+      <path d="M681 220h88c34 0 56-48 92-48h52c43 0 75 62 116 62h166" stroke="#42bd95" stroke-opacity=".08" stroke-width="19"/>
+      <path d="M681 99h88c34 0 56 48 92 48h52c43 0 75-62 116-62h166" stroke="url(#blue)" stroke-width="4.5"/>
+      <path d="M681 220h88c34 0 56-48 92-48h52c43 0 75 62 116 62h166" stroke="url(#green)" stroke-width="4.5"/>
+    </g>
+    <g font-family="Consolas,Menlo,monospace" font-size="17" letter-spacing="1.3">
+      <text x="684" y="79" fill="#bad5ea">FIREFOX</text><text x="684" y="253" fill="#bad5ea">STEAM</text>
+      <text x="1195" y="65" text-anchor="end" fill="#87dfff">VPN</text><text x="1195" y="269" text-anchor="end" fill="#86e4be">DIRECT</text>
+    </g>
+    <g stroke-width="3">
+      <circle cx="681" cy="99" r="6" fill="#102135" stroke="#639cfc"/><circle cx="681" cy="220" r="6" fill="#102135" stroke="#63bec5"/>
+      <circle cx="1195" cy="85" r="8" fill="#102135" stroke="#66cfff"/><circle cx="1195" cy="234" r="8" fill="#102135" stroke="#6bdfaf"/>
+    </g>
+    <rect x="857" y="124" width="72" height="72" rx="19" fill="#122133" stroke="#49617c" stroke-width="1.5"/>
+    <circle cx="893" cy="160" r="22" fill="none" stroke="#42607e" stroke-width="2"/>
+    <path d="M893 138a22 22 0 0 1 19 11" fill="none" stroke="#52b5ff" stroke-width="3.2" stroke-linecap="round"/>
+    <path d="M884 152h17l-17 17h17" fill="none" stroke="#eaf4ff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="912" cy="149" r="3" fill="#58bfff"/>
+    <g font-family="Segoe UI,Arial,Helvetica,sans-serif">
+      <text x="54" y="205" font-size="126" font-weight="700" letter-spacing="-8" fill="#f2f6fb">ZHub</text>
+      <rect x="374" y="150" width="82" height="45" rx="22" fill="#142339" stroke="#41607b" stroke-width="1.5"/>
+      <text x="415" y="180" text-anchor="middle" font-family="Consolas,Menlo,monospace" font-size="22" fill="#a2d8ff">1.0</text>
+    </g>
+    <path d="M60 77h28" stroke="#67ccff" stroke-width="3" stroke-linecap="round"/>
+    <g fill="#b9c9d8" font-family="Consolas,Menlo,monospace" font-size="17" letter-spacing="2">
+      <text x="101" y="83">ARCH LINUX  /  WINDOWS</text>
+      <text x="60" y="262">RUST  ·  TAURI</text>
+    </g>
+    <g fill="none" stroke="#5d7c97" stroke-width="1.5" opacity=".55"><path d="M18 37V18h19M1244 18h18v19M1262 283v19h-18M37 302H18v-19"/></g>
+  </g><rect x="1" y="1" width="1278" height="318" rx="22" fill="none" stroke="#2b4054" stroke-width="2"/>
+</svg>

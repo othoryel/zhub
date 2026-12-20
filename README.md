@@ -1,50 +1,54 @@
-# ZHub 1.0
+**Русский** · [English](README.en.md)
 
-Русский · [English](README.en.md)
+![ZHub 1.0. Схема двух маршрутов: Firefox через VPN, Steam напрямую.](docs/zhub-banner.svg)
 
-ZHub управляет VPN-профилями и маршрутами приложений на **Arch Linux** и **Windows 10/11**. Например, можно направить Firefox через VPN, оставить Steam на прямом подключении и проверить, на каком этапе возникает ошибка.
+# Свой маршрут для каждого приложения
 
-[Скачать ZHub 1.0](https://github.com/othoryel/zhub/releases/tag/v1.0) · [История изменений](CHANGELOG.md)
+**Скачать:** **[Windows x64 (.exe)](https://github.com/othoryel/zhub/releases/download/v1.0/ZHub-1.0-Setup-x64.exe)** · **[Arch Linux (.sh)](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-arch-linux.sh)**
 
-![Главный экран ZHub с демонстрационными данными](docs/screenshots/overview.png)
+ZHub управляет VPN-профилями и соединениями на Windows 10/11 и Arch Linux. Например, браузер может работать через VPN, а Steam в это же время подключаться напрямую.
 
-## Скачать и установить
+[Портативная версия Windows](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64.zip) · [Контрольные суммы](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) · [Релиз 1.0](https://github.com/othoryel/zhub/releases/tag/v1.0)
 
-| Платформа | Файл | Как запустить |
-| --- | --- | --- |
-| Windows x64 | [ZHub-1.0-Setup-x64.exe](https://github.com/othoryel/zhub/releases/download/v1.0/ZHub-1.0-Setup-x64.exe) | Запустите установщик; распаковывать ничего не нужно. |
-| Arch Linux x86_64 | [zhub-1.0-arch-linux.sh](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-arch-linux.sh) | Выполните в терминале `bash zhub-1.0-arch-linux.sh`. |
-| Исходный код | [ZIP](https://github.com/othoryel/zhub/archive/refs/tags/v1.0.zip) · [tar.gz](https://github.com/othoryel/zhub/archive/refs/tags/v1.0.tar.gz) | См. [сборку из исходников](#сборка-из-исходников). |
+![Экран «Приложения»: Firefox использует VPN, для Steam выбран прямой маршрут. Демонстрационные данные.](docs/screenshots/routing.png)
 
-Установщик Windows добавляет ZHub в меню «Пуск». Если на компьютере нет Microsoft Edge WebView2, установка компонента потребует интернет. Установщик ZHub не подписан. [Портативный ZIP для Windows](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64.zip) (по желанию).
+## Установка
 
-Для установщиков Windows и Arch Linux, а также портативного ZIP сверьте контрольные суммы с [SHA256SUMS.txt](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) перед запуском. В Windows для изменения маршрутов могут понадобиться права администратора. Установщик Arch собирает приложение на вашем компьютере и запрашивает повышение прав, когда нужно установить системные файлы или настроить службу. При установке поверх предыдущей копии настройки сохраняются; перед обновлением всё равно стоит сделать резервную копию.
+**Windows 10/11 x64.** Установщик не подписан. Сверьте хеш скачанного EXE с [SHA256SUMS.txt](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt), затем запустите файл. ZHub появится в меню «Пуск». Если Microsoft Edge WebView2 ещё не установлен, для его загрузки понадобится интернет. Изменение сетевых маршрутов может потребовать прав администратора.
 
-## Что умеет ZHub
+**Arch Linux x86_64.** Откройте терминал в папке со скачанным файлом, проверьте его [контрольную сумму](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) и запустите:
 
-- Импортирует VPN-профили и подписки, группирует серверы и проверяет задержку, не переключая подключение.
-- Назначает маршрут отдельным приложениям: через VPN, Zapret или напрямую. Доступные варианты зависят от активных компонентов.
-- Показывает, на каком этапе возник сбой: DNS, TCP, TLS или HTTP.
-- Сохраняет настройки, правила маршрутизации и VPN-профили в защищённый паролем файл `.zhub`. Для восстановления понадобится тот же пароль.
+```bash
+bash zhub-1.0-arch-linux.sh
+```
 
-Сетевые компоненты настраиваются в разделе **Настройки**, профили добавляются в разделе **VPN**, а маршруты задаются в разделе **Приложения**. Чтобы применить новые правила к текущему подключению, нажмите **Применить и переподключить**.
+Скрипт собирает приложение локально и запрашивает повышение прав для установки системных файлов и настройки фоновой службы.
 
-ZHub управляет VPN-клиентами, но не предоставляет VPN-серверы. В приложении нет строгой блокировки трафика при обрыве VPN (kill switch): при отключении компонента приложение может выйти в сеть по другому маршруту.
+## Первое подключение
+
+1. **Настройки.** Настройте сетевые компоненты. ZHub управляет клиентами, но не предоставляет VPN-серверы.
+2. **VPN.** Импортируйте профиль или подписку. Проверить задержку сервера можно без переключения подключения.
+3. **Приложения.** Выберите маршрут для нужного приложения. Если соединение уже открыто, нажмите **«Применить и переподключить»**.
+
+**Если соединение не работает:** диагностика показывает, на каком этапе произошла ошибка: DNS, TCP, TLS или HTTP. Строгого kill switch нет: если выбранный компонент отключится, трафик может пойти по другому маршруту.
 
 <details>
-<summary>Правила маршрутизации на примере</summary>
+<summary>Посмотреть главный экран</summary>
 
-![Маршруты приложений на демонстрационных данных](docs/screenshots/routing.png)
+![Главная страница ZHub с информацией о подключении и демонстрационными данными.](docs/screenshots/overview.png)
 
 </details>
 
-## Сборка из исходников
+## Обновление и резервная копия
 
-Ядро написано на Rust, оконная оболочка использует Tauri. Интерфейс на React и TypeScript находится в каталоге `ui/`.
+Перед обновлением экспортируйте профили VPN, правила маршрутизации и настройки в файл `.zhub`. Для восстановления понадобится пароль, заданный при экспорте. Если встроенное обновление недоступно, скачайте [релиз вручную](https://github.com/othoryel/zhub/releases/tag/v1.0).
 
-### Windows
+<details>
+<summary><strong>Разработчикам: исходный код и сборка</strong></summary>
 
-Понадобятся Node.js, npm, Rust с инструментами MSVC и системные зависимости Tauri для Windows. Из корня репозитория запустите:
+Ядро написано на Rust, оконная оболочка использует Tauri. Интерфейс на React и TypeScript находится в [`ui/`](ui/). Исходники релиза 1.0: [ZIP](https://github.com/othoryel/zhub/archive/refs/tags/v1.0.zip) или [tar.gz](https://github.com/othoryel/zhub/archive/refs/tags/v1.0.tar.gz).
+
+**Windows.** Понадобятся Node.js, npm, Rust с инструментами MSVC и системные зависимости Tauri для Windows. Из корня репозитория запустите:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\windows\build-rust.ps1
@@ -52,15 +56,13 @@ powershell -ExecutionPolicy Bypass -File .\windows\build-rust.ps1
 
 Сборка создаст `dist\zhub.exe` и `dist\zhub-daemon.exe`.
 
-### Arch Linux
-
-Чтобы собрать и установить приложение из репозитория:
+**Arch Linux.** Чтобы собрать и установить приложение из репозитория:
 
 ```bash
 bash scripts/install-arch-rust.sh
 ```
 
-Сборка и тесты только для интерфейса:
+**Только интерфейс.** Сборка и тесты:
 
 ```bash
 npm --prefix ui ci
@@ -68,6 +70,6 @@ npm --prefix ui run build
 npm --prefix ui test
 ```
 
-### Переход со старой версии
+</details>
 
-Если встроенное обновление недоступно, скачайте [ZHub 1.0](https://github.com/othoryel/zhub/releases/tag/v1.0) вручную.
+[История изменений](CHANGELOG.md) · [Сторонние компоненты](THIRD_PARTY_NOTICES.md)

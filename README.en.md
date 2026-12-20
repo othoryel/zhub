@@ -1,50 +1,54 @@
-# ZHub 1.0
+[Русский](README.md) · **English**
 
-[Русский](README.md) · English
+![ZHub 1.0. Two routes: Firefox through a VPN, Steam over a direct connection.](docs/zhub-banner.svg)
 
-ZHub manages VPN profiles and per-app routes on **Arch Linux** and **Windows 10/11**. You can send Firefox through your VPN, keep Steam on a direct connection, and see where a connection fails.
+# Choose a route for each app
 
-[Download ZHub 1.0](https://github.com/othoryel/zhub/releases/tag/v1.0) · [Changelog (Russian)](CHANGELOG.md)
+**Download:** **[Windows x64 (.exe)](https://github.com/othoryel/zhub/releases/download/v1.0/ZHub-1.0-Setup-x64.exe)** · **[Arch Linux (.sh)](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-arch-linux.sh)**
 
-![ZHub dashboard with demo data](docs/screenshots/overview.png)
+ZHub manages VPN profiles and connections on Windows 10/11 and Arch Linux. Your browser can use a VPN while Steam stays on a direct connection.
 
-## Download and install
+[Windows portable ZIP](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64.zip) · [Checksums](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) · [Release 1.0](https://github.com/othoryel/zhub/releases/tag/v1.0)
 
-| Platform | File | How to start |
-| --- | --- | --- |
-| Windows x64 | [ZHub-1.0-Setup-x64.exe](https://github.com/othoryel/zhub/releases/download/v1.0/ZHub-1.0-Setup-x64.exe) | Run the installer; there’s nothing to extract. |
-| Arch Linux x86_64 | [zhub-1.0-arch-linux.sh](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-arch-linux.sh) | Run `bash zhub-1.0-arch-linux.sh` in a terminal. |
-| Source code | [ZIP](https://github.com/othoryel/zhub/archive/refs/tags/v1.0.zip) · [tar.gz](https://github.com/othoryel/zhub/archive/refs/tags/v1.0.tar.gz) | See [Build from source](#build-from-source). |
+![The Apps screen shows Firefox using a VPN and Steam on a direct route. Demo data.](docs/screenshots/routing.png)
 
-Windows Setup adds ZHub to the Start menu. If Microsoft Edge WebView2 is missing, installing it requires an internet connection. ZHub Setup is unsigned. [Optional Windows portable ZIP](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64.zip)
+## Install
 
-For either installer or the Windows portable ZIP, check the hash against [SHA256SUMS.txt](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) before running it. On Windows, changing network routes may require administrator rights. The Arch installer builds the app locally and asks for elevated permissions when it needs to install system files or configure the background service. Installing over a previous copy keeps your settings, but it’s worth exporting a backup first.
+**Windows 10/11 x64.** Setup is unsigned. Check the downloaded EXE against [SHA256SUMS.txt](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt), then run it. ZHub will appear in the Start menu. If Microsoft Edge WebView2 is missing, its download requires an internet connection. Changing network routes may require administrator rights.
 
-## What it does
+**Arch Linux x86_64.** Open a terminal in the download directory, verify the [checksum](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt), and run:
 
-- Import VPN profiles and subscriptions, group servers, and check latency without switching connections.
-- Route each app through VPN, Zapret, or a direct connection, depending on which components are active.
-- See whether a connection fails at DNS, TCP, TLS, or HTTP.
-- Save settings, routes, and VPN profiles to a password-protected `.zhub` backup. You’ll need the same password to restore it.
+```bash
+bash zhub-1.0-arch-linux.sh
+```
 
-Configure network components in **Settings**, add a profile in **VPN**, and set routes in **Apps**. To use the new rules for an active session, click **Apply and reconnect**.
+The installer builds the app locally and requests elevated permissions to install system files and configure the background service.
 
-ZHub manages VPN clients but does not provide VPN servers. It has no strict kill switch: an app can use a fallback route if a component goes offline.
+## First connection
+
+1. **Settings.** Configure your network components. ZHub manages clients; it does not provide VPN servers.
+2. **VPN.** Import a profile or subscription. You can check server latency without switching connections.
+3. **Apps.** Choose a route for the app. If the connection is already open, select **Apply and reconnect**.
+
+**If a connection fails:** diagnostics show which stage failed: DNS, TCP, TLS, or HTTP. ZHub has no strict kill switch: traffic may take another route if the selected component goes offline.
 
 <details>
-<summary>Example per-app routes</summary>
+<summary>See the dashboard</summary>
 
-![Example app routes using demo data](docs/screenshots/routing.png)
+![ZHub dashboard showing connection information with demo data.](docs/screenshots/overview.png)
 
 </details>
 
-## Build from source
+## Updates and backups
 
-The core is written in Rust and the desktop shell uses Tauri. The React and TypeScript interface lives in `ui/`.
+Before updating, export your VPN profiles, routing rules, and settings to a `.zhub` file. You'll need the password you chose at export to restore it. If the built-in updater doesn't offer an update, [download the release manually](https://github.com/othoryel/zhub/releases/tag/v1.0).
 
-### Windows
+<details>
+<summary><strong>For developers: source and build instructions</strong></summary>
 
-You’ll need Node.js, npm, Rust with the MSVC toolchain, and Tauri’s native Windows build prerequisites. From the repository root:
+The core is written in Rust and the desktop shell uses Tauri. The React and TypeScript interface lives in [`ui/`](ui/). Download the 1.0 release source as [ZIP](https://github.com/othoryel/zhub/archive/refs/tags/v1.0.zip) or [tar.gz](https://github.com/othoryel/zhub/archive/refs/tags/v1.0.tar.gz).
+
+**Windows.** You'll need Node.js, npm, Rust with the MSVC toolchain, and Tauri's native Windows build prerequisites. From the repository root, run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\windows\build-rust.ps1
@@ -52,15 +56,13 @@ powershell -ExecutionPolicy Bypass -File .\windows\build-rust.ps1
 
 The build produces `dist\zhub.exe` and `dist\zhub-daemon.exe`.
 
-### Arch Linux
-
-To build and install from the repository:
+**Arch Linux.** To build and install from the repository:
 
 ```bash
 bash scripts/install-arch-rust.sh
 ```
 
-To build or test just the UI:
+**UI only.** To build and test the interface:
 
 ```bash
 npm --prefix ui ci
@@ -68,6 +70,6 @@ npm --prefix ui run build
 npm --prefix ui test
 ```
 
-### Upgrading from an older version
+</details>
 
-If the built-in updater doesn’t offer an update, download [ZHub 1.0](https://github.com/othoryel/zhub/releases/tag/v1.0) manually.
+[Changelog (Russian)](CHANGELOG.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
