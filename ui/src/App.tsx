@@ -1,3 +1,5 @@
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Info, RefreshCw, X, XCircle } from 'lucide-react';
 import { EffectsCanvas } from './components/EffectsCanvas';
@@ -186,6 +188,22 @@ export function App() {
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [syncPageFromHistory]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    const navigate = async () => {
+      if (!active) return;
+      const target = await invoke<string | null>('take_tray_target');
+      if (active && isValidPageId(target)) setPage(target);
+    };
+    const subscription = listen('tray-navigate', () => void navigate());
+    void subscription.then(navigate);
+    return () => {
+      active = false;
+      void subscription.then((unlisten) => unlisten());
+    };
+  }, [setPage]);
 
   const renderActivePage = (page: PageId) => {
     switch (page) {

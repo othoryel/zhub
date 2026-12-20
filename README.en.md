@@ -18,7 +18,7 @@ ZapretHub (ZHub) runs Zapret 2 and a VPN on Windows and Arch Linux. Choose a rou
 
 **Windows 10/11 x64.** The installer is unsigned. [Verify its hash](#sha256) before running it.
 
-- **Installer (EXE)** adds ZHub to the Start menu and downloads WebView2 from Microsoft if needed.
+- **Installer (EXE)** adds ZHub to the Start menu and downloads WebView2 from Microsoft if needed. The optional desktop shortcut restores ZHub from the tray.
 - **Portable ZIP** runs without installation. Extract the entire archive and open `zhub.exe`.
 
 Run ZHub as administrator to start Zapret or the VPN.

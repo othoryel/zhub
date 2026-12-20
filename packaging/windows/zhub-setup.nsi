@@ -39,6 +39,10 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "ZHub contributors"
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_SHOWREADME
+!define MUI_FINISHPAGE_SHOWREADME_TEXT "$(DesktopLabel)"
+!define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW PrepareFinish
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -58,6 +62,32 @@ LangString RuntimeError ${LANG_ENGLISH} "WebView2 installation did not complete.
 LangString RuntimeError ${LANG_RUSSIAN} "Не удалось установить WebView2. Проверьте интернет или установите компонент с сайта Microsoft, затем запустите установщик заново."
 LangString InstallError ${LANG_ENGLISH} "Could not finish installing ZHub. Check available disk space and try again."
 LangString InstallError ${LANG_RUSSIAN} "Установка ZHub не завершена. Проверьте свободное место и повторите попытку."
+
+LangString DesktopLabel ${LANG_ENGLISH} "Create a desktop shortcut"
+LangString DesktopLabel ${LANG_RUSSIAN} "Создать ярлык на рабочем столе"
+LangString DesktopError ${LANG_ENGLISH} "Could not create the shortcut. You can open ZHub from Start."
+LangString DesktopError ${LANG_RUSSIAN} "Не удалось создать ярлык. Откройте ZHub через меню «Пуск»."
+
+Function PrepareFinish
+  ${If} ${FileExists} "$DESKTOP\ZHub.lnk"
+    ${NSD_Uncheck} $mui.FinishPage.ShowReadme
+    ShowWindow $mui.FinishPage.ShowReadme ${SW_HIDE}
+  ${EndIf}
+FunctionEnd
+
+Function CreateDesktopShortcut
+  IfFileExists "$DESKTOP\ZHub.lnk" done
+  SetOutPath "$INSTDIR"
+  ClearErrors
+  CreateShortCut "$DESKTOP\ZHub.lnk" "$INSTDIR\zhub.exe" "" "$INSTDIR\zhub.exe" 0
+  IfErrors failed
+  GetFileTime "$DESKTOP\ZHub.lnk" $0 $1
+  WriteRegStr HKCU "${ARP}" "DesktopShortcut" "$0:$1"
+  Goto done
+failed:
+  MessageBox MB_OK|MB_ICONEXCLAMATION "$(DesktopError)" /SD IDOK
+done:
+FunctionEnd
 
 !macro RequireClosed Path
   ${If} ${FileExists} "${Path}"
@@ -200,6 +230,14 @@ Section "Uninstall"
   RMDir "$INSTDIR\assets\zapret2"
   RMDir "$INSTDIR\assets"
   Delete "$SMPROGRAMS\ZHub.lnk"
+  ; Only remove the unmodified link created by this installation.
+  ${If} ${FileExists} "$DESKTOP\ZHub.lnk"
+    ReadRegStr $2 HKCU "${ARP}" "DesktopShortcut"
+    GetFileTime "$DESKTOP\ZHub.lnk" $0 $1
+    ${If} $2 == "$0:$1"
+      Delete "$DESKTOP\ZHub.lnk"
+    ${EndIf}
+  ${EndIf}
   DeleteRegKey HKCU "${ARP}"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

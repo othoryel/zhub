@@ -7,7 +7,7 @@ Build it with PowerShell 7, NSIS 3.13 or later, and 7-Zip. Pass a known-good por
 ```powershell
 .\packaging\windows\Build-WindowsSetup.ps1 `
   -PortableZip .\zhub-1.0-windows-x64.zip `
-  -ExpectedPortableSHA256 181083408963a8305ba8856d6c8e3c9ce5badbbf1c5c29cb32a1328dab04eaf5 `
+  -ExpectedPortableSHA256 5fb6dbb8fd9d846c3ba4cad22e0d8f531b48c1e4c4227c171ea68129c241c365 `
   -OutputPath .\ZHub-1.0-Setup-x64.exe
 ```
 

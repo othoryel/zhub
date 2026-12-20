@@ -347,21 +347,42 @@ fn request_toggle_main_window(app: AppHandle) {
     }
 }
 
-fn tray_menu_labels(lang: &str) -> (&'static str, &'static str, &'static str, &'static str) {
-    if lang == "en" {
-        ("Show / Hide to Tray", "Toggle protection", "Check Services Now", "Quit")
-    } else {
-        ("Показать / Свернуть в трей", "Вкл / Выкл защиту", "Проверить сервисы", "Выход")
-    }
+// Keep the target until React subscribes, including when the WebView was unloaded.
+#[derive(Default)]
+struct TrayTarget(Mutex<Option<&'static str>>);
+
+#[tauri::command]
+fn take_tray_target(target: State<'_, TrayTarget>) -> Option<&'static str> {
+    target.0.lock().ok()?.take()
 }
 
-struct TrayLabels([MenuItem<tauri::Wry>; 4]);
+fn open_tray_page(app: AppHandle, page: &'static str) {
+    if let Ok(mut target) = app.state::<TrayTarget>().0.lock() {
+        *target = Some(page);
+    }
+    request_open_main_window(app.clone());
+    let _ = app.emit_to(MAIN_WINDOW_LABEL, "tray-navigate", ());
+}
+
+const TRAY_ITEMS: [(&str, &str, &str); 10] = [
+    (TRAY_ID_TOGGLE_WINDOW, "Показать / скрыть ZHub", "Show / hide ZHub"),
+    (TRAY_ID_TOGGLE_ZAPRET, "Включить / выключить защиту", "Toggle protection"),
+    ("toggle_proxy", "Вкл. / выкл. прокси Telegram", "Toggle Telegram proxy"),
+    (TRAY_ID_CHECK_SERVICES, "Проверить сервисы", "Check services"),
+    ("vpn", "Серверы VPN", "VPN servers"),
+    ("apps", "Правила приложений", "App routing"),
+    ("telegram", "Telegram", "Telegram"),
+    ("history", "История", "History"),
+    ("settings", "Настройки", "Settings"),
+    (TRAY_ID_QUIT, "Выход", "Quit"),
+];
+
+struct TrayLabels(Vec<MenuItem<tauri::Wry>>);
 
 fn refresh_tray_labels(app: &AppHandle, lang: &str) {
     if let Some(items) = app.try_state::<TrayLabels>() {
-        let (window, toggle, check, quit) = tray_menu_labels(lang);
-        for (item, text) in items.0.iter().zip([window, toggle, check, quit]) {
-            let _ = item.set_text(text);
+        for (item, (_, ru, en)) in items.0.iter().zip(TRAY_ITEMS) {
+            let _ = item.set_text(if lang == "en" { en } else { ru });
         }
     }
 }
@@ -466,49 +487,22 @@ fn setup_tray(
     shutdown_flag: Arc<AtomicBool>,
 ) -> tauri::Result<()> {
     let lang = manager.get_state().ui_prefs.language;
-    let (lbl_toggle_window, lbl_toggle_zapret, lbl_check_services, lbl_quit) =
-        tray_menu_labels(&lang);
-
-    let toggle_window_item = MenuItem::with_id(
-        app,
-        TRAY_ID_TOGGLE_WINDOW,
-        lbl_toggle_window,
-        true,
-        None::<&str>,
-    )?;
-    let toggle_zapret_item = MenuItem::with_id(
-        app,
-        TRAY_ID_TOGGLE_ZAPRET,
-        lbl_toggle_zapret,
-        true,
-        None::<&str>,
-    )?;
-    let check_services_item = MenuItem::with_id(
-        app,
-        TRAY_ID_CHECK_SERVICES,
-        lbl_check_services,
-        true,
-        None::<&str>,
-    )?;
-    let separator = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, TRAY_ID_QUIT, lbl_quit, true, None::<&str>)?;
-
-    let menu = Menu::with_items(
-        app,
-        &[
-            &toggle_window_item,
-            &toggle_zapret_item,
-            &check_services_item,
-            &separator,
-            &quit_item,
-        ],
-    )?;
-
-    app.manage(TrayLabels([toggle_window_item, toggle_zapret_item, check_services_item, quit_item]));
+    let menu = Menu::new(app)?;
+    let mut items = Vec::new();
+    for (id, ru, en) in TRAY_ITEMS {
+        if matches!(id, TRAY_ID_TOGGLE_ZAPRET | "vpn" | TRAY_ID_QUIT) {
+            menu.append(&PredefinedMenuItem::separator(app)?)?;
+        }
+        let item = MenuItem::with_id(app, id, if lang == "en" { en } else { ru }, true, None::<&str>)?;
+        menu.append(&item)?;
+        items.push(item);
+    }
+    app.manage(TrayLabels(items));
+    app.manage(TrayTarget::default());
 
     let mut builder = TrayIconBuilder::with_id("zhub-tray")
         .menu(&menu)
-        .tooltip("zhub")
+        .tooltip("ZHub 1.0")
         .show_menu_on_left_click(false)
         .on_menu_event(move |app_handle, event| {
             let id = event.id().as_ref().to_string();
@@ -549,7 +543,18 @@ fn setup_tray(
                             tracing::warn!("tray toggle_zapret ({target_mode}) failed: {err}");
                         }
                     }
+                    "toggle_proxy" => {
+                        let result = async {
+                            let state = get_state(app_handle.state(), app_handle.state()).await?;
+                            toggle_tg_proxy(app_handle.state(), app_handle.state(), !state.tg_proxy.running).await
+                        }.await;
+                        if let Err(err) = result {
+                            tracing::warn!("tray Telegram proxy toggle failed: {err}");
+                            open_tray_page(app_handle, "telegram");
+                        }
+                    }
                     TRAY_ID_CHECK_SERVICES => {
+                        open_tray_page(app_handle.clone(), "services");
                         #[cfg(unix)]
                         if daemon.is_connected() {
                             if let Err(err) = daemon
@@ -573,7 +578,11 @@ fn setup_tray(
                             app_handle.exit(0);
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if let Some((page, _, _)) = TRAY_ITEMS.iter().find(|item| item.0 == id) {
+                            open_tray_page(app_handle, page);
+                        }
+                    }
                 }
             });
         })
@@ -1717,8 +1726,21 @@ pub fn run() {
         .try_init();
 
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            request_open_main_window(app.clone());
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if args.iter().any(|arg| arg == "--minimized") {
+                return;
+            }
+            // Return from the native activation message before focusing WebView2.
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                for _ in 0..100 {
+                    if handle.try_state::<WindowLifecycle>().is_some() {
+                        request_open_main_window(handle);
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            });
         }))
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
@@ -1934,6 +1956,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            take_tray_target,
             reconnect_daemon,
             get_state,
             tunnel_octets,
