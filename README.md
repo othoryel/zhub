@@ -70,4 +70,4 @@ npm --prefix ui test
 
 ### Переход со старой версии
 
-Если прежнее приложение на Python не предлагает обновление, скачайте [ZHub 1.0](https://github.com/othoryel/zhub/releases/tag/v1.0) вручную.
+Если встроенное обновление недоступно, скачайте [ZHub 1.0](https://github.com/othoryel/zhub/releases/tag/v1.0) вручную.

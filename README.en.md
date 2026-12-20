@@ -70,4 +70,4 @@ npm --prefix ui test
 
 ### Upgrading from an older version
 
-If the older Python app doesn’t offer an update, download [ZHub 1.0](https://github.com/othoryel/zhub/releases/tag/v1.0) manually.
+If the built-in updater doesn’t offer an update, download [ZHub 1.0](https://github.com/othoryel/zhub/releases/tag/v1.0) manually.
