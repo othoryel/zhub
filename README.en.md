@@ -1,14 +1,21 @@
 [Русский](README.md) · **English**
 
-![ZHub 1.0. Two routes: Firefox through a VPN, Steam over a direct connection.](docs/zhub-banner.svg)
+# ZapretHub — a manager for Zapret
 
-# Choose a route for each app
+ZapretHub brings Zapret, your VPN profiles and a Telegram proxy (TG WS Proxy) into one desktop app for Windows 10/11 and Arch Linux. The installer and Start menu use the name ZHub.
 
 **Download:** **[Windows x64 (.exe)](https://github.com/othoryel/zhub/releases/download/v1.0/ZHub-1.0-Setup-x64.exe)** · **[Arch Linux (.sh)](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-arch-linux.sh)**
 
-ZHub manages VPN profiles and connections on Windows 10/11 and Arch Linux. Your browser can use a VPN while Steam stays on a direct connection.
-
 [Windows portable ZIP](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64.zip) · [Checksums](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) · [Release 1.0](https://github.com/othoryel/zhub/releases/tag/v1.0)
+
+![ZHub 1.0. Two routes: Firefox through a VPN, Steam over a direct connection.](docs/zhub-banner.svg)
+
+## What you can do
+
+- **Find a Zapret strategy for your connection.** A quick scan compares a few candidates; a full scan tests all available strategies. Use the results from your network rather than someone else's recommendation.
+- **Switch between VPN and Zapret.** Both modes are on the home screen. With a compatible VPN profile, you can run them together and choose a route for each app. You may need to reconnect an app that's already online.
+- **Use Telegram on your computer and phone.** TG WS Proxy runs on your PC. To use it on a phone on the same home Wi-Fi, select “PC + phone on Wi-Fi” and open the phone link in Telegram. Keep that link private: it contains the proxy secret.
+- **Troubleshoot apps and games.** The Games page includes presets for specific problems, such as a Discord voice call stuck on “Connecting” or trouble joining a FACEIT match in CS2. Enable the ones you need.
 
 ![The Apps screen shows Firefox using a VPN and Steam on a direct route. Demo data.](docs/screenshots/routing.png)
 
