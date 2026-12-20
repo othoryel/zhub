@@ -1,8 +1,8 @@
 **Русский** · [English](README.en.md)
 
-# ZapretHub 1.0
+# ZHub 1.0
 
-ZapretHub (ZHub) управляет Zapret 2 и VPN на Windows и Arch Linux. Вы выбираете маршрут для каждой программы и одной кнопкой запускаете оба компонента или один из них.
+ZHub (ZapretHub) управляет Zapret 2 и VPN на Windows и Arch Linux. Вы выбираете маршрут для каждой программы и одной кнопкой запускаете оба компонента или один из них.
 
 **Скачать  [Windows x64](https://github.com/othoryel/zhub/releases/download/v1.0/ZHub-1.0-Setup-x64.exe) · [Arch Linux](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-arch-linux.sh)**
 
