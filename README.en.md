@@ -12,11 +12,13 @@ ZHub manages VPN profiles and per-app routes on **Arch Linux** and **Windows 10/
 
 | Platform | File | How to start |
 | --- | --- | --- |
-| Windows x64 | [zhub-1.0-windows-x64.zip](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64.zip) | Extract the ZIP and open `zhub.exe`. |
+| Windows x64 | [ZHub-1.0-Setup-x64.exe](https://github.com/othoryel/zhub/releases/download/v1.0/ZHub-1.0-Setup-x64.exe) | Run the installer; there’s nothing to extract. |
 | Arch Linux x86_64 | [zhub-1.0-arch-linux.sh](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-arch-linux.sh) | Run `bash zhub-1.0-arch-linux.sh` in a terminal. |
 | Source code | [zhub-1.0-source.zip](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-source.zip) | See [Build from source](#build-from-source). |
 
-Check the downloaded file against [SHA256SUMS.txt](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) before running it. On Windows, changing network routes may require administrator rights. The Arch installer builds the app locally and asks for elevated permissions when it needs to install system files or configure the background service. Installing over a previous copy keeps your settings, but it’s worth exporting a backup first.
+Windows Setup adds ZHub to the Start menu. If Microsoft Edge WebView2 is missing, installing it requires an internet connection. ZHub Setup is unsigned. [Setup SHA-256](https://github.com/othoryel/zhub/releases/download/v1.0/ZHub-1.0-Setup-x64.exe.sha256) · [Optional Windows portable ZIP](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64.zip)
+
+For the other downloads, check their hashes against [SHA256SUMS.txt](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) before running it. On Windows, changing network routes may require administrator rights. The Arch installer builds the app locally and asks for elevated permissions when it needs to install system files or configure the background service. Installing over a previous copy keeps your settings, but it’s worth exporting a backup first.
 
 ## What it does
 

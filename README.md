@@ -12,11 +12,13 @@ ZHub управляет VPN-профилями и маршрутами прил�
 
 | Платформа | Файл | Как запустить |
 | --- | --- | --- |
-| Windows x64 | [zhub-1.0-windows-x64.zip](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64.zip) | Распакуйте архив и откройте `zhub.exe`. |
+| Windows x64 | [ZHub-1.0-Setup-x64.exe](https://github.com/othoryel/zhub/releases/download/v1.0/ZHub-1.0-Setup-x64.exe) | Запустите установщик; распаковывать ничего не нужно. |
 | Arch Linux x86_64 | [zhub-1.0-arch-linux.sh](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-arch-linux.sh) | Выполните в терминале `bash zhub-1.0-arch-linux.sh`. |
 | Исходный код | [zhub-1.0-source.zip](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-source.zip) | См. [сборку из исходников](#сборка-из-исходников). |
 
-Сверьте скачанный файл с [SHA256SUMS.txt](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) перед запуском. В Windows для изменения маршрутов могут понадобиться права администратора. Установщик Arch собирает приложение на вашем компьютере и запрашивает повышение прав, когда нужно установить системные файлы или настроить службу. При установке поверх предыдущей копии настройки сохраняются; перед обновлением всё равно стоит сделать резервную копию.
+Установщик Windows добавляет ZHub в меню «Пуск». Если на компьютере нет Microsoft Edge WebView2, установка компонента потребует интернет. Установщик ZHub не подписан. [SHA-256 установщика](https://github.com/othoryel/zhub/releases/download/v1.0/ZHub-1.0-Setup-x64.exe.sha256) · [Портативный ZIP для Windows](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64.zip) (по желанию).
+
+Для остальных файлов сверьте контрольные суммы с [SHA256SUMS.txt](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) перед запуском. В Windows для изменения маршрутов могут понадобиться права администратора. Установщик Arch собирает приложение на вашем компьютере и запрашивает повышение прав, когда нужно установить системные файлы или настроить службу. При установке поверх предыдущей копии настройки сохраняются; перед обновлением всё равно стоит сделать резервную копию.
 
 ## Что умеет ZHub
 
