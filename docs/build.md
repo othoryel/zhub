@@ -9,7 +9,7 @@ git clone https://github.com/othoryel/zhub.git
 cd zhub
 ```
 
-По умолчанию Git скачивает ветку `main`. Если нужны исходники именно версии 1.0, выполните `git switch --detach v1.0` или скачайте [ZIP](https://github.com/othoryel/zhub/archive/refs/tags/v1.0.zip) либо [tar.gz](https://github.com/othoryel/zhub/archive/refs/tags/v1.0.tar.gz). В теге остались файлы прежней реализации. Ветка `main` содержит обновлённую документацию и скрипты сборки установщика Windows.
+Для сборки ZHub 1.0 с лимитом подписок 16 МиБ скачайте [исходники обновлённой версии](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-source.zip) или используйте ветку `main`. Тег `v1.0` и автоматические архивы GitHub содержат исходный выпуск с лимитом 2 МиБ.
 
 ## Windows x64
 

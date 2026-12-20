@@ -9,7 +9,7 @@ git clone https://github.com/othoryel/zhub.git
 cd zhub
 ```
 
-Git checks out `main` by default. For the exact 1.0 source, run `git switch --detach v1.0` or download the [ZIP](https://github.com/othoryel/zhub/archive/refs/tags/v1.0.zip) or [tar.gz](https://github.com/othoryel/zhub/archive/refs/tags/v1.0.tar.gz). The tag still contains files from the previous implementation. The `main` branch includes updated documentation and Windows installer tooling.
+For the 1.0 build with the 16 MiB subscription limit, use the [updated source ZIP](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-source.zip) or the `main` branch. The `v1.0` tag and GitHub’s automatic archives contain the original build with the 2 MiB limit.
 
 ## Windows x64
 

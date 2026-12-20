@@ -6,13 +6,15 @@ ZapretHub (ZHub) runs Zapret 2 and a VPN on Windows and Arch Linux. Choose a rou
 
 **Download  [Windows x64](https://github.com/othoryel/zhub/releases/download/v1.0/ZHub-1.0-Setup-x64.exe) · [Arch Linux](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-arch-linux.sh)**
 
-[Windows ZIP](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64.zip) · [SHA-256](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) · [1.0 source](https://github.com/othoryel/zhub/archive/refs/tags/v1.0.zip)
+[Windows ZIP](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64.zip) · [SHA-256](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) · [1.0 source](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-source.zip)
 
 ![ZHub routes Firefox through the VPN, Discord through Zapret and Steam directly.](docs/zhub-banner.en.svg)
 
 [Install](#install) · [First connection](#first-connection) · [Troubleshooting](#troubleshooting) · [Build](docs/build.en.md) · [Changelog](CHANGELOG.md)
 
 ## Install
+
+**Already on 1.0?** Download the updated build manually to import VPN subscriptions up to 16 MiB. The version number is still 1.0.
 
 **Windows 10/11 x64.** The installer is unsigned. [Verify its hash](#sha256) before running it.
 

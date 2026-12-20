@@ -6,13 +6,15 @@ ZHub (ZapretHub) управляет Zapret 2 и VPN на Windows и Arch Linux. 
 
 **Скачать  [Windows x64](https://github.com/othoryel/zhub/releases/download/v1.0/ZHub-1.0-Setup-x64.exe) · [Arch Linux](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-arch-linux.sh)**
 
-[Windows в ZIP](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64.zip) · [SHA-256](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) · [Исходники 1.0](https://github.com/othoryel/zhub/archive/refs/tags/v1.0.zip)
+[Windows в ZIP](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64.zip) · [SHA-256](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) · [Исходники 1.0](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-source.zip)
 
 ![Правила ZHub для трёх приложений. Firefox через VPN, Discord через Zapret, Steam напрямую.](docs/zhub-banner.svg)
 
 [Установка](#установка) · [Первый запуск](#первый-запуск) · [Диагностика](#диагностика) · [Сборка](docs/build.md) · [Изменения](CHANGELOG.md)
 
 ## Установка
+
+**Уже пользуетесь 1.0?** Чтобы загружать VPN-подписки до 16 МиБ, скачайте свежую сборку вручную. Номер версии остался прежним.
 
 **Windows 10/11 x64.** Установщик не подписан. Перед запуском [проверьте хеш](#sha256).
 
