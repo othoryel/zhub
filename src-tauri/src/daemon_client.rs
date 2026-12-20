@@ -84,7 +84,7 @@ mod platform_impl {
     const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
     const LONG_RPC_TIMEOUT: Duration = Duration::from_secs(600);
     const EVENT_RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
-    const MAX_RESPONSE_LINE_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_RESPONSE_LINE_BYTES: usize = 32 * 1024 * 1024;
 
     #[derive(Debug, Deserialize)]
     struct RpcResponse {

@@ -29,7 +29,7 @@ const HEADER_SIZE: usize = 8 + SALT_SIZE + NONCE_SIZE;
 const PASSWORD_MIN_LENGTH: usize = 12;
 
 const MAX_PROFILES: usize = 1000;
-const MAX_SUBSCRIPTION_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SUBSCRIPTION_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const SUBSCRIPTION_TIMEOUT_SECS: u64 = 15;
 
@@ -3939,7 +3939,10 @@ pub async fn fetch_subscription(url: &str) -> ZhubResult<(Vec<VpnProfileSecret>,
     if let Some(len) = resp.content_length() {
         if len > MAX_SUBSCRIPTION_BYTES as u64 {
             return Err(ZhubError::Network(
-                "subscription response exceeds 2 MiB limit".to_string(),
+                format!(
+                    "subscription response exceeds {} MiB limit",
+                    MAX_SUBSCRIPTION_BYTES / (1024 * 1024)
+                ),
             ));
         }
     }
@@ -3960,7 +3963,10 @@ pub async fn fetch_subscription(url: &str) -> ZhubResult<(Vec<VpnProfileSecret>,
             chunk.map_err(|e| ZhubError::Network(format!("failed reading subscription: {e}")))?;
         if body.len().saturating_add(bytes.len()) > MAX_SUBSCRIPTION_BYTES {
             return Err(ZhubError::Network(
-                "subscription response exceeds 2 MiB limit".to_string(),
+                format!(
+                    "subscription response exceeds {} MiB limit",
+                    MAX_SUBSCRIPTION_BYTES / (1024 * 1024)
+                ),
             ));
         }
         body.extend_from_slice(&bytes);
