@@ -1,0 +1,4 @@
+# Keep the retired Python desktop app and its checks in the tree, out of the 1.0 language statistics.
+/zapret_hub/**/*.py linguist-detectable=false
+/tests/**/*.py linguist-detectable=false
+/scripts/check-python-syntax.py linguist-detectable=false
