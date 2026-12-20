@@ -196,6 +196,76 @@ fn build_main_window(
     builder.build()
 }
 
+#[cfg(any(windows, test))]
+fn title_bar_reachable(window: (i32, i32, u32), work: (i32, i32, u32, u32)) -> bool {
+    let (x, y, width) = window;
+    let (left, top, w, h) = work;
+    // Use physical coordinates throughout, including negative monitor origins.
+    let overlap = (i64::from(x) + i64::from(width)).min(i64::from(left) + i64::from(w))
+        - i64::from(x.max(left));
+    let visible_height = (i64::from(y) + 32).min(i64::from(top) + i64::from(h))
+        - i64::from(y.max(top));
+    overlap >= 96 && visible_height >= 16
+}
+
+#[cfg(windows)]
+fn recover_window_position(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let pos = window.outer_position()?;
+    let size = window.outer_size()?;
+    let monitors = window.available_monitors()?;
+    if monitors.is_empty() || monitors.iter().any(|monitor| {
+        let work = monitor.work_area();
+        title_bar_reachable(
+            (pos.x, pos.y, size.width),
+            (work.position.x, work.position.y, work.size.width, work.size.height),
+        )
+    }) {
+        return Ok(());
+    }
+
+    let primary = window.primary_monitor()?;
+    let work = primary.as_ref().unwrap_or(&monitors[0]).work_area();
+    let x = work.position.x + (work.size.width.saturating_sub(size.width) / 2) as i32;
+    let y = work.position.y + (work.size.height.saturating_sub(size.height) / 2) as i32;
+    window.set_position(tauri::PhysicalPosition::new(x, y))
+}
+
+fn reveal_main_window(window: &tauri::WebviewWindow) {
+    if window.is_minimized().unwrap_or(true) {
+        let _ = window.unminimize();
+    }
+    let _ = window.show();
+    #[cfg(windows)]
+    if let Err(err) = recover_window_position(window) {
+        tracing::warn!("failed to check window position: {err}");
+    }
+    let _ = window.set_focus();
+    let _ = window.emit(EVENT_WINDOW_PAUSED, false);
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::title_bar_reachable;
+
+    #[test]
+    fn keeps_visible_windows_on_secondary_monitors() {
+        let left = (-1920, 0, 1920, 1080);
+        assert!(title_bar_reachable((-1550, 60, 1100), left));
+        assert!(title_bar_reachable((-250, -8, 1200), left));
+        assert!(title_bar_reachable((0, -8, 1950), (0, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn recovers_windows_outside_the_work_area() {
+        let work = (0, 0, 1920, 1040);
+        assert!(!title_bar_reachable((26000, 25000, 1100), work));
+        assert!(!title_bar_reachable((-1550, 60, 1100), work));
+        assert!(!title_bar_reachable((50, -300, 900), work));
+        assert!(!title_bar_reachable((1900, 100, 900), work));
+        assert!(!title_bar_reachable((100, 1030, 900), work));
+    }
+}
+
 /// Recreates (on a worker thread to avoid WebView2 WndProc / WM_COPYDATA deadlocks)
 /// or focuses the `"main"` WebView window.
 fn request_open_main_window(app: AppHandle) {
@@ -207,10 +277,7 @@ fn request_open_main_window(app: AppHandle) {
                 if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
                     lc.minimized = false;
                     drop(lc);
-                    let _ = window.unminimize();
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                    let _ = window.emit(EVENT_WINDOW_PAUSED, false);
+                    reveal_main_window(&window);
                     return;
                 }
                 // Window handle disappeared unexpectedly; fall through to recreate.
@@ -241,8 +308,7 @@ fn request_open_main_window(app: AppHandle) {
                         lc.phase = MainWindowPhase::Alive;
                         lc.minimized = false;
                     }
-                    let _ = win.show();
-                    let _ = win.set_focus();
+                    reveal_main_window(&win);
                     return;
                 }
                 Err(err) => {
@@ -286,26 +352,34 @@ fn request_destroy_main_window(app: AppHandle) {
         if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
             if let Err(err) = window.destroy() {
                 tracing::warn!("failed to destroy main window: {err}");
-                if let Ok(mut lc) = lifecycle.lock() {
+                let reopen = {
+                    let mut lc = lifecycle.lock().expect("window lifecycle lock");
+                    let requested = matches!(lc.phase, MainWindowPhase::Destroying { reopen_requested: true });
                     lc.phase = MainWindowPhase::Alive;
+                    requested
+                };
+                if reopen {
+                    reveal_main_window(&window);
                 }
             }
-        } else if let Ok(mut lc) = lifecycle.lock() {
-            lc.phase = MainWindowPhase::Absent;
-            lc.minimized = false;
+        } else {
+            let reopen = {
+                let mut lc = lifecycle.lock().expect("window lifecycle lock");
+                let requested = matches!(lc.phase, MainWindowPhase::Destroying { reopen_requested: true });
+                lc.phase = MainWindowPhase::Absent;
+                lc.minimized = false;
+                requested
+            };
+            if reopen {
+                request_open_main_window(app);
+            }
         }
     });
 }
 
 fn request_toggle_main_window(app: AppHandle) {
     let lifecycle = app.state::<WindowLifecycle>().0.clone();
-    enum Action {
-        Open,
-        Destroy,
-        None,
-    }
-
-    let action = {
+    {
         let mut lc = lifecycle.lock().expect("window lifecycle lock");
         let now = Instant::now();
         if let Some(prev) = lc.last_toggle_at {
@@ -314,36 +388,17 @@ fn request_toggle_main_window(app: AppHandle) {
             }
         }
         lc.last_toggle_at = Some(now);
+    }
 
-        match lc.phase {
-            MainWindowPhase::Absent => Action::Open,
-            MainWindowPhase::Creating => Action::None,
-            MainWindowPhase::Destroying {
-                ref mut reopen_requested,
-            } => {
-                *reopen_requested = true;
-                Action::None
-            }
-            MainWindowPhase::Alive => {
-                if let Some(w) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-                    let visible = w.is_visible().unwrap_or(false);
-                    let minimized = w.is_minimized().unwrap_or(false);
-                    if visible && !minimized {
-                        Action::Destroy
-                    } else {
-                        Action::Open
-                    }
-                } else {
-                    Action::Open
-                }
-            }
-        }
-    };
-
-    match action {
-        Action::Open => request_open_main_window(app),
-        Action::Destroy => request_destroy_main_window(app),
-        Action::None => {}
+    // Visibility queries can wait on the event loop, which also locks lifecycle.
+    let visible = app.get_webview_window(MAIN_WINDOW_LABEL).is_some_and(|w| {
+        w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false)
+    });
+    let alive = lifecycle.lock().expect("window lifecycle lock").phase == MainWindowPhase::Alive;
+    if visible && alive {
+        request_destroy_main_window(app);
+    } else {
+        request_open_main_window(app);
     }
 }
 
@@ -1797,7 +1852,12 @@ pub fn run() {
                 });
             } else {
                 let theme_mode = manager.window_prefs().2;
-                if let Ok(mut lc) = lifecycle.lock() {
+                {
+                    let mut lc = lifecycle.lock().expect("window lifecycle lock");
+                    if lc.phase != MainWindowPhase::Absent {
+                        // A second launch has already requested the first window.
+                        return Ok(());
+                    }
                     lc.phase = MainWindowPhase::Creating;
                 }
                 match build_main_window(app.handle(), None, &theme_mode) {
@@ -1898,9 +1958,11 @@ pub fn run() {
                         // so the WebView unloads cleanly without re-entrancy.
                         snapshot_window_bounds(window, &lifecycle);
                         if let Ok(mut lc) = lifecycle.lock() {
-                            lc.phase = MainWindowPhase::Destroying {
-                                reopen_requested: false,
-                            };
+                            if !matches!(lc.phase, MainWindowPhase::Destroying { .. }) {
+                                lc.phase = MainWindowPhase::Destroying {
+                                    reopen_requested: false,
+                                };
+                            }
                         }
                     } else if !flag.swap(true, Ordering::SeqCst) {
                         api.prevent_close();
@@ -1922,6 +1984,10 @@ pub fn run() {
                         tokio::time::sleep(Duration::from_millis(350)).await;
                         let reopen = {
                             let mut lc = lifecycle.lock().expect("window lifecycle lock");
+                            if !matches!(lc.phase, MainWindowPhase::Destroying { .. }) {
+                                // A newer window may already exist after a rapid relaunch.
+                                return;
+                            }
                             let want_reopen = matches!(
                                 lc.phase,
                                 MainWindowPhase::Destroying {
