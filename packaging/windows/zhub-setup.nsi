@@ -19,7 +19,8 @@ SetCompressor /SOLID lzma
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZHub"
 !define WEBVIEW2 "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
-Name "${PRODUCT} ${VERSION}"
+Var BackupDir
+Name "ZHub 1.0 (build 2)"
 OutFile "${SETUP_OUT}"
 InstallDir "${INSTPATH}"
 RequestExecutionLevel user
@@ -52,8 +53,10 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "ZHub contributors"
 
 LangString WrongPlatform ${LANG_ENGLISH} "ZHub requires 64-bit Windows 10 or Windows 11 on an x64 processor."
 LangString WrongPlatform ${LANG_RUSSIAN} "Для ZHub нужна 64-разрядная Windows 10 или Windows 11 на процессоре x64."
-LangString ExistingFiles ${LANG_ENGLISH} "A different copy of ZHub is already in $INSTDIR. Move it before installing."
-LangString ExistingFiles ${LANG_RUSSIAN} "В $INSTDIR уже есть другая копия ZHub. Перенесите её перед установкой."
+LangString PreserveCopy ${LANG_ENGLISH} "Setup cannot identify all files in $INSTDIR. Rename this folder to $BackupDir and install ZHub at the original path? The old files will remain in the backup."
+LangString PreserveCopy ${LANG_RUSSIAN} "Не удалось распознать установку в $INSTDIR. Сохранить всю папку под именем $BackupDir и установить ZHub заново по прежнему пути? Старые файлы останутся в резервной папке."
+LangString PreserveError ${LANG_ENGLISH} "Could not move $INSTDIR. Close ZHub and any programs using this folder, then retry. Setup has not replaced any files."
+LangString PreserveError ${LANG_RUSSIAN} "Не удалось переместить $INSTDIR. Закройте ZHub и программы, использующие эту папку, и повторите попытку. Файлы не заменены."
 LangString RepairCopy ${LANG_ENGLISH} "ZHub 1.0 was found in $INSTDIR without a matching installation record. Update the program files here and register this copy in Windows?"
 LangString RepairCopy ${LANG_RUSSIAN} "В $INSTDIR найдена копия ZHub 1.0 без соответствующей записи об установке. Обновить файлы программы в этой папке и зарегистрировать её в Windows?"
 LangString CloseApp ${LANG_ENGLISH} "Close ZHub and its background process before continuing."
@@ -145,7 +148,30 @@ confirm:
 repair:
   Return
 foreign:
-  MessageBox MB_OK|MB_ICONSTOP "$(ExistingFiles)" /SD IDOK
+  ; Only plan the move here. Cancelling the wizard must leave the folder intact.
+  StrCpy $1 0
+next_backup:
+  IntOp $1 $1 + 1
+  StrCpy $BackupDir "$INSTDIR.backup-$1"
+  IfFileExists "$BackupDir" next_backup
+  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "$(PreserveCopy)" /SD IDNO IDYES preserve
+  SetErrorLevel 1
+  Abort
+preserve:
+  Return
+FunctionEnd
+
+Function PreservePreviousFolder
+  StrCmp $BackupDir "" done
+  ; MoveFileW never replaces a destination created after the prompt.
+  System::Call 'kernel32::MoveFileW(w "$INSTDIR", w "$BackupDir") i.r0'
+  StrCmp $0 0 failed
+  DetailPrint "$INSTDIR -> $BackupDir"
+  StrCpy $BackupDir ""
+done:
+  Return
+failed:
+  MessageBox MB_OK|MB_ICONSTOP "$(PreserveError)" /SD IDOK
   SetErrorLevel 1
   Abort
 FunctionEnd
@@ -190,6 +216,7 @@ install_runtime:
     ${EndIf}
   ${EndIf}
 
+  Call PreservePreviousFolder
   ClearErrors
   SetOutPath "$INSTDIR"
   File "${PAYLOAD_DIR}\zhub.exe"
