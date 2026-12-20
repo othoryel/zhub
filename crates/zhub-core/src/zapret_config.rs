@@ -1812,7 +1812,13 @@ pub fn is_zapret2_text(text: &str) -> bool {
 
 fn dir_with_trailing_sep(dir: &Path, for_windows: bool) -> String {
     let mut s = dir.to_string_lossy().into_owned();
-    let sep = if for_windows { '\\' } else { '/' };
+    // A Windows preview on Unix still reads assets from local absolute paths.
+    // Keep Windows separators for Windows paths, including cross-platform previews.
+    let sep = if for_windows && !(cfg!(unix) && dir.is_absolute()) {
+        '\\'
+    } else {
+        '/'
+    };
     if !s.ends_with('/') && !s.ends_with('\\') {
         s.push(sep);
     }
@@ -3403,6 +3409,20 @@ pub fn parse_import_strategy_any(
 mod tests {
     use super::*;
     use crate::catalog::{list_strategies, read_strategy_text};
+
+    #[test]
+    fn windows_preview_preserves_local_asset_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("lua files");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("test.lua");
+        std::fs::write(&file, b"-- test").unwrap();
+        let prefix = dir_with_trailing_sep(&dir, true);
+        let path = format!("{prefix}test.lua");
+        assert_eq!(Path::new(&path), file);
+        validate_path_inside_dir(&path, &dir, "--lua-init").unwrap();
+        assert_eq!(dir_with_trailing_sep(Path::new(r"C:\ZHub\lua"), true), "C:\\ZHub\\lua\\");
+    }
 
     #[test]
     fn parse_and_validate_all_54_embedded_presets() {
