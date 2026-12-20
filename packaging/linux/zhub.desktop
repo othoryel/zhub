@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=zhub
+Comment=Zapret 2, VPN & TG WS Proxy Controller
+Exec=zhub
+Icon=zhub
+Categories=Network;System;
+StartupWMClass=zhub
+Terminal=false

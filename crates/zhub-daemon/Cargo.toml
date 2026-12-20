@@ -1,0 +1,25 @@
+[package]
+name = "zhub-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zhub-daemon"
+path = "src/main.rs"
+
+[dependencies]
+zhub-core = { path = "../zhub-core" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+rand.workspace = true
+hex.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

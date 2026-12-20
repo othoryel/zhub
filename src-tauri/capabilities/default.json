@@ -1,0 +1,20 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for zhub main window",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://github.com/othoryel/zhub*" },
+        { "url": "https://github.com/bol-van/zapret*" },
+        { "url": "https://github.com/SagerNet/sing-box*" },
+        { "url": "https://github.com/amnezia-vpn/*" },
+        { "url": "tg://proxy?*" },
+        { "url": "https://t.me/proxy?*" }
+      ]
+    }
+  ]
+}

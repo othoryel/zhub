@@ -1,0 +1,318 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Info, RefreshCw, X, XCircle } from 'lucide-react';
+import { EffectsCanvas } from './components/EffectsCanvas';
+import { Sidebar } from './components/Sidebar';
+import { ZapretBanner } from './components/ZapretBanner';
+import { t } from './i18n';
+import { AppsPage } from './pages/AppsPage';
+import { GamesPage } from './pages/GamesPage';
+import { HistoryPage } from './pages/HistoryPage';
+import { HomePage } from './pages/HomePage';
+import { ServicesPage } from './pages/ServicesPage';
+import { SettingsPage } from './pages/SettingsPage';
+import { StrategiesPage } from './pages/StrategiesPage';
+import { TelegramPage } from './pages/TelegramPage';
+import { VpnPage } from './pages/VpnPage';
+import { ZapretConfigPage } from './pages/ZapretConfigPage';
+import {
+  canGoBackPage,
+  canGoForwardPage,
+  getPageFromHash,
+  initPageHistory,
+  isValidPageId,
+  useZhubStore,
+  type PageId,
+} from './store';
+
+function LoadingSkeleton({ label }: { label: string }) {
+  return (
+    <div className="space-y-5" aria-busy="true" aria-label={label}>
+      {/* Header placeholder */}
+      <div className="flex items-center justify-between gap-4">
+        <div className="skeleton-block h-7 w-44" />
+        <div className="skeleton-block h-9 w-36" />
+      </div>
+
+      {/* 2-column Precision Control Deck placeholder */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div className="skeleton-block lg:col-span-5 h-[312px]" />
+        <div className="skeleton-block lg:col-span-7 h-[312px]" />
+      </div>
+
+      {/* Secondary quiet strip */}
+      <div className="skeleton-block h-[116px]" />
+    </div>
+  );
+}
+
+export function App() {
+  const state = useZhubStore((s) => s.state);
+  const error = useZhubStore((s) => s.error);
+  const lang = useZhubStore((s) => s.lang);
+  const activePage = useZhubStore((s) => s.activePage);
+  const mainRef = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (mainRef.current) mainRef.current.scrollTop = 0;
+  }, [activePage]);
+  const setPage = useZhubStore((s) => s.setPage);
+  const syncPageFromHistory = useZhubStore((s) => s.syncPageFromHistory);
+  const toast = useZhubStore((s) => s.toast);
+  const init = useZhubStore((s) => s.init);
+  const clearToast = useZhubStore((s) => s.clearToast);
+
+  const [configStrategyId, setConfigStrategyId] = useState<string | null>(null);
+
+  const handleOpenStrategyConfig = useCallback(
+    (strategyId: string) => {
+      setConfigStrategyId(strategyId);
+      setPage('zapret');
+    },
+    [setPage],
+  );
+
+  const handleConsumedInitialStrategy = useCallback(() => {
+    setConfigStrategyId(null);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let unsub: (() => void) | null = null;
+
+    void init().then((fn) => {
+      if (active) {
+        unsub = fn;
+      } else {
+        fn();
+      }
+    });
+
+    return () => {
+      active = false;
+      if (unsub) unsub();
+    };
+  }, [init]);
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
+
+  useEffect(() => {
+    initPageHistory();
+
+    let fallbackTimer: number | null = null;
+    const clearFallback = () => {
+      if (fallbackTimer !== null) {
+        window.clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
+
+    const onPopState = (e: PopStateEvent) => {
+      clearFallback();
+      const histState = e.state as { zhubPage?: unknown; idx?: unknown } | null;
+      const statePage = isValidPageId(histState?.zhubPage) ? histState.zhubPage : null;
+      const page = statePage ?? getPageFromHash();
+      if (page) {
+        syncPageFromHistory(page, typeof histState?.idx === 'number' ? histState.idx : undefined);
+      }
+    };
+
+    const onAuxClick = (e: MouseEvent) => {
+      if (e.button === 3 || e.button === 4) {
+        e.preventDefault();
+      }
+    };
+
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 3) {
+        e.preventDefault();
+        clearFallback();
+        if (canGoBackPage()) {
+          fallbackTimer = window.setTimeout(() => {
+            fallbackTimer = null;
+            window.history.back();
+          }, 40);
+        }
+      } else if (e.button === 4) {
+        e.preventDefault();
+        clearFallback();
+        if (canGoForwardPage()) {
+          fallbackTimer = window.setTimeout(() => {
+            fallbackTimer = null;
+            window.history.forward();
+          }, 40);
+        }
+      }
+    };
+
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'BrowserBack') {
+        e.preventDefault();
+        if (canGoBackPage()) window.history.back();
+        return;
+      }
+      if (e.key === 'BrowserForward') {
+        e.preventDefault();
+        if (canGoForwardPage()) window.history.forward();
+        return;
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !isEditableTarget(e.target)) {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          if (canGoBackPage()) window.history.back();
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          if (canGoForwardPage()) window.history.forward();
+        }
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    window.addEventListener('auxclick', onAuxClick);
+    window.addEventListener('mouseup', onMouseUp);
+    window.addEventListener('keydown', onKeyDown);
+
+    return () => {
+      clearFallback();
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('auxclick', onAuxClick);
+      window.removeEventListener('mouseup', onMouseUp);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [syncPageFromHistory]);
+
+  const renderActivePage = (page: PageId) => {
+    switch (page) {
+      case 'home':
+        return <HomePage />;
+      case 'services':
+        return <ServicesPage />;
+      case 'strategies':
+        return <StrategiesPage onOpenConfig={handleOpenStrategyConfig} />;
+      case 'games':
+        return <GamesPage />;
+      case 'zapret':
+        return (
+          <ZapretConfigPage
+            initialStrategyId={configStrategyId}
+            onConsumedInitialStrategy={handleConsumedInitialStrategy}
+          />
+        );
+      case 'telegram':
+        return <TelegramPage />;
+      case 'vpn':
+        return <VpnPage />;
+      case 'apps':
+        return <AppsPage />;
+      case 'history':
+        return <HistoryPage />;
+      case 'settings':
+        return <SettingsPage />;
+      default:
+        return <HomePage />;
+    }
+  };
+
+  // HomePage already renders <ZapretBanner /> below its page header, and SettingsPage
+  // hosts the dedicated Zapret installer & zhub update cards.
+  const showTopBanner = Boolean(state) && activePage !== 'home' && activePage !== 'settings';
+
+  return (
+    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      <Sidebar />
+
+      <main ref={mainRef} className="flex-1 min-w-0 h-full overflow-y-auto custom-scrollbar relative">
+        <div className="max-w-[1160px] mx-auto px-7 py-6 pb-12">
+          {!state ? (
+            error ? (
+              <div className="surface-card p-6 max-w-[460px] mx-auto mt-16 text-center space-y-3">
+                <AlertTriangle
+                  className="w-6 h-6 mx-auto"
+                  style={{ color: 'var(--status-err)' }}
+                  strokeWidth={1.6}
+                  aria-hidden="true"
+                />
+                <div className="text-[15px] font-semibold text-[var(--text-primary)]">
+                  {t(lang, 'common.error')}
+                </div>
+                <p className="text-[13px] text-[var(--text-secondary)] break-words leading-relaxed">
+                  {error}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void init()}
+                  className="btn-primary mx-auto focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)]"
+                >
+                  <RefreshCw className="w-4 h-4" strokeWidth={1.6} aria-hidden="true" />
+                  <span>{t(lang, 'common.refresh')}</span>
+                </button>
+              </div>
+            ) : (
+              <LoadingSkeleton label={t(lang, 'common.loading')} />
+            )
+          ) : (
+            <>
+              {showTopBanner && <ZapretBanner />}
+              {renderActivePage(activePage)}
+            </>
+          )}
+        </div>
+      </main>
+
+      <EffectsCanvas />
+
+      {/* Toast notification */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 right-5 z-50 max-w-[380px] flex items-center gap-2.5 pl-3.5 pr-2 py-2.5 rounded-[var(--card-radius)] bg-[var(--bg-elevated)]"
+          style={{
+            boxShadow: 'var(--popover-shadow)',
+          }}
+        >
+          {toast.kind === 'ok' ? (
+            <CheckCircle2
+              className="w-4 h-4 shrink-0"
+              style={{ color: 'var(--status-ok)' }}
+              strokeWidth={1.6}
+              aria-hidden="true"
+            />
+          ) : toast.kind === 'error' ? (
+            <XCircle
+              className="w-4 h-4 shrink-0"
+              style={{ color: 'var(--status-err)' }}
+              strokeWidth={1.6}
+              aria-hidden="true"
+            />
+          ) : (
+            <Info
+              className="w-4 h-4 shrink-0 text-[var(--accent)]"
+              strokeWidth={1.6}
+              aria-hidden="true"
+            />
+          )}
+
+          <span className="text-[13px] font-medium text-[var(--text-primary)] leading-snug break-words">
+            {toast.text}
+          </span>
+
+          <button
+            type="button"
+            onClick={clearToast}
+            aria-label={t(lang, 'common.close')}
+            className="p-1 rounded-[6px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] shrink-0 ml-1 transition-colors duration-[140ms] ease-[var(--ease-out)] focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)]"
+          >
+            <X className="w-3.5 h-3.5" strokeWidth={1.6} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

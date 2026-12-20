@@ -1,0 +1,60 @@
+_print_setup_steps() {
+  cat <<'EOF'
+
+==> zhub: следуйте этим шагам / next steps:
+  1. Добавьте пользователя в группу zhub / Add your user to the zhub group:
+       sudo usermod -aG zhub "$USER"
+     (Для мгновенного доступа без перелогина / Immediate access without re-login:)
+       echo "$(id -u)" | sudo tee /etc/zhub/owner-uid >/dev/null
+  2. Включите и запустите службу / Enable and start the daemon:
+       sudo systemctl enable --now zhub-daemon.socket zhub-daemon.service
+  3. Запустите приложение / Launch the app:
+       zhub
+
+EOF
+}
+
+post_install() {
+  if command -v systemd-sysusers >/dev/null 2>&1; then
+    systemd-sysusers /usr/lib/sysusers.d/zhub.conf 2>/dev/null || true
+  fi
+  if command -v systemd-tmpfiles >/dev/null 2>&1; then
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/zhub.conf 2>/dev/null || true
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+  _print_setup_steps
+}
+
+post_upgrade() {
+  if command -v systemd-sysusers >/dev/null 2>&1; then
+    systemd-sysusers /usr/lib/sysusers.d/zhub.conf 2>/dev/null || true
+  fi
+  if command -v systemd-tmpfiles >/dev/null 2>&1; then
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/zhub.conf 2>/dev/null || true
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload 2>/dev/null || true
+    if systemctl is-active --quiet zhub-daemon.service 2>/dev/null; then
+      systemctl try-restart zhub-daemon.service 2>/dev/null || true
+      echo "==> zhub-daemon.service перезапущена / restarted."
+    fi
+  fi
+  _print_setup_steps
+}
+
+pre_remove() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl disable --now zhub-daemon.service zhub-daemon.socket 2>/dev/null || true
+  fi
+  if command -v nft >/dev/null 2>&1; then
+    nft delete table inet zhub_zapret 2>/dev/null || true
+  fi
+}
+
+post_remove() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+}

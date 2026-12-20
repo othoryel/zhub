@@ -1,5 +1,13 @@
 # История изменений
 
+## 1.0 (native desktop release)
+
+- Replaced the Python desktop shell with Rust, Tauri, and React for Arch Linux and Windows.
+- Added per-app route controls, grouped VPN servers with latency checks, and connection diagnostics by stage.
+- Split backup creation and restoration into separate screens. Existing password-protected backup files remain supported.
+- Updated component installation to accept official archive checksums published in either release metadata or the checksum list.
+
+
 ## v2.0.0
 
 - **Новый дизайн (`unslop`)**: нейтральные тёмная и светлая палитры (графит / бумага), строгая 4px-сетка, векторные иконки, обновлённый плоский `assets/zhub.svg`, инструментальный `PowerDial` без фиолетовой засветки и свечения.

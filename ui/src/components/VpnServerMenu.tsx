@@ -1,0 +1,94 @@
+import { useState } from 'react';
+import { Activity, Check, ChevronRight, Loader2 } from 'lucide-react';
+import { create } from 'zustand';
+import { useZhubStore } from '../store';
+import type { VpnProfileSummary } from '../types';
+
+type Progress = { key: string; done: number; total: number };
+const useProgress = create<{ job: Progress | null }>(() => ({ job: null }));
+
+async function measure(key: string, profiles: VpnProfileSummary[]) {
+  if (useProgress.getState().job) return;
+  const total = profiles.length;
+  let done = 0;
+  useProgress.setState({ job: { key, done, total } });
+  try {
+    for (let i = 0; i < total; i += 4) {
+      await Promise.all(profiles.slice(i, i + 4).map(async p => {
+        await useZhubStore.getState().pingVpn(p.id);
+        useProgress.setState({ job: { key, done: ++done, total } });
+      }));
+    }
+  } finally {
+    useProgress.setState({ job: null });
+  }
+}
+
+export function VpnServerMenu({ profiles, selected, choose }: {
+  profiles: VpnProfileSummary[];
+  selected: string;
+  choose: (id: string) => void;
+}) {
+  const ru = useZhubStore(s => s.lang === 'ru');
+  const job = useProgress(s => s.job);
+  const groups = new Map<string, { title: string; rows: VpnProfileSummary[] }>();
+  for (const p of profiles) {
+    const name = p.source_group?.trim();
+    const key = p.subscription_id ? 'sub:' + p.subscription_id : name ? 'group:' + name : 'manual';
+    const title = name || (p.subscription_id
+      ? p.source_host?.trim() || (ru ? 'Подписка' : 'Subscription')
+      : ru ? 'Добавленные вручную' : 'Manual profiles');
+    if (!groups.has(key)) groups.set(key, { title, rows: [] });
+    groups.get(key)!.rows.push(p);
+  }
+  const [expanded, setExpanded] = useState<string | null>(() =>
+    groups.size === 1 ? groups.keys().next().value ?? null : null);
+  const ping = ru ? 'Пинг' : 'Ping';
+  const unit = ru ? ' мс' : ' ms';
+  return <>{Array.from(groups, ([key, { title, rows }]) => {
+    const open = expanded === key;
+    const running = job?.key === key;
+    const active = rows.some(p => p.id === selected);
+    return (
+      <section key={key} className="border-b last:border-0 border-[var(--border-subtle)]">
+        <div className="sticky top-0 z-10 flex items-center gap-1 py-1 bg-[var(--bg-elevated)]">
+          <button type="button" aria-expanded={open} title={title}
+            onClick={e => {
+              setExpanded(open ? null : key);
+              const section = e.currentTarget.closest('section'); requestAnimationFrame(() => section?.scrollIntoView({ block: 'start' }));
+            }}
+            className="min-w-0 flex-1 flex items-center gap-1.5 p-2 text-[13px] font-semibold rounded-md hover:bg-[var(--bg-hover)]">
+            <ChevronRight size={14} className={open ? 'rotate-90 shrink-0' : 'shrink-0'} />
+            <span className="truncate">{title}</span>
+            <span className="text-[11px] text-[var(--text-tertiary)]">{rows.length}</span>
+            {active && <Check size={14} className="shrink-0 text-[var(--accent)]" />}
+          </button>
+          <button type="button" aria-label={ping + ' · ' + title} disabled={!!job}
+            className="btn-secondary shrink-0 text-xs" onClick={e => {
+              setExpanded(key);
+              const section = e.currentTarget.closest('section'); requestAnimationFrame(() => section?.scrollIntoView({ block: 'start' }));
+              void measure(key, rows);
+            }}>
+            {running ? <Loader2 size={13} className="animate-spin" /> : <Activity size={13} />}
+            {running ? job.done + '/' + job.total : ping}
+          </button>
+        </div>
+        {open && rows.map(p => (
+          <button key={p.id} type="button" aria-pressed={p.id === selected} title={p.name}
+            onClick={() => choose(p.id)}
+            className="w-full flex items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-[var(--bg-hover)] aria-pressed:bg-[var(--accent-soft)]">
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-[13px] font-medium">{p.name}</span>
+              <span className="block truncate text-[12px] text-[var(--text-tertiary)]">{p.kind}{p.server && ' · ' + p.server}</span>
+            </span>
+            {p.ping && <span title={p.ping.error || undefined}
+              className={'text-xs tabular-nums shrink-0 ' + (p.ping.ok ? 'text-[var(--status-ok)]' : 'text-[var(--status-err)]')}>
+              {p.ping.ok && p.ping.ms != null ? p.ping.ms + unit : ru ? 'Нет ответа' : 'No reply'}
+            </span>}
+            {p.id === selected && <Check size={14} className="text-[var(--accent)] shrink-0" />}
+          </button>
+        ))}
+      </section>
+    );
+  })}</>;
+}

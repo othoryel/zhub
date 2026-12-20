@@ -1,0 +1,556 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AppWindow,
+  Check,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Terminal,
+  Trash2,
+  X,
+  Globe,
+  Zap,
+  Shield,
+} from 'lucide-react';
+import { Hint } from '../components/Hint';
+import { api } from '../api';
+import { processKey as normalizeKey, validProcess } from '../utils/routing';
+import { t } from '../i18n';
+import { useZhubStore } from '../store';
+import type { AppRouteRule, InstalledApp } from '../types';
+
+type FilterTab = 'all' | 'custom';
+
+function normalizeProcess(raw: string): string {
+  return raw.trim();
+}
+
+type AppTarget = 'vpn' | 'direct' | 'zapret';
+
+// Prioritize real internet apps & games above utility tools (7-Zip, CPU-Z, CrystalDiskInfo, etc.)
+const POPULAR_APP_HINTS = [
+  'discord',
+  'vesktop',
+  'chrome',
+  'chromium',
+  'firefox',
+  'librewolf',
+  'zen',
+  'edge',
+  'opera',
+  'brave',
+  'yandex',
+  'vivaldi',
+  'telegram',
+  'steam',
+  'lutris',
+  'heroic',
+  'prism',
+  'cs2',
+  'faceit',
+  'valorant',
+  'riot',
+  'roblox',
+  'epic',
+  'ubisoft',
+  'ea app',
+  'origin',
+  'battle.net',
+  'spotify',
+  'obs',
+  'vlc',
+  'qbittorrent',
+  'torrent',
+  'minecraft',
+  'dota',
+  'tarkov',
+  'warframe',
+  'fortnite',
+  'apex',
+  'steamlibrary',
+  'steamapps',
+];
+
+function appPriorityRank(app: InstalledApp): number {
+  const hay = `${app.name} ${app.process} ${app.path}`.toLowerCase();
+  for (let i = 0; i < POPULAR_APP_HINTS.length; i += 1) {
+    if (hay.includes(POPULAR_APP_HINTS[i])) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+function Routes({
+  name,
+  value,
+  onChange,
+  disabled,
+  ru,
+}: {
+  name: string;
+  value: string;
+  onChange: (next: AppTarget) => void;
+  disabled: boolean;
+  ru: boolean;
+}) {
+  return (
+    <div
+      role="radiogroup"
+      aria-label={name}
+      className="inline-flex shrink-0 rounded-[10px] bg-[var(--bg-input)] border border-[var(--border-subtle)] p-0.5 gap-0.5"
+    >
+      {(
+        [
+          { key: 'zapret', label: 'Zapret', Icon: Zap },
+          { key: 'vpn', label: 'VPN', Icon: Shield },
+          { key: 'direct', label: ru ? 'Напрямую' : 'Direct', Icon: Globe },
+        ] as const
+      ).map(({ key, label, Icon }) => (
+        <button
+          type="button"
+          key={key}
+          role="radio"
+          aria-checked={key === value}
+          disabled={disabled}
+          onClick={() => {
+            if (value !== key) onChange(key);
+          }}
+          className={
+            'inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[12.5px] leading-[1.4] rounded-[7px] font-medium transition-colors ' +
+            (key === value
+              ? 'bg-[var(--bg-elevated)] shadow-sm ' +
+                (key === 'vpn'
+                  ? 'text-[var(--accent)]'
+                  : key === 'zapret'
+                    ? 'text-[var(--status-warn)]'
+                    : 'text-[var(--status-ok)]')
+              : 'text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]')
+          }
+        >
+          <Icon size={13} />
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export function AppsPage() {
+  const state = useZhubStore((s) => s.state);
+  const lang = useZhubStore((s) => s.lang);
+  const saveAppRules = useZhubStore((s) => s.saveAppRules);
+  const showToast = useZhubStore((s) => s.showToast);
+
+  const ru = lang === 'ru';
+  const connectCombined = useZhubStore((s) => s.connectCombined);
+  const connectVpn = useZhubStore((s) => s.connectVpn);
+  const setMode = useZhubStore((s) => s.setMode);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [apps, setApps] = useState<InstalledApp[]>([]);
+  const [loadingApps, setLoadingApps] = useState(true);
+  const [search, setSearch] = useState('');
+  const [filterTab, setFilterTab] = useState<FilterTab>('all');
+  const [manualOpen, setManualOpen] = useState(false);
+  const [customProcess, setCustomProcess] = useState('');
+  const [customRoute, setCustomRoute] = useState<AppTarget>('vpn');
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [savedKey, setSavedKey] = useState<string | null>(null);
+
+  const isLinux = state?.platform === 'linux';
+  const manualInputRef = useRef<HTMLInputElement | null>(null);
+  const processKey = useCallback((raw: string) => normalizeKey(raw, isLinux, true), [isLinux]);
+  const loadApps = useCallback(async () => {
+    setLoadingApps(true);
+    try {
+      const list = await api.listInstalledApps();
+      setApps(list);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(t(lang, 'toast.errorPrefix', { msg }), 'error');
+    } finally {
+      setLoadingApps(false);
+    }
+  }, [lang, showToast]);
+
+  useEffect(() => {
+    void loadApps();
+  }, [loadApps]);
+
+  const rules = state?.combined_rules ?? [];
+  const defaultRoute = state?.combined_default_route ?? 'zapret';
+  useEffect(() => {
+    setCustomRoute(defaultRoute === 'vpn' ? 'zapret' : 'vpn');
+  }, [defaultRoute]);
+
+  const rulesByKey = useMemo(() => {
+    const map = new Map<string, AppRouteRule>();
+    for (const rule of rules) {
+      map.set(processKey(rule.process), rule);
+    }
+    return map;
+  }, [rules, processKey]);
+
+  const ruleKey = useCallback(
+    (app: InstalledApp) => {
+      const path = processKey(app.path);
+      return path && rulesByKey.has(path) ? path : processKey(app.process);
+    },
+    [rulesByKey, processKey],
+  );
+
+  const installedProcessKeys = useMemo(() => {
+    const set = new Set<string>();
+    for (const app of apps) {
+      if (app.detected_process && app.process) {
+        set.add(ruleKey(app));
+      }
+    }
+    return set;
+  }, [apps, ruleKey]);
+
+  const manualOnlyRules = useMemo(() => {
+    if (!state) return [];
+    const q = search.trim().toLowerCase();
+    return rules.filter((rule) => {
+      if (installedProcessKeys.has(processKey(rule.process))) return false;
+      if (!q) return true;
+      return rule.process.toLowerCase().includes(q) || rule.route.toLowerCase().includes(q);
+    });
+  }, [state, rules, installedProcessKeys, search, processKey]);
+
+  const filteredApps = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return apps
+      .filter((app) => {
+        const hasRule = app.detected_process && rulesByKey.has(ruleKey(app));
+        if (filterTab === 'custom' && !hasRule) return false;
+        if (!q) return true;
+        return (
+          app.name.toLowerCase().includes(q) ||
+          app.process.toLowerCase().includes(q) ||
+          app.path.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const aRule = a.detected_process && rulesByKey.has(ruleKey(a)) ? 0 : 1;
+        const bRule = b.detected_process && rulesByKey.has(ruleKey(b)) ? 0 : 1;
+        if (aRule !== bRule) return aRule - bRule;
+        if (a.detected_process !== b.detected_process) return a.detected_process ? -1 : 1;
+        const pa = appPriorityRank(a);
+        const pb = appPriorityRank(b);
+        if (pa !== pb) return pa - pb;
+        return a.name.localeCompare(b.name);
+      });
+  }, [apps, search, filterTab, rulesByKey, ruleKey]);
+
+  if (!state) return null;
+
+  const locked = Boolean(savingKey) || reconnecting || !!state.busy;
+  const apply = async () => {
+    if (locked) return;
+    setReconnecting(true);
+    try {
+      if (state.mode === 'combined' && state.active_profile)
+        await connectCombined(state.active_profile);
+      else if (state.mode === 'vpn' && state.active_profile) await connectVpn(state.active_profile);
+      else if (state.mode === 'zapret') await setMode('zapret');
+    } finally {
+      setReconnecting(false);
+    }
+  };
+  const markSaved = (key: string) => {
+    setSavedKey(key);
+    window.setTimeout(() => {
+      setSavedKey((cur) => (cur === key ? null : cur));
+    }, 1500);
+  };
+
+  const commitRules = async (nextRules: AppRouteRule[], nextDefault: string, key: string) => {
+    if (locked) return false;
+    setSavingKey(key);
+    try {
+      const ok = await saveAppRules(nextRules, nextDefault, true);
+      if (ok) markSaved(key);
+      return ok;
+    } finally {
+      setSavingKey((cur) => (cur === key ? null : cur));
+    }
+  };
+
+  const handleDefaultRouteChange = async (nextDefault: AppTarget) => {
+    if (defaultRoute === nextDefault) return;
+    await commitRules(rules, nextDefault, '__default__');
+  };
+
+  // Direct 1-click toggle:
+  // Choosing the same route as `defaultRoute` removes any redundant override (clean default);
+  // Choosing the opposite route stores an explicit override rule.
+  const handleToggleEffectiveRoute = async (
+    processName: string,
+    targetRoute: AppTarget,
+    isManualOnly = false,
+  ) => {
+    const key = processKey(processName);
+    const filtered = rules.filter((r) => processKey(r.process) !== key);
+    const nextRules =
+      !isManualOnly && targetRoute === defaultRoute
+        ? filtered
+        : [...filtered, { process: normalizeProcess(processName), route: targetRoute }];
+    await commitRules(nextRules, defaultRoute, key);
+  };
+
+  const handleClearSingleRule = async (processName: string) => {
+    const key = processKey(processName);
+    const nextRules = rules.filter((r) => processKey(r.process) !== key);
+    await commitRules(nextRules, defaultRoute, key);
+  };
+
+  const handleResetAllRules = async () => {
+    if (rules.length === 0) return;
+    await commitRules([], defaultRoute, '__reset_all__');
+  };
+
+  const handleAddCustomProcess = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = normalizeProcess(customProcess);
+    if (!cleaned || locked) return;
+    if (!validProcess(cleaned, isLinux)) {
+      showToast(t(lang, 'combined.multi'), 'error');
+      return;
+    }
+    const key = processKey(cleaned);
+    const filtered = rules.filter((r) => processKey(r.process) !== key);
+    const nextRules = [...filtered, { process: cleaned, route: customRoute }];
+    if (await commitRules(nextRules, defaultRoute, key)) setCustomProcess('');
+  };
+
+  const directWarning =
+    state.active_profile &&
+    state.profiles.some(
+      (p) => p.id === state.active_profile && ['openvpn', 'amneziawg'].includes(p.kind),
+    );
+  const rows = [
+    ...manualOnlyRules.map((rule) => ({
+      name: rule.process,
+      path: '',
+      process: rule.process,
+      manual: true,
+      detected: true,
+    })),
+    ...filteredApps.map((app) => ({
+      name: app.name,
+      path: app.path,
+      process: rulesByKey.get(ruleKey(app))?.process ?? app.process,
+      manual: false,
+      detected: app.detected_process,
+    })),
+  ];
+  const defaultLabel = ru ? 'По умолчанию' : 'Default route';
+  const add = ru ? 'Добавить процесс' : 'Add process';
+  const reset = ru ? 'Вернуть общее правило' : 'Reset to default';
+  return (
+    <div className="space-y-4">
+      <header className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <h1 className="text-[20px] font-medium tracking-tight">{t(lang, 'apps.title')}</h1>
+          <span className="tag-mono">{t(lang, 'apps.rulesCount', { count: rules.length })}</span>
+          <Hint
+            text={
+              ru
+                ? 'Полный путь имеет приоритет над именем процесса. Если один компонент выключен, его приложения используют второй. «Напрямую» исключает оба. Для разделения нужен sing-box.'
+                : 'Paths take priority over names. When one component is off, its apps use the other. Direct skips both. App routing requires sing-box.'
+            }
+          />
+        </div>
+        <div className="flex items-center gap-2">
+          {rules.length > 0 && (
+            <button
+              className="btn-ghost !text-[12px]"
+              disabled={locked}
+              onClick={() => {
+                if (window.confirm(ru ? 'Удалить все правила приложений?' : 'Remove all app rules?'))
+                  void handleResetAllRules();
+              }}
+            >
+              <RotateCcw size={14} />
+              {ru ? 'Сбросить' : 'Reset'}
+            </button>
+          )}
+          <button
+            title={t(lang, 'common.refresh')}
+            aria-label={t(lang, 'common.refresh')}
+            className="btn-secondary !px-2.5"
+            onClick={() => void loadApps()}
+            disabled={loadingApps}
+          >
+            <RefreshCw size={15} className={loadingApps ? 'animate-spin' : ''} />
+          </button>
+        </div>
+      </header>
+      <div className="surface-card flex flex-wrap items-center justify-between px-4 py-3 gap-3">
+        <span className="text-[14px] font-medium">
+          {defaultLabel}
+          <span className="block text-[12px] font-normal text-[var(--text-tertiary)]">
+            {ru ? 'Для приложений без правила' : 'For apps without a rule'}
+          </span>
+        </span>
+        <Routes
+          name={defaultLabel}
+          value={defaultRoute}
+          disabled={locked}
+          ru={ru}
+          onChange={(v) => void handleDefaultRouteChange(v)}
+        />
+      </div>
+      {directWarning ? (
+        <p className="text-[13px] text-[var(--status-warn)]">
+          {ru
+            ? 'Для OpenVPN и AmneziaWG действуют маршруты профиля. Выберите профиль sing-box для правил приложений.'
+            : 'OpenVPN and AmneziaWG use profile routes. Select a sing-box profile for app routing.'}
+        </p>
+      ) : (
+        state.combined_pending && (
+          <button className="btn-primary" disabled={locked} onClick={() => void apply()}>
+            {t(lang, 'combined.apply')}
+          </button>
+        )
+      )}
+      <div className="flex items-center gap-2">
+        <label className="flex items-center gap-2 flex-1 min-w-0 px-3 h-9 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] focus-within:shadow-[var(--focus-ring)]">
+          <Search size={15} className="text-[var(--text-tertiary)]" />
+          <input
+            type="search"
+            spellCheck={false}
+            className="w-full min-w-0 bg-transparent outline-none text-[13px]"
+            placeholder={ru ? 'Название или процесс' : 'App or process'}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </label>
+        <button
+          aria-pressed={filterTab === 'custom'}
+          onClick={() => setFilterTab(filterTab === 'all' ? 'custom' : 'all')}
+          className={filterTab === 'custom' ? 'btn-primary' : 'btn-secondary'}
+        >
+          {ru ? 'Свои правила' : 'Custom rules'}
+        </button>
+        <button
+          className="btn-secondary"
+          aria-expanded={manualOpen}
+          onClick={() => setManualOpen(!manualOpen)}
+        >
+          <Plus size={14} />
+          {add}
+        </button>
+      </div>
+      {manualOpen && (
+        <form
+          className="surface-card flex flex-wrap gap-2 items-center p-3"
+          onSubmit={handleAddCustomProcess}
+        >
+          <input
+            ref={manualInputRef}
+            spellCheck={false}
+            autoFocus
+            className="flex-1 min-w-[145px] text-[13px] px-2 py-2 bg-[var(--bg-input)] border border-[var(--border-subtle)] rounded-lg"
+            value={customProcess}
+            onChange={(e) => setCustomProcess(e.target.value)}
+            placeholder={isLinux ? 'firefox · /opt/app' : 'firefox.exe'}
+            aria-label={add}
+          />
+          <Routes name={add} value={customRoute} onChange={setCustomRoute} disabled={locked} ru={ru} />
+          <button
+            aria-label={ru ? 'Сохранить' : 'Save'}
+            className="btn-primary !px-2"
+            disabled={!customProcess.trim() || locked}
+            title={ru ? 'Сохранить' : 'Save'}
+          >
+            <Check size={16} />
+          </button>
+          <button
+            type="button"
+            aria-label={ru ? 'Закрыть' : 'Close'}
+            onClick={() => setManualOpen(false)}
+            className="btn-ghost !px-1"
+          >
+            <X size={15} />
+          </button>
+        </form>
+      )}
+      <section className="surface-card divide-y divide-[var(--border-subtle)]">
+        {!rows.length && (
+          <div className="p-6 text-center text-[13px] text-[var(--text-secondary)]">
+            {loadingApps ? '…' : ru ? 'Нет подходящих приложений' : 'No matching apps'}
+          </div>
+        )}
+        {rows.map(({ name, path, process, manual, detected }, idx) => {
+          const key = processKey(process);
+          const override = rulesByKey.get(key);
+          const Icon = manual ? Terminal : AppWindow;
+          return (
+            <div
+              key={name + path + idx}
+              className="flex items-center gap-3 px-4 py-3 hover:bg-[var(--bg-hover)]"
+            >
+              <Icon
+                className={override ? 'text-[var(--accent)]' : 'text-[var(--text-tertiary)]'}
+                size={17}
+              />
+              <div className="min-w-0 flex-1">
+                <div className="text-[14px] font-medium leading-relaxed truncate" title={name}>
+                  {name}
+                </div>
+                <div
+                  title={path || process}
+                  className="text-[11.5px] font-mono leading-relaxed text-[var(--text-tertiary)] truncate"
+                >
+                  {manual ? (ru ? 'Вручную' : 'Manual') : path || process}
+                </div>
+              </div>
+              {savedKey === key && <Check size={14} className="text-[var(--status-ok)]" />}
+              {override && (
+                <button
+                  type="button"
+                  disabled={locked}
+                  className="btn-ghost !px-1.5"
+                  onClick={() => void handleClearSingleRule(process)}
+                  title={manual ? t(lang, 'common.delete') : reset}
+                  aria-label={manual ? t(lang, 'common.delete') : reset}
+                >
+                  {manual ? <Trash2 size={14} /> : <RotateCcw size={14} />}
+                </button>
+              )}
+              {detected && process ? (
+                <Routes
+                  name={name}
+                  value={override?.route ?? defaultRoute}
+                  disabled={locked}
+                  ru={ru}
+                  onChange={(route) =>
+                    void handleToggleEffectiveRoute(process, route, manual || /[\\/]/.test(process))
+                  }
+                />
+              ) : (
+                <button
+                  className="btn-secondary"
+                  onClick={() => {
+                    setManualOpen(true);
+                    setCustomProcess('');
+                    requestAnimationFrame(() => {
+                      manualInputRef.current?.scrollIntoView({ block: 'center' });
+                      manualInputRef.current?.focus();
+                    });
+                  }}
+                >
+                  {ru ? 'Указать процесс' : 'Specify process'}
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </section>
+    </div>
+  );
+}

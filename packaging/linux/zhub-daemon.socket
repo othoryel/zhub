@@ -1,0 +1,15 @@
+[Unit]
+Description=zhub Privileged Daemon Socket
+Documentation=https://github.com/othoryel/zhub
+
+[Socket]
+ListenStream=/run/zhub/zhub.sock
+SocketUser=root
+SocketGroup=zhub
+SocketMode=0666
+DirectoryMode=0755
+RemoveOnStop=yes
+Service=zhub-daemon.service
+
+[Install]
+WantedBy=sockets.target

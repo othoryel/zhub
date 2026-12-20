@@ -1,0 +1,94 @@
+# Maintainer: othoryel <https://github.com/othoryel/zhub>
+pkgname=zhub
+pkgver=1.0
+pkgrel=1
+pkgdesc='Zapret 2, VPN & TG WS Proxy Controller'
+arch=('x86_64' 'aarch64')
+url='https://github.com/othoryel/zhub'
+license=('MIT')
+depends=(
+  'webkit2gtk-4.1'
+  'gtk3'
+  'libayatana-appindicator'
+  'librsvg'
+  'openssl'
+  'nftables'
+  'iproute2'
+  'curl'
+  'polkit'
+)
+makedepends=(
+  'cargo'
+  'nodejs'
+  'npm'
+)
+optdepends=(
+  'sing-box: VPN engine'
+  'openvpn: OpenVPN profiles'
+  'amneziawg-tools: AmneziaWG tunnels'
+  'iptables-nft: fallback firewall'
+  'openresolv: DNS integration for AmneziaWG'
+)
+options=('!lto')
+install=zhub.install
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+# Run `updpkgsums` after publishing the v1.0 release tag.
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
+  if [[ ! -f .cargo/config.toml ]]; then
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  fi
+}
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
+  export CARGO_TARGET_DIR=target
+
+  # Skip npm completely when prebuilt frontend assets are already bundled.
+  if [[ ! -f ui/dist/index.html ]]; then
+    pushd ui >/dev/null
+    if [[ -f package-lock.json ]]; then
+      npm ci --no-audit --no-fund
+    else
+      npm install --no-audit --no-fund
+    fi
+    npm run build
+    popd >/dev/null
+  fi
+
+  # Build separately because zhub-daemon has no `custom-protocol` Cargo feature.
+  cargo build --release --locked -p zhub-tauri --features custom-protocol
+  cargo build --release --locked -p zhub-daemon
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+
+  install -Dm755 target/release/zhub "${pkgdir}/usr/bin/zhub"
+  install -Dm755 target/release/zhub-daemon "${pkgdir}/usr/bin/zhub-daemon"
+
+  install -Dm644 packaging/linux/zhub-daemon.socket \
+    "${pkgdir}/usr/lib/systemd/system/zhub-daemon.socket"
+  sed 's|/usr/local/bin|/usr/bin|g' packaging/linux/zhub-daemon.service \
+    | install -Dm644 /dev/stdin "${pkgdir}/usr/lib/systemd/system/zhub-daemon.service"
+
+  install -Dm644 packaging/linux/zhub-sysusers.conf \
+    "${pkgdir}/usr/lib/sysusers.d/zhub.conf"
+  install -Dm644 packaging/linux/zhub-tmpfiles.conf \
+    "${pkgdir}/usr/lib/tmpfiles.d/zhub.conf"
+
+  install -Dm644 packaging/linux/io.github.othoryel.zhub.policy \
+    "${pkgdir}/usr/share/polkit-1/actions/io.github.othoryel.zhub.policy"
+  install -Dm644 packaging/linux/zhub.desktop \
+    "${pkgdir}/usr/share/applications/zhub.desktop"
+  install -Dm644 assets/zhub.svg \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/zhub.svg"
+
+  if [[ -f LICENSE ]]; then
+    install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  fi
+}

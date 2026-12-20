@@ -1,0 +1,2612 @@
+use crate::error::{ZhubError, ZhubResult};
+use crate::platform::{atomic_write_bytes, detect_zapret_install_for_engine, AppPaths};
+use crate::types::{DownloadProgress, UpdateStatus, ZapretInstallStatus, ZHUB_VERSION};
+use flate2::read::GzDecoder;
+use futures_util::StreamExt;
+use rand::Rng;
+use reqwest::redirect::Policy;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
+use tar::{Archive, EntryType};
+use url::Url;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+pub const ZHUB_REPO_API: &str = "https://api.github.com/repos/othoryel/zhub/releases/latest";
+pub const ZHUB_TAGS_API: &str = "https://api.github.com/repos/othoryel/zhub/tags";
+pub const ZAPRET_REPO_API: &str = "https://api.github.com/repos/bol-van/zapret/releases/latest";
+pub const ZAPRET2_REPO_API: &str = "https://api.github.com/repos/bol-van/zapret2/releases/latest";
+pub const SINGBOX_REPO_API: &str = "https://api.github.com/repos/SagerNet/sing-box/releases/latest";
+const SINGBOX_DOWNLOAD_PREFIX: &str = "https://github.com/SagerNet/sing-box/releases/download/";
+
+const USER_AGENT: &str = "zhub/1.0";
+const GITHUB_ACCEPT: &str = "application/vnd.github+json";
+const API_TIMEOUT_SECS: u64 = 12;
+const DOWNLOAD_TIMEOUT_SECS: u64 = 180;
+const MAX_SHA256SUM_BYTES: usize = 64 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_BINARY_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_SINGBOX_BYTES: u64 = 80 * 1024 * 1024;
+const MAX_FAKE_BIN_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_LUA_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const PROGRESS_EMIT_INTERVAL_BYTES: u64 = 256 * 1024;
+const ZAPRET_DOWNLOAD_PREFIX: &str = "https://github.com/bol-van/zapret/releases/download/";
+const ZAPRET2_DOWNLOAD_PREFIX: &str = "https://github.com/bol-van/zapret2/releases/download/";
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Deserialize)]
+pub(super) struct GithubRelease {
+    #[serde(default)]
+    pub(super) tag_name: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    pub(super) assets: Vec<GithubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct GithubAsset {
+    #[serde(default)]
+    pub(super) name: String,
+    #[serde(default)]
+    pub(super) browser_download_url: String,
+    #[serde(default)]
+    pub(super) digest: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubTag {
+    #[serde(default)]
+    name: String,
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn parse_semver_lenient(raw: &str) -> Option<semver::Version> {
+    let s = raw.trim();
+    let s = s
+        .strip_prefix('v')
+        .or_else(|| s.strip_prefix('V'))
+        .unwrap_or(s);
+    if s.is_empty() {
+        return None;
+    }
+    let split_idx = s.find(['-', '+']).unwrap_or(s.len());
+    let (core, suffix) = s.split_at(split_idx);
+    let parts: Vec<&str> = core.split('.').collect();
+    let normalized_core = match parts.len() {
+        1 => format!("{}.0.0", parts[0]),
+        2 => format!("{}.{}.0", parts[0], parts[1]),
+        3 => core.to_string(),
+        _ => return None,
+    };
+    semver::Version::parse(&format!("{normalized_core}{suffix}")).ok()
+}
+
+fn parse_numeric_version(raw: &str) -> Option<(Vec<u64>, bool)> {
+    let s = raw.trim();
+    let s = s
+        .strip_prefix('v')
+        .or_else(|| s.strip_prefix('V'))
+        .unwrap_or(s);
+    if s.is_empty() {
+        return None;
+    }
+
+    let split_idx = s.find(['-', '+']).unwrap_or(s.len());
+    let (core, suffix) = s.split_at(split_idx);
+    let mut parts = Vec::new();
+    for part in core.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(part.parse::<u64>().ok()?);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let is_prerelease = suffix.starts_with('-');
+    Some((parts, is_prerelease))
+}
+
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    if let (Some(cur), Some(lat)) = (parse_semver_lenient(current), parse_semver_lenient(latest)) {
+        return lat > cur;
+    }
+    let Some((cur_parts, cur_pre)) = parse_numeric_version(current) else {
+        return false;
+    };
+    let Some((lat_parts, lat_pre)) = parse_numeric_version(latest) else {
+        return false;
+    };
+    let len = cur_parts.len().max(lat_parts.len());
+    for i in 0..len {
+        let a = cur_parts.get(i).copied().unwrap_or(0);
+        let b = lat_parts.get(i).copied().unwrap_or(0);
+        if b != a {
+            return b > a;
+        }
+    }
+    cur_pre && !lat_pre
+}
+
+pub fn parse_sha256sum_txt(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.len() < 66 {
+            continue;
+        }
+        let Some(hash_part) = line.get(..64) else {
+            continue;
+        };
+        if !hash_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let rest = &line[64..];
+        if !rest.starts_with(' ') && !rest.starts_with('\t') {
+            continue;
+        }
+        let mut path_part = rest.trim_start_matches([' ', '\t']);
+        if let Some(stripped) = path_part.strip_prefix('*') {
+            path_part = stripped;
+        }
+        let mut normalized = path_part.trim().replace('\\', "/");
+        while let Some(stripped) = normalized.strip_prefix("./") {
+            normalized = stripped.to_string();
+        }
+        if !normalized.is_empty() {
+            map.insert(normalized, hash_part.to_ascii_lowercase());
+        }
+    }
+    map
+}
+
+fn is_allowed_github_download_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "github.com" || lower.ends_with(".githubusercontent.com")
+}
+
+pub(super) fn validate_download_url_prefix(raw_url: &str, allowed_prefix: &str) -> ZhubResult<Url> {
+    if !raw_url.starts_with(allowed_prefix) {
+        return Err(ZhubError::Security(format!(
+            "Untrusted download URL (must start with {allowed_prefix}): {raw_url}"
+        )));
+    }
+    let parsed = Url::parse(raw_url)
+        .map_err(|e| ZhubError::Security(format!("Invalid download URL: {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(ZhubError::Security(
+            "Download URL must use HTTPS".to_string(),
+        ));
+    }
+    if parsed.host_str() != Some("github.com") {
+        return Err(ZhubError::Security(
+            "Download URL host must be github.com".to_string(),
+        ));
+    }
+    if parsed.path().contains("..") {
+        return Err(ZhubError::Security(
+            "Download URL path contains traversal".to_string(),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn validate_zapret_download_url(raw_url: &str) -> ZhubResult<Url> {
+    validate_download_url_prefix(raw_url, ZAPRET_DOWNLOAD_PREFIX)
+}
+
+fn validate_zapret2_download_url(raw_url: &str) -> ZhubResult<Url> {
+    validate_download_url_prefix(raw_url, ZAPRET2_DOWNLOAD_PREFIX)
+}
+
+pub(super) fn build_api_client() -> ZhubResult<reqwest::Client> {
+    crate::init_crypto_provider();
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(API_TIMEOUT_SECS))
+        .redirect(Policy::limited(5))
+        .build()
+        .map_err(|e| ZhubError::Network(format!("Failed to initialize HTTP client: {e}")))
+}
+
+pub(super) fn build_download_client() -> ZhubResult<reqwest::Client> {
+    crate::init_crypto_provider();
+    let redirect_policy = Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects");
+        }
+        let url = attempt.url();
+        if url.scheme() != "https" {
+            return attempt.error("Blocked non-HTTPS redirect");
+        }
+        match url.host_str() {
+            Some(host) if is_allowed_github_download_host(host) => attempt.follow(),
+            _ => attempt.error("Blocked redirect to untrusted host"),
+        }
+    });
+
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(DOWNLOAD_TIMEOUT_SECS))
+        .redirect(redirect_policy)
+        .build()
+        .map_err(|e| ZhubError::Network(format!("Failed to initialize download client: {e}")))
+}
+
+fn read_installed_zapret_version(paths: &AppPaths) -> Option<String> {
+    let text = fs::read_to_string(paths.zapret_dir.join("zapret_version.txt")).ok()?;
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn read_installed_zapret2_version(paths: &AppPaths) -> Option<String> {
+    let text = fs::read_to_string(paths.zapret2_dir.join("zapret2_version.txt")).ok()?;
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+async fn fetch_zhub_latest(
+    client: &reqwest::Client,
+) -> Result<(String, String, String), String> {
+    let resp = client
+        .get(ZHUB_REPO_API)
+        .header(reqwest::header::ACCEPT, GITHUB_ACCEPT)
+        .send()
+        .await
+        .map_err(|e| format!("zhub release check failed: {e}"))?;
+
+    if resp.status().is_success() {
+        if let Ok(rel) = resp.json::<GithubRelease>().await {
+            let tag = rel.tag_name.trim().to_string();
+            if !tag.is_empty() {
+                let url = if rel.html_url.trim().is_empty() {
+                    format!("https://github.com/othoryel/zhub/releases/tag/{tag}")
+                } else {
+                    rel.html_url
+                };
+                let notes = rel
+                    .body
+                    .as_deref()
+                    .map(|b| truncate_chars(b, 800))
+                    .unwrap_or_default();
+                return Ok((tag, url, notes));
+            }
+        }
+    } else if resp.status() != reqwest::StatusCode::NOT_FOUND {
+        return Err(format!("zhub release API returned HTTP {}", resp.status()));
+    }
+
+    // Fallback to tags API when releases/latest is 404 or empty
+    let tags_resp = client
+        .get(ZHUB_TAGS_API)
+        .header(reqwest::header::ACCEPT, GITHUB_ACCEPT)
+        .send()
+        .await
+        .map_err(|e| format!("zhub tags check failed: {e}"))?;
+
+    if !tags_resp.status().is_success() {
+        return Err(format!(
+            "zhub tags API returned HTTP {}",
+            tags_resp.status()
+        ));
+    }
+
+    let tags: Vec<GithubTag> = tags_resp
+        .json()
+        .await
+        .map_err(|e| format!("zhub tags parse failed: {e}"))?;
+
+    let first = tags
+        .into_iter()
+        .map(|t| t.name.trim().to_string())
+        .find(|n| !n.is_empty())
+        .ok_or_else(|| "No tags found for zhub".to_string())?;
+
+    let url = format!("https://github.com/othoryel/zhub/releases/tag/{first}");
+    Ok((first, url, String::new()))
+}
+
+pub(super) async fn fetch_release_latest(
+    client: &reqwest::Client,
+    api_url: &str,
+    label: &str,
+) -> Result<GithubRelease, String> {
+    let resp = client
+        .get(api_url)
+        .header(reqwest::header::ACCEPT, GITHUB_ACCEPT)
+        .send()
+        .await
+        .map_err(|e| format!("{label} release check failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "{label} release API returned HTTP {}",
+            resp.status()
+        ));
+    }
+
+    let rel: GithubRelease = resp
+        .json()
+        .await
+        .map_err(|e| format!("{label} release parse failed: {e}"))?;
+
+    if rel.tag_name.trim().is_empty() {
+        return Err(format!("{label} release missing tag_name"));
+    }
+    Ok(rel)
+}
+
+async fn fetch_zapret_latest(client: &reqwest::Client) -> Result<GithubRelease, String> {
+    fetch_release_latest(client, ZAPRET_REPO_API, "zapret").await
+}
+
+async fn fetch_zapret2_latest(client: &reqwest::Client) -> Result<GithubRelease, String> {
+    fetch_release_latest(client, ZAPRET2_REPO_API, "zapret2").await
+}
+
+fn find_release_archive_asset_with_ext<'a>(
+    rel: &'a GithubRelease,
+    prefix: &str,
+    ext: &str,
+) -> Option<&'a GithubAsset> {
+    let tag = rel.tag_name.trim();
+    let exact = format!("{prefix}-{tag}{ext}");
+    rel.assets
+        .iter()
+        .find(|a| a.name == exact)
+        .or_else(|| {
+            let stripped = tag
+                .strip_prefix('v')
+                .or_else(|| tag.strip_prefix('V'))
+                .unwrap_or(tag);
+            let alt = format!("{prefix}-v{stripped}{ext}");
+            let alt2 = format!("{prefix}-{stripped}{ext}");
+            rel.assets
+                .iter()
+                .find(|a| a.name == alt || a.name == alt2)
+        })
+        .or_else(|| {
+            let pfx = format!("{prefix}-");
+            rel.assets
+                .iter()
+                .find(|a| {
+                    a.name.starts_with(&pfx)
+                        && a.name.ends_with(ext)
+                        && !a.name.to_ascii_lowercase().contains("openwrt")
+                })
+                .or_else(|| {
+                    rel.assets
+                        .iter()
+                        .find(|a| a.name.starts_with(&pfx) && a.name.ends_with(ext))
+                })
+        })
+}
+
+fn find_release_archive_asset_for_platform<'a>(
+    rel: &'a GithubRelease,
+    prefix: &str,
+    prefer_tar_gz: bool,
+) -> Option<&'a GithubAsset> {
+    if prefer_tar_gz {
+        find_release_archive_asset_with_ext(rel, prefix, ".tar.gz")
+            .or_else(|| find_release_archive_asset_with_ext(rel, prefix, ".zip"))
+    } else {
+        find_release_archive_asset_with_ext(rel, prefix, ".zip")
+            .or_else(|| find_release_archive_asset_with_ext(rel, prefix, ".tar.gz"))
+    }
+}
+
+fn find_release_archive_asset<'a>(rel: &'a GithubRelease, prefix: &str) -> Option<&'a GithubAsset> {
+    find_release_archive_asset_for_platform(rel, prefix, cfg!(not(target_os = "windows")))
+}
+
+fn find_zapret_archive_asset<'a>(rel: &'a GithubRelease) -> Option<&'a GithubAsset> {
+    find_release_archive_asset(rel, "zapret")
+}
+
+fn find_zapret2_archive_asset<'a>(rel: &'a GithubRelease) -> Option<&'a GithubAsset> {
+    find_release_archive_asset(rel, "zapret2")
+}
+
+pub async fn check_all_updates(
+    paths: &AppPaths,
+    installed_zapret_version: Option<&str>,
+) -> UpdateStatus {
+    check_all_updates_for_engine(paths, "zapret2", None, installed_zapret_version).await
+}
+
+pub async fn check_all_updates_for_engine(
+    paths: &AppPaths,
+    active_engine: &str,
+    v1_installed: Option<&str>,
+    v2_installed: Option<&str>,
+) -> UpdateStatus {
+    let active_is_v2 = active_engine != "zapret1";
+
+    let v1_ver = v1_installed
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| read_installed_zapret_version(paths));
+    let v2_ver = v2_installed
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| read_installed_zapret2_version(paths));
+
+    let mut status = UpdateStatus {
+        zhub_current: ZHUB_VERSION.to_string(),
+        zapret_installed: if active_is_v2 {
+            v2_ver.clone()
+        } else {
+            v1_ver.clone()
+        },
+        zapret2_installed: v2_ver.clone(),
+        zapret_release_url: if active_is_v2 {
+            "https://github.com/bol-van/zapret2/releases".to_string()
+        } else {
+            "https://github.com/bol-van/zapret/releases".to_string()
+        },
+        zapret2_release_url: "https://github.com/bol-van/zapret2/releases".to_string(),
+        checked_at: Some(unix_now()),
+        ..UpdateStatus::default()
+    };
+
+    let client = match build_api_client() {
+        Ok(c) => c,
+        Err(e) => {
+            status.error = e.to_string();
+            return status;
+        }
+    };
+
+    let (zhub_res, zapret2_res, zapret1_res) = tokio::join!(
+        fetch_zhub_latest(&client),
+        fetch_zapret2_latest(&client),
+        fetch_zapret_latest(&client)
+    );
+
+    let mut errors = Vec::new();
+
+    match zhub_res {
+        Ok((tag, url, notes)) => {
+            status.zhub_update_available = is_newer_version(ZHUB_VERSION, &tag);
+            status.zhub_latest = Some(tag);
+            status.zhub_release_url = url;
+            status.zhub_release_notes = notes;
+        }
+        Err(err) => errors.push(err),
+    }
+
+    let mut v2_asset_name = String::new();
+    match zapret2_res {
+        Ok(rel) => {
+            let tag = rel.tag_name.trim().to_string();
+            status.zapret2_update_available = status
+                .zapret2_installed
+                .as_deref()
+                .map(|cur| is_newer_version(cur, &tag))
+                .unwrap_or(false);
+            status.zapret2_latest = Some(tag);
+            if !rel.html_url.trim().is_empty() {
+                status.zapret2_release_url = rel.html_url.clone();
+            }
+            if let Some(asset) = find_zapret2_archive_asset(&rel) {
+                v2_asset_name = asset.name.clone();
+            }
+        }
+        Err(err) => errors.push(err),
+    }
+
+    let mut v1_latest: Option<String> = None;
+    let mut v1_update_available = false;
+    let mut v1_release_url = "https://github.com/bol-van/zapret/releases".to_string();
+    let mut v1_asset_name = String::new();
+    match zapret1_res {
+        Ok(rel) => {
+            let tag = rel.tag_name.trim().to_string();
+            v1_update_available = v1_ver
+                .as_deref()
+                .map(|cur| is_newer_version(cur, &tag))
+                .unwrap_or(false);
+            v1_latest = Some(tag);
+            if !rel.html_url.trim().is_empty() {
+                v1_release_url = rel.html_url.clone();
+            }
+            if let Some(asset) = find_zapret_archive_asset(&rel) {
+                v1_asset_name = asset.name.clone();
+            }
+        }
+        Err(err) => errors.push(err),
+    }
+
+    // Mirror active engine into primary zapret_* fields
+    if active_is_v2 {
+        status.zapret_installed = status.zapret2_installed.clone();
+        status.zapret_latest = status.zapret2_latest.clone();
+        status.zapret_update_available = status.zapret2_update_available;
+        status.zapret_release_url = status.zapret2_release_url.clone();
+        status.zapret_asset_name = v2_asset_name;
+    } else {
+        status.zapret_installed = v1_ver;
+        status.zapret_latest = v1_latest;
+        status.zapret_update_available = v1_update_available;
+        status.zapret_release_url = v1_release_url;
+        status.zapret_asset_name = v1_asset_name;
+    }
+
+    if !errors.is_empty() {
+        status.error = errors.join("; ");
+    }
+
+    status
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn linux_zapret_arch_dir(arch: &str) -> ZhubResult<&'static str> {
+    match arch {
+        "x86_64" => Ok("linux-x86_64"),
+        "aarch64" => Ok("linux-arm64"),
+        "arm" => Ok("linux-arm"),
+        "x86" => Ok("linux-x86"),
+        other => Err(ZhubError::Platform(format!(
+            "Unsupported Linux architecture: {other}"
+        ))),
+    }
+}
+
+fn target_binary_spec_for_engine(is_v2: bool) -> ZhubResult<(&'static str, &'static [&'static str])> {
+    #[cfg(target_os = "windows")]
+    {
+        if is_v2 {
+            Ok((
+                "windows-x86_64",
+                &[
+                    "winws2.exe",
+                    "WinDivert.dll",
+                    "WinDivert64.sys",
+                    "cygwin1.dll",
+                ],
+            ))
+        } else {
+            Ok((
+                "windows-x86_64",
+                &[
+                    "winws.exe",
+                    "WinDivert.dll",
+                    "WinDivert64.sys",
+                    "cygwin1.dll",
+                ],
+            ))
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let arch_dir = linux_zapret_arch_dir(std::env::consts::ARCH)?;
+        if is_v2 {
+            Ok((arch_dir, &["nfqws2"]))
+        } else {
+            Ok((arch_dir, &["nfqws"]))
+        }
+    }
+}
+
+#[cfg(test)]
+fn target_binary_spec() -> (&'static str, &'static [&'static str]) {
+    target_binary_spec_for_engine(false).expect("supported test target architecture")
+}
+
+fn constant_time_hex_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    bool::from(ab.ct_eq(bb))
+}
+
+fn lookup_archive_expected_hash<'a>(
+    hashes: &'a HashMap<String, String>,
+    archive_name: &str,
+) -> Option<&'a str> {
+    if let Some(h) = hashes.get(archive_name) {
+        return Some(h.as_str());
+    }
+    for (k, v) in hashes {
+        if k.rsplit('/').next() == Some(archive_name) {
+            return Some(v.as_str());
+        }
+    }
+    None
+}
+
+// Zapret releases may list only the extracted binaries in sha256sum.txt.
+// Bind the whole archive to its selected official GitHub release asset.
+fn resolve_zapret_hashes(
+    manifest: &str,
+    name: &str,
+    digest: Option<&str>,
+) -> ZhubResult<HashMap<String, String>> {
+    let mut hashes = parse_sha256sum_txt(manifest);
+    if hashes.is_empty() {
+        return Err(ZhubError::Security("Empty Zapret checksum manifest".into()));
+    }
+    let asset_hash = parse_github_asset_sha256_digest(digest);
+    match (lookup_archive_expected_hash(&hashes, name), asset_hash) {
+        (Some(listed), Some(asset)) if !constant_time_hex_eq(listed, &asset) => {
+            return Err(ZhubError::Security(format!("Conflicting SHA-256 checksums for {name}")));
+        }
+        (None, Some(asset)) => {
+            hashes.insert(name.to_owned(), asset);
+        }
+        (None, None) => {
+            return Err(ZhubError::Security(format!("No verified SHA-256 checksum for {name}")));
+        }
+        _ => {}
+    }
+    Ok(hashes)
+}
+
+fn verify_archive_sha256(
+    archive_name: &str,
+    computed_hex: &str,
+    hashes: &HashMap<String, String>,
+) -> ZhubResult<()> {
+    let expected = lookup_archive_expected_hash(hashes, archive_name).ok_or_else(|| {
+        ZhubError::Security(format!(
+            "Missing SHA-256 entry in sha256sum.txt for archive {archive_name} — refusing unverified install"
+        ))
+    })?;
+    if !constant_time_hex_eq(computed_hex, expected) {
+        return Err(ZhubError::Security(format!(
+            "Archive SHA-256 mismatch for {archive_name}: expected {expected}, got {computed_hex}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn verify_archive_file_sha256(
+    archive_path: &Path,
+    archive_name: &str,
+    hashes: &HashMap<String, String>,
+) -> ZhubResult<()> {
+    let mut file = File::open(archive_path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let computed = hex::encode(hasher.finalize());
+    verify_archive_sha256(archive_name, &computed, hashes)
+}
+
+fn sanitize_archive_rel_path(raw: &Path) -> Option<PathBuf> {
+    let raw_str = raw.to_string_lossy();
+    if raw_str.is_empty()
+        || raw_str.contains('\0')
+        || raw_str.starts_with('/')
+        || raw_str.starts_with('\\')
+    {
+        return None;
+    }
+
+    let mut clean = PathBuf::new();
+    for segment in raw_str.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return None;
+        }
+        let bytes = segment.as_bytes();
+        // Reject Windows drive-letter prefixes (e.g. "C:") across all OSes
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return None;
+        }
+        clean.push(segment);
+    }
+
+    for comp in raw.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+
+    Some(clean)
+}
+
+/// Atomically writes an executable binary, setting mode `0o755` BEFORE rename on Unix.
+fn atomic_write_executable(path: &Path, bytes: &[u8]) -> ZhubResult<()> {
+    #[cfg(not(unix))]
+    {
+        atomic_write_bytes(path, bytes, false)
+    }
+
+    #[cfg(unix)]
+    {
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("zhub-bin");
+        let pid = std::process::id();
+        let rand_id: u64 = rand::thread_rng().gen();
+        let tmp_path = parent.join(format!("{file_name}.tmp.{pid}.{rand_id:016x}"));
+
+        let write_res = (|| -> ZhubResult<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o755)
+                .open(&tmp_path)?;
+            file.write_all(bytes)?;
+            file.flush()?;
+            file.sync_all()?;
+            // Explicitly set 0o755 (overriding process umask) BEFORE atomic rename and propagate errors
+            file.set_permissions(fs::Permissions::from_mode(0o755))?;
+            drop(file);
+
+            fs::rename(&tmp_path, path)?;
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        })();
+
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+
+        write_res
+    }
+}
+
+fn lookup_expected_hash<'a>(
+    hashes: &'a HashMap<String, String>,
+    norm_entry_path: &str,
+    suffix: &str,
+) -> Option<&'a str> {
+    if let Some(h) = hashes.get(norm_entry_path) {
+        return Some(h.as_str());
+    }
+    if let Some(h) = hashes.get(suffix) {
+        return Some(h.as_str());
+    }
+    let slash_suffix = format!("/{suffix}");
+    for (k, v) in hashes {
+        if k.ends_with(&slash_suffix) {
+            return Some(v.as_str());
+        }
+    }
+    None
+}
+
+fn verify_and_extract_archive(
+    zip_path: &Path,
+    hashes: &HashMap<String, String>,
+    archive_verified: bool,
+    staging_dir: &Path,
+    fake_dir: &Path,
+    lua_dir: Option<&Path>,
+    is_v2: bool,
+) -> ZhubResult<Vec<String>> {
+    let (arch_dir, required_files) = target_binary_spec_for_engine(is_v2)?;
+    let file = File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| ZhubError::Security(format!("Invalid zip archive: {e}")))?;
+
+    fs::create_dir_all(staging_dir)?;
+    fs::create_dir_all(fake_dir)?;
+    if let Some(ld) = lua_dir {
+        fs::create_dir_all(ld)?;
+    }
+
+    let mut verified_binaries: HashSet<String> = HashSet::new();
+    let mut extracted_files: Vec<String> = Vec::new();
+
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| ZhubError::Security(format!("Failed reading zip entry {i}: {e}")))?;
+
+        let raw_name = entry.name().to_string();
+        // Reject zip-slip (`..`, absolute paths, drive prefixes) across the entire archive
+        let enclosed = entry.enclosed_name().ok_or_else(|| {
+            ZhubError::Security(format!("Unsafe zip-slip entry path detected: {raw_name}"))
+        })?;
+
+        if entry.is_dir() {
+            continue;
+        }
+
+        let norm_path = enclosed
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        // Check if this entry is one of our required platform binaries
+        let mut matched_binary: Option<(&str, String)> = None;
+        for &req_name in required_files {
+            let suffix = format!("binaries/{arch_dir}/{req_name}");
+            if norm_path == suffix || norm_path.ends_with(&format!("/{suffix}")) {
+                matched_binary = Some((req_name, suffix));
+                break;
+            }
+        }
+
+        if let Some((req_name, suffix)) = matched_binary {
+            if entry.is_symlink() {
+                return Err(ZhubError::Security(format!(
+                    "Symlink not allowed for binary entry: {norm_path}"
+                )));
+            }
+            if entry.size() > MAX_BINARY_BYTES {
+                return Err(ZhubError::Security(format!(
+                    "Binary {req_name} exceeds 32 MiB limit"
+                )));
+            }
+
+            let mut bytes = Vec::with_capacity(entry.size().min(MAX_BINARY_BYTES) as usize);
+            entry
+                .take(MAX_BINARY_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_BINARY_BYTES {
+                return Err(ZhubError::Security(format!(
+                    "Binary {req_name} decompressed size exceeds 32 MiB limit"
+                )));
+            }
+
+            if let Some(expected_hash) = lookup_expected_hash(hashes, &norm_path, &suffix) {
+                let mut hasher = Sha256::new();
+                hasher.update(&bytes);
+                let computed_hash = hex::encode(hasher.finalize());
+
+                if !constant_time_hex_eq(&computed_hash, expected_hash) {
+                    return Err(ZhubError::Security(format!(
+                        "SHA-256 mismatch for {req_name}: expected {expected_hash}, got {computed_hash}"
+                    )));
+                }
+            } else if !archive_verified {
+                return Err(ZhubError::Security(format!(
+                    "Missing SHA-256 entry in sha256sum.txt for {norm_path}"
+                )));
+            }
+
+            let dest = staging_dir.join(req_name);
+            atomic_write_bytes(&dest, &bytes, false)?;
+            verified_binaries.insert(req_name.to_string());
+            extracted_files.push(req_name.to_string());
+            continue;
+        }
+
+        // Safely extract lua/*.lua scripts for Zapret 2
+        if let Some(target_lua_dir) = lua_dir {
+            let is_top_lua = norm_path
+                .strip_prefix("lua/")
+                .map(|rest| !rest.contains('/'))
+                .unwrap_or(false)
+                || norm_path
+                    .split_once("/lua/")
+                    .map(|(_, rest)| !rest.contains('/'))
+                    .unwrap_or(false);
+
+            if is_top_lua {
+                if entry.is_symlink() {
+                    return Err(ZhubError::Security(format!(
+                        "Symlink not allowed in lua/: {norm_path}"
+                    )));
+                }
+                let Some(file_name) = enclosed.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !file_name.to_ascii_lowercase().ends_with(".lua")
+                    || file_name.contains('/')
+                    || file_name.contains('\\')
+                    || file_name.contains("..")
+                {
+                    continue;
+                }
+                if entry.size() > MAX_LUA_FILE_BYTES {
+                    return Err(ZhubError::Security(format!(
+                        "Lua script {file_name} exceeds 2 MiB limit"
+                    )));
+                }
+                let mut bytes = Vec::with_capacity(entry.size().min(MAX_LUA_FILE_BYTES) as usize);
+                entry
+                    .take(MAX_LUA_FILE_BYTES + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_LUA_FILE_BYTES {
+                    return Err(ZhubError::Security(format!(
+                        "Lua script {file_name} decompressed size exceeds 2 MiB limit"
+                    )));
+                }
+                atomic_write_bytes(&target_lua_dir.join(file_name), &bytes, false)?;
+                continue;
+            }
+        }
+
+        // Safely extract files/fake/*.bin payloads
+        if norm_path.contains("/files/fake/") || norm_path.starts_with("files/fake/") {
+            if entry.is_symlink() {
+                return Err(ZhubError::Security(format!(
+                    "Symlink not allowed in files/fake/: {norm_path}"
+                )));
+            }
+            let Some(file_name) = enclosed.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !file_name.to_ascii_lowercase().ends_with(".bin")
+                || file_name.contains('/')
+                || file_name.contains('\\')
+                || file_name.contains("..")
+            {
+                continue;
+            }
+            if entry.size() > MAX_FAKE_BIN_BYTES {
+                return Err(ZhubError::Security(format!(
+                    "Fake payload {file_name} exceeds 2 MiB limit"
+                )));
+            }
+            let mut bytes = Vec::with_capacity(entry.size().min(MAX_FAKE_BIN_BYTES) as usize);
+            entry
+                .take(MAX_FAKE_BIN_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_FAKE_BIN_BYTES {
+                return Err(ZhubError::Security(format!(
+                    "Fake payload {file_name} decompressed size exceeds 2 MiB limit"
+                )));
+            }
+            atomic_write_bytes(&fake_dir.join(file_name), &bytes, false)?;
+        }
+    }
+
+    // Fail closed if ANY required binary was missing from the archive
+    let missing: Vec<&str> = required_files
+        .iter()
+        .copied()
+        .filter(|req| !verified_binaries.contains(*req))
+        .collect();
+    if !missing.is_empty() {
+        return Err(ZhubError::Security(format!(
+            "Required {} binaries missing from archive: {}",
+            if is_v2 { "zapret2" } else { "zapret" },
+            missing.join(", ")
+        )));
+    }
+
+    Ok(extracted_files)
+}
+
+fn extract_zapret_tar_gz(
+    tar_gz_path: &Path,
+    hashes: &HashMap<String, String>,
+    archive_verified: bool,
+    staging_dir: &Path,
+    fake_dir: &Path,
+    lua_dir: Option<&Path>,
+    is_v2: bool,
+) -> ZhubResult<Vec<String>> {
+    let (arch_dir, required_files) = target_binary_spec_for_engine(is_v2)?;
+    let file = File::open(tar_gz_path)?;
+    let gz = GzDecoder::new(file);
+    let mut archive = Archive::new(gz);
+
+    fs::create_dir_all(staging_dir)?;
+    fs::create_dir_all(fake_dir)?;
+    if let Some(ld) = lua_dir {
+        fs::create_dir_all(ld)?;
+    }
+
+    let mut verified_binaries: HashSet<String> = HashSet::new();
+    let mut extracted_files: Vec<String> = Vec::new();
+
+    let entries = archive
+        .entries()
+        .map_err(|e| ZhubError::Security(format!("Invalid tar.gz archive: {e}")))?;
+
+    for entry_res in entries {
+        let mut entry = entry_res
+            .map_err(|e| ZhubError::Security(format!("Failed reading tar.gz entry: {e}")))?;
+
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_pax_global_extensions() || entry_type.is_pax_local_extensions() {
+            continue;
+        }
+
+        let raw_path = entry
+            .path()
+            .map_err(|e| ZhubError::Security(format!("Invalid tar.gz entry path: {e}")))?
+            .into_owned();
+        let raw_name = raw_path.to_string_lossy().into_owned();
+
+        // Reject tar-slip (`..`, absolute paths, drive letters) across the entire archive
+        let enclosed = sanitize_archive_rel_path(&raw_path).ok_or_else(|| {
+            ZhubError::Security(format!("Unsafe tar-slip entry path detected: {raw_name}"))
+        })?;
+
+        if entry_type.is_dir() {
+            continue;
+        }
+
+        // Reject symlinks, hardlinks, devices, FIFOs, and any non-regular-file entries
+        if !entry_type.is_file() {
+            return Err(ZhubError::Security(format!(
+                "Disallowed tar entry type ({entry_type:?}) in archive: {raw_name}"
+            )));
+        }
+
+        if enclosed.as_os_str().is_empty() {
+            return Err(ZhubError::Security(format!(
+                "Empty file entry path in tar.gz archive: {raw_name}"
+            )));
+        }
+
+        let norm_path = enclosed.to_string_lossy().replace('\\', "/");
+        let declared_size = entry.header().size().unwrap_or(0);
+
+        // Check if this entry is one of our required platform binaries
+        let mut matched_binary: Option<(&str, String)> = None;
+        for &req_name in required_files {
+            let suffix = format!("binaries/{arch_dir}/{req_name}");
+            if norm_path == suffix || norm_path.ends_with(&format!("/{suffix}")) {
+                matched_binary = Some((req_name, suffix));
+                break;
+            }
+        }
+
+        if let Some((req_name, suffix)) = matched_binary {
+            if declared_size > MAX_BINARY_BYTES {
+                return Err(ZhubError::Security(format!(
+                    "Binary {req_name} exceeds 32 MiB limit"
+                )));
+            }
+
+            let mut bytes = Vec::with_capacity(declared_size.min(MAX_BINARY_BYTES) as usize);
+            (&mut entry)
+                .take(MAX_BINARY_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_BINARY_BYTES {
+                return Err(ZhubError::Security(format!(
+                    "Binary {req_name} decompressed size exceeds 32 MiB limit"
+                )));
+            }
+
+            if let Some(expected_hash) = lookup_expected_hash(hashes, &norm_path, &suffix) {
+                let mut hasher = Sha256::new();
+                hasher.update(&bytes);
+                let computed_hash = hex::encode(hasher.finalize());
+
+                if !constant_time_hex_eq(&computed_hash, expected_hash) {
+                    return Err(ZhubError::Security(format!(
+                        "SHA-256 mismatch for {req_name}: expected {expected_hash}, got {computed_hash}"
+                    )));
+                }
+            } else if !archive_verified {
+                return Err(ZhubError::Security(format!(
+                    "Missing SHA-256 entry in sha256sum.txt for {norm_path}"
+                )));
+            }
+
+            let dest = staging_dir.join(req_name);
+            atomic_write_bytes(&dest, &bytes, false)?;
+            verified_binaries.insert(req_name.to_string());
+            extracted_files.push(req_name.to_string());
+            continue;
+        }
+
+        // Safely extract lua/*.lua scripts for Zapret 2
+        if let Some(target_lua_dir) = lua_dir {
+            let is_top_lua = norm_path
+                .strip_prefix("lua/")
+                .map(|rest| !rest.contains('/'))
+                .unwrap_or(false)
+                || norm_path
+                    .split_once("/lua/")
+                    .map(|(_, rest)| !rest.contains('/'))
+                    .unwrap_or(false);
+
+            if is_top_lua {
+                let Some(file_name) = enclosed.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !file_name.to_ascii_lowercase().ends_with(".lua")
+                    || file_name.contains('/')
+                    || file_name.contains('\\')
+                    || file_name.contains("..")
+                {
+                    continue;
+                }
+                if declared_size > MAX_LUA_FILE_BYTES {
+                    return Err(ZhubError::Security(format!(
+                        "Lua script {file_name} exceeds 2 MiB limit"
+                    )));
+                }
+                let mut bytes = Vec::with_capacity(declared_size.min(MAX_LUA_FILE_BYTES) as usize);
+                (&mut entry)
+                    .take(MAX_LUA_FILE_BYTES + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_LUA_FILE_BYTES {
+                    return Err(ZhubError::Security(format!(
+                        "Lua script {file_name} decompressed size exceeds 2 MiB limit"
+                    )));
+                }
+                atomic_write_bytes(&target_lua_dir.join(file_name), &bytes, false)?;
+                continue;
+            }
+        }
+
+        // Safely extract files/fake/*.bin payloads
+        if norm_path.contains("/files/fake/") || norm_path.starts_with("files/fake/") {
+            let Some(file_name) = enclosed.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !file_name.to_ascii_lowercase().ends_with(".bin")
+                || file_name.contains('/')
+                || file_name.contains('\\')
+                || file_name.contains("..")
+            {
+                continue;
+            }
+            if declared_size > MAX_FAKE_BIN_BYTES {
+                return Err(ZhubError::Security(format!(
+                    "Fake payload {file_name} exceeds 2 MiB limit"
+                )));
+            }
+            let mut bytes = Vec::with_capacity(declared_size.min(MAX_FAKE_BIN_BYTES) as usize);
+            (&mut entry)
+                .take(MAX_FAKE_BIN_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_FAKE_BIN_BYTES {
+                return Err(ZhubError::Security(format!(
+                    "Fake payload {file_name} decompressed size exceeds 2 MiB limit"
+                )));
+            }
+            atomic_write_bytes(&fake_dir.join(file_name), &bytes, false)?;
+        }
+    }
+
+    // Fail closed if ANY required binary was missing from the archive
+    let missing: Vec<&str> = required_files
+        .iter()
+        .copied()
+        .filter(|req| !verified_binaries.contains(*req))
+        .collect();
+    if !missing.is_empty() {
+        return Err(ZhubError::Security(format!(
+            "Required {} binaries missing from archive: {}",
+            if is_v2 { "zapret2" } else { "zapret" },
+            missing.join(", ")
+        )));
+    }
+
+    Ok(extracted_files)
+}
+
+#[cfg(test)]
+fn verify_and_extract_zapret_zip(
+    zip_path: &Path,
+    hashes: &HashMap<String, String>,
+    staging_dir: &Path,
+    fake_dir: &Path,
+) -> ZhubResult<Vec<String>> {
+    verify_and_extract_archive(zip_path, hashes, false, staging_dir, fake_dir, None, false)
+}
+
+#[cfg(test)]
+fn verify_and_extract_zapret2_zip(
+    zip_path: &Path,
+    hashes: &HashMap<String, String>,
+    staging_dir: &Path,
+    lua_dir: &Path,
+    fake_dir: &Path,
+) -> ZhubResult<Vec<String>> {
+    verify_and_extract_archive(
+        zip_path,
+        hashes,
+        false,
+        staging_dir,
+        fake_dir,
+        Some(lua_dir),
+        true,
+    )
+}
+
+pub async fn install_official_zapret<F>(
+    paths: &AppPaths,
+    on_progress: F,
+) -> ZhubResult<ZapretInstallStatus>
+where
+    F: Fn(DownloadProgress) + Send + Sync,
+{
+    install_official_zapret_for_engine(paths, "zapret2", on_progress).await
+}
+
+pub async fn install_official_zapret_for_engine<F>(
+    paths: &AppPaths,
+    engine: &str,
+    on_progress: F,
+) -> ZhubResult<ZapretInstallStatus>
+where
+    F: Fn(DownloadProgress) + Send + Sync,
+{
+    let is_v2 = engine != "zapret1";
+    let repo_label = if is_v2 {
+        "bol-van/zapret2"
+    } else {
+        "bol-van/zapret"
+    };
+    let display_name = if is_v2 { "Zapret 2" } else { "Zapret" };
+
+    // Fail fast on unsupported platform architectures before making network calls
+    let _ = target_binary_spec_for_engine(is_v2)?;
+
+    paths.ensure_dirs()?;
+
+    on_progress(DownloadProgress {
+        stage: "checking".to_string(),
+        downloaded_bytes: 0,
+        total_bytes: None,
+        percent: 0.0,
+        message: format!("Checking latest official {repo_label} release..."),
+    });
+
+    let api_client = build_api_client()?;
+    let release = if is_v2 {
+        fetch_zapret2_latest(&api_client).await
+    } else {
+        fetch_zapret_latest(&api_client).await
+    }
+    .map_err(ZhubError::Network)?;
+
+    let tag = release.tag_name.trim().to_string();
+    if tag.is_empty()
+        || !tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err(ZhubError::Security(format!(
+            "Invalid {display_name} release tag: {tag}"
+        )));
+    }
+
+    let sha_asset = release
+        .assets
+        .iter()
+        .find(|a| a.name == "sha256sum.txt")
+        .ok_or_else(|| {
+            ZhubError::Security(format!(
+                "Official {repo_label} release is missing sha256sum.txt"
+            ))
+        })?;
+    let archive_asset = if is_v2 {
+        find_zapret2_archive_asset(&release)
+    } else {
+        find_zapret_archive_asset(&release)
+    }
+    .ok_or_else(|| {
+        ZhubError::Security(format!(
+            "Official {repo_label} release is missing {}-{tag} archive asset (.tar.gz or .zip)",
+            if is_v2 { "zapret2" } else { "zapret" }
+        ))
+    })?;
+
+    let is_tar_gz = archive_asset.name.to_ascii_lowercase().ends_with(".tar.gz")
+        || archive_asset.name.to_ascii_lowercase().ends_with(".tgz");
+
+    let (sha_url, archive_url) = if is_v2 {
+        (
+            validate_zapret2_download_url(&sha_asset.browser_download_url)?,
+            validate_zapret2_download_url(&archive_asset.browser_download_url)?,
+        )
+    } else {
+        (
+            validate_zapret_download_url(&sha_asset.browser_download_url)?,
+            validate_zapret_download_url(&archive_asset.browser_download_url)?,
+        )
+    };
+
+    let dl_client = build_download_client()?;
+
+    // Download sha256sum.txt with 64 KiB cap
+    let sha_resp = dl_client
+        .get(sha_url)
+        .send()
+        .await
+        .map_err(|e| ZhubError::Network(format!("Failed to download sha256sum.txt: {e}")))?;
+    if !sha_resp.status().is_success() {
+        return Err(ZhubError::Network(format!(
+            "sha256sum.txt download failed with HTTP {}",
+            sha_resp.status()
+        )));
+    }
+
+    let mut sha_bytes = Vec::new();
+    let mut sha_stream = sha_resp.bytes_stream();
+    while let Some(chunk_res) = sha_stream.next().await {
+        let chunk = chunk_res
+            .map_err(|e| ZhubError::Network(format!("Error reading sha256sum.txt: {e}")))?;
+        if sha_bytes.len() + chunk.len() > MAX_SHA256SUM_BYTES {
+            return Err(ZhubError::Security(
+                "sha256sum.txt exceeds 64 KiB security cap".to_string(),
+            ));
+        }
+        sha_bytes.extend_from_slice(&chunk);
+    }
+
+    let sha_text = String::from_utf8(sha_bytes)
+        .map_err(|_| ZhubError::Security("sha256sum.txt is not valid UTF-8".to_string()))?;
+    let hashes = resolve_zapret_hashes(
+        &sha_text, &archive_asset.name, archive_asset.digest.as_deref(),
+    )?;
+
+    // Stream-download archive into temp file inside paths.data_dir (100 MiB cap)
+    let rand_id: u64 = rand::thread_rng().gen();
+    let temp_archive_path = paths.data_dir.join(format!(
+        "{}-dl-{}-{rand_id:016x}.{}.part",
+        if is_v2 { "zapret2" } else { "zapret" },
+        std::process::id(),
+        if is_tar_gz { "tar.gz" } else { "zip" }
+    ));
+    let _archive_guard = TempFileGuard(temp_archive_path.clone());
+
+    let archive_resp = dl_client
+        .get(archive_url)
+        .send()
+        .await
+        .map_err(|e| {
+            ZhubError::Network(format!("Failed to download {}: {e}", archive_asset.name))
+        })?;
+    if !archive_resp.status().is_success() {
+        return Err(ZhubError::Network(format!(
+            "{} download failed with HTTP {}",
+            archive_asset.name,
+            archive_resp.status()
+        )));
+    }
+
+    let total_bytes = archive_resp.content_length();
+    if let Some(len) = total_bytes {
+        if len > MAX_ARCHIVE_BYTES {
+            return Err(ZhubError::Security(format!(
+                "Archive {} exceeds 100 MiB cap ({len} bytes)",
+                archive_asset.name
+            )));
+        }
+    }
+
+    on_progress(DownloadProgress {
+        stage: "downloading".to_string(),
+        downloaded_bytes: 0,
+        total_bytes,
+        percent: 0.0,
+        message: format!("Downloading {}...", archive_asset.name),
+    });
+
+    let mut out_file = File::create(&temp_archive_path)?;
+    let mut archive_hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut last_emitted: u64 = 0;
+    let mut archive_stream = archive_resp.bytes_stream();
+
+    while let Some(chunk_res) = archive_stream.next().await {
+        let chunk = chunk_res
+            .map_err(|e| ZhubError::Network(format!("Download interrupted: {e}")))?;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > MAX_ARCHIVE_BYTES {
+            return Err(ZhubError::Security(
+                "Downloaded archive exceeded 100 MiB security cap".to_string(),
+            ));
+        }
+        out_file.write_all(&chunk)?;
+        archive_hasher.update(&chunk);
+
+        if downloaded.saturating_sub(last_emitted) >= PROGRESS_EMIT_INTERVAL_BYTES {
+            last_emitted = downloaded;
+            let percent = total_bytes
+                .filter(|&t| t > 0)
+                .map(|t| ((downloaded as f64 / t as f64) * 100.0).min(100.0) as f32)
+                .unwrap_or(0.0);
+            on_progress(DownloadProgress {
+                stage: "downloading".to_string(),
+                downloaded_bytes: downloaded,
+                total_bytes,
+                percent,
+                message: format!("Downloading {}...", archive_asset.name),
+            });
+        }
+    }
+    out_file.flush()?;
+    out_file.sync_all()?;
+    drop(out_file);
+
+    on_progress(DownloadProgress {
+        stage: "verifying".to_string(),
+        downloaded_bytes: downloaded,
+        total_bytes: total_bytes.or(Some(downloaded)),
+        percent: 100.0,
+        message: "Verifying SHA-256 checksums...".to_string(),
+    });
+
+    // Mandatory whole-archive SHA-256 verification (fail closed if missing or mismatched)
+    let computed_archive_hash = hex::encode(archive_hasher.finalize());
+    verify_archive_sha256(&archive_asset.name, &computed_archive_hash, &hashes)?;
+
+    on_progress(DownloadProgress {
+        stage: "extracting".to_string(),
+        downloaded_bytes: downloaded,
+        total_bytes: total_bytes.or(Some(downloaded)),
+        percent: 100.0,
+        message: if is_v2 {
+            "Extracting verified Zapret 2 binaries, Lua scripts, and payloads...".to_string()
+        } else {
+            "Extracting verified binaries and fake payloads...".to_string()
+        },
+    });
+
+    let target_dir = if is_v2 {
+        &paths.zapret2_dir
+    } else {
+        &paths.zapret_dir
+    };
+
+    let staging_dir = target_dir.join(format!(".staging-{:016x}", rand::thread_rng().gen::<u64>()));
+    let _staging_guard = TempDirGuard(staging_dir.clone());
+
+    let lua_dir = if is_v2 {
+        Some(paths.lua_dir.as_path())
+    } else {
+        None
+    };
+
+    let extracted_files = if is_tar_gz {
+        extract_zapret_tar_gz(
+            &temp_archive_path,
+            &hashes,
+            true,
+            &staging_dir,
+            &paths.fake_dir,
+            lua_dir,
+            is_v2,
+        )?
+    } else {
+        verify_and_extract_archive(
+            &temp_archive_path,
+            &hashes,
+            true,
+            &staging_dir,
+            &paths.fake_dir,
+            lua_dir,
+            is_v2,
+        )?
+    };
+
+    on_progress(DownloadProgress {
+        stage: "installing".to_string(),
+        downloaded_bytes: downloaded,
+        total_bytes: total_bytes.or(Some(downloaded)),
+        percent: 100.0,
+        message: format!("Installing {display_name} {tag}..."),
+    });
+
+    #[cfg(windows)]
+    {
+        let image = if is_v2 { "winws2.exe" } else { "winws.exe" };
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/IM", image])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = std::process::Command::new("sc.exe")
+            .args(["stop", "WinDivert"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    for file_name in &extracted_files {
+        let src = staging_dir.join(file_name);
+        let dst = target_dir.join(file_name);
+
+        let bytes = fs::read(&src)?;
+        if file_name == "nfqws" || file_name == "nfqws2" {
+            atomic_write_executable(&dst, &bytes)?;
+        } else {
+            atomic_write_bytes(&dst, &bytes, false)?;
+        }
+    }
+
+    if is_v2 {
+        crate::catalog::ensure_zapret2_assets_extracted(
+            &paths.lua_dir,
+            &paths.lists_dir,
+            &paths.fake_dir,
+        )?;
+        atomic_write_bytes(
+            &paths.zapret2_dir.join("zapret2_version.txt"),
+            format!("{tag}\n").as_bytes(),
+            false,
+        )?;
+    } else {
+        atomic_write_bytes(
+            &paths.zapret_dir.join("zapret_version.txt"),
+            format!("{tag}\n").as_bytes(),
+            false,
+        )?;
+    }
+
+    // Explicitly drop guards so temp files are cleaned before final status
+    drop(_staging_guard);
+    drop(_archive_guard);
+
+    on_progress(DownloadProgress {
+        stage: "done".to_string(),
+        downloaded_bytes: downloaded,
+        total_bytes: total_bytes.or(Some(downloaded)),
+        percent: 100.0,
+        message: format!("Installed official {display_name} {tag}"),
+    });
+
+    Ok(detect_zapret_install_for_engine(
+        paths,
+        if is_v2 { "zapret2" } else { "zapret1" },
+    ))
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn singbox_linux_asset_suffix(arch: &str) -> ZhubResult<&'static str> {
+    match arch {
+        "x86_64" => Ok("-linux-amd64.tar.gz"),
+        "aarch64" => Ok("-linux-arm64.tar.gz"),
+        "arm" => Ok("-linux-armv7.tar.gz"),
+        "x86" => Ok("-linux-386.tar.gz"),
+        "riscv64" => Ok("-linux-riscv64.tar.gz"),
+        other => Err(ZhubError::Platform(format!(
+            "Unsupported Linux architecture for sing-box: {other}"
+        ))),
+    }
+}
+
+pub(super) fn parse_github_asset_sha256_digest(digest: Option<&str>) -> Option<String> {
+    let raw = digest?.trim();
+    let hex_part = raw
+        .strip_prefix("sha256:")
+        .or_else(|| raw.strip_prefix("SHA256:"))?
+        .trim();
+    if hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex_part.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn find_singbox_checksum_asset<'a>(rel: &'a GithubRelease) -> Option<&'a GithubAsset> {
+    rel.assets.iter().find(|a| {
+        let n = a.name.to_ascii_lowercase();
+        (n.contains("checksums") || n.contains("sha256")) && n.ends_with(".txt")
+    })
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn extract_singbox_from_tar_gz(archive_path: &Path) -> ZhubResult<Vec<u8>> {
+    let file = File::open(archive_path)?;
+    let gz = GzDecoder::new(file);
+    let mut archive = Archive::new(gz);
+
+    let entries = archive
+        .entries()
+        .map_err(|e| ZhubError::Security(format!("Invalid sing-box tar.gz archive: {e}")))?;
+
+    let mut found: Option<Vec<u8>> = None;
+
+    for entry_res in entries {
+        let mut entry = entry_res
+            .map_err(|e| ZhubError::Security(format!("Failed reading sing-box tar entry: {e}")))?;
+
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_pax_global_extensions() || entry_type.is_pax_local_extensions() {
+            continue;
+        }
+
+        let raw_path = entry
+            .path()
+            .map_err(|e| ZhubError::Security(format!("Invalid sing-box tar entry path: {e}")))?
+            .into_owned();
+        let raw_name = raw_path.to_string_lossy().into_owned();
+
+        let enclosed = sanitize_archive_rel_path(&raw_path).ok_or_else(|| {
+            ZhubError::Security(format!(
+                "Unsafe tar-slip entry path in sing-box archive: {raw_name}"
+            ))
+        })?;
+
+        if entry_type.is_dir() {
+            continue;
+        }
+
+        if entry_type != EntryType::Regular {
+            return Err(ZhubError::Security(format!(
+                "Disallowed tar entry type ({entry_type:?}) in sing-box archive: {raw_name}"
+            )));
+        }
+
+        if enclosed.as_os_str().is_empty() {
+            return Err(ZhubError::Security(format!(
+                "Empty file entry path in sing-box archive: {raw_name}"
+            )));
+        }
+
+        let norm_path = enclosed.to_string_lossy().replace('\\', "/");
+        if norm_path == "sing-box" || norm_path.ends_with("/sing-box") {
+            let declared_size = entry.header().size().unwrap_or(0);
+            if declared_size > MAX_SINGBOX_BYTES {
+                return Err(ZhubError::Security(
+                    "sing-box binary exceeds 80 MiB limit".to_string(),
+                ));
+            }
+            let mut buf = Vec::with_capacity(declared_size.min(MAX_SINGBOX_BYTES) as usize);
+            (&mut entry)
+                .take(MAX_SINGBOX_BYTES + 1)
+                .read_to_end(&mut buf)?;
+            if buf.len() as u64 > MAX_SINGBOX_BYTES {
+                return Err(ZhubError::Security(
+                    "sing-box binary decompressed size exceeds 80 MiB limit".to_string(),
+                ));
+            }
+            found = Some(buf);
+        }
+    }
+
+    found.ok_or_else(|| {
+        ZhubError::NotFound("sing-box binary not found in official release archive".to_string())
+    })
+}
+
+/// Downloads and installs the official SagerNet `sing-box` binary into `paths.data_dir/bin/`.
+pub async fn install_singbox<F>(paths: &AppPaths, mut on_progress: F) -> ZhubResult<String>
+where
+    F: FnMut(DownloadProgress),
+{
+    #[cfg(windows)]
+    let expected_suffix = match std::env::consts::ARCH {
+        "x86_64" => "-windows-amd64.zip",
+        "aarch64" => "-windows-arm64.zip",
+        "x86" => "-windows-386.zip",
+        other => {
+            return Err(ZhubError::Platform(format!(
+                "Unsupported Windows architecture for sing-box: {other}"
+            )));
+        }
+    };
+    #[cfg(not(windows))]
+    let expected_suffix = singbox_linux_asset_suffix(std::env::consts::ARCH)?;
+
+    paths.ensure_dirs()?;
+    let bin_dir = paths.data_dir.join("bin");
+    fs::create_dir_all(&bin_dir)?;
+
+    on_progress(DownloadProgress {
+        stage: "fetching_release".to_string(),
+        downloaded_bytes: 0,
+        total_bytes: None,
+        percent: 0.0,
+        message: "Fetching latest official SagerNet/sing-box release...".to_string(),
+    });
+
+    let api_client = build_api_client()?;
+    let rel: GithubRelease = api_client
+        .get(SINGBOX_REPO_API)
+        .header(reqwest::header::ACCEPT, GITHUB_ACCEPT)
+        .send()
+        .await
+        .map_err(|e| ZhubError::Network(format!("Failed to query sing-box release: {e}")))?
+        .error_for_status()
+        .map_err(|e| ZhubError::Network(format!("sing-box release API error: {e}")))?
+        .json()
+        .await
+        .map_err(|e| ZhubError::Network(format!("Failed to parse sing-box release JSON: {e}")))?;
+
+    let tag = if rel.tag_name.trim().is_empty() {
+        "latest".to_string()
+    } else {
+        rel.tag_name.trim().to_string()
+    };
+
+    let asset = rel
+        .assets
+        .iter()
+        .find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n.starts_with("sing-box-") && n.ends_with(expected_suffix)
+        })
+        .ok_or_else(|| {
+            ZhubError::NotFound(format!(
+                "No official sing-box asset ending with '{expected_suffix}' in release {tag}"
+            ))
+        })?;
+
+    let download_url =
+        validate_download_url_prefix(&asset.browser_download_url, SINGBOX_DOWNLOAD_PREFIX)?;
+
+    let dl_client = build_download_client()?;
+
+    // Resolve authoritative SHA-256 digest from GitHub asset metadata or release checksum file (fail closed)
+    let expected_sha256 = if let Some(d) = parse_github_asset_sha256_digest(asset.digest.as_deref())
+    {
+        d
+    } else if let Some(cs_asset) = find_singbox_checksum_asset(&rel) {
+        let cs_url =
+            validate_download_url_prefix(&cs_asset.browser_download_url, SINGBOX_DOWNLOAD_PREFIX)?;
+        let cs_resp = dl_client
+            .get(cs_url)
+            .send()
+            .await
+            .map_err(|e| {
+                ZhubError::Network(format!(
+                    "Failed to download sing-box checksums ({}): {e}",
+                    cs_asset.name
+                ))
+            })?;
+        if !cs_resp.status().is_success() {
+            return Err(ZhubError::Network(format!(
+                "sing-box checksums download failed with HTTP {}",
+                cs_resp.status()
+            )));
+        }
+        let mut cs_bytes = Vec::new();
+        let mut cs_stream = cs_resp.bytes_stream();
+        while let Some(chunk_res) = cs_stream.next().await {
+            let chunk = chunk_res.map_err(|e| {
+                ZhubError::Network(format!("Error reading sing-box checksums: {e}"))
+            })?;
+            if cs_bytes.len() + chunk.len() > MAX_SHA256SUM_BYTES {
+                return Err(ZhubError::Security(
+                    "sing-box checksum file exceeds 64 KiB security cap".to_string(),
+                ));
+            }
+            cs_bytes.extend_from_slice(&chunk);
+        }
+        let cs_text = String::from_utf8(cs_bytes).map_err(|_| {
+            ZhubError::Security("sing-box checksum file is not valid UTF-8".to_string())
+        })?;
+        let cs_hashes = parse_sha256sum_txt(&cs_text);
+        lookup_archive_expected_hash(&cs_hashes, &asset.name)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                ZhubError::Security(format!(
+                    "Missing SHA-256 entry for {} in {} — refusing unverified sing-box install",
+                    asset.name, cs_asset.name
+                ))
+            })?
+    } else {
+        return Err(ZhubError::Security(format!(
+            "Official sing-box release {tag} provides no authoritative SHA-256 digest or checksum file for {} — refusing unverified install",
+            asset.name
+        )));
+    };
+
+    let rand_id: u64 = rand::thread_rng().gen();
+    let archive_path = paths
+        .data_dir
+        .join(format!("singbox-dl-{rand_id:016x}.tmp"));
+    let _archive_guard = TempFileGuard(archive_path.clone());
+
+    let resp = dl_client
+        .get(download_url)
+        .send()
+        .await
+        .map_err(|e| ZhubError::Network(format!("Failed to download sing-box: {e}")))?
+        .error_for_status()
+        .map_err(|e| ZhubError::Network(format!("sing-box download HTTP error: {e}")))?;
+
+    let total_bytes = resp.content_length();
+    if let Some(len) = total_bytes {
+        if len > MAX_ARCHIVE_BYTES {
+            return Err(ZhubError::Security(
+                "sing-box archive exceeds maximum allowed size".to_string(),
+            ));
+        }
+    }
+
+    on_progress(DownloadProgress {
+        stage: "downloading".to_string(),
+        downloaded_bytes: 0,
+        total_bytes,
+        percent: 2.0,
+        message: format!("Downloading official sing-box {tag}..."),
+    });
+
+    let mut out_file = File::create(&archive_path)?;
+    let mut archive_hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut last_emitted: u64 = 0;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res
+            .map_err(|e| ZhubError::Network(format!("sing-box download interrupted: {e}")))?;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > MAX_ARCHIVE_BYTES {
+            return Err(ZhubError::Security(
+                "sing-box archive exceeded maximum allowed size".to_string(),
+            ));
+        }
+        out_file.write_all(&chunk)?;
+        archive_hasher.update(&chunk);
+        if downloaded.saturating_sub(last_emitted) >= PROGRESS_EMIT_INTERVAL_BYTES {
+            last_emitted = downloaded;
+            let pct = total_bytes
+                .filter(|&t| t > 0)
+                .map(|t| ((downloaded as f64 / t as f64) * 86.0).clamp(2.0, 88.0) as f32)
+                .unwrap_or(50.0);
+            on_progress(DownloadProgress {
+                stage: "downloading".to_string(),
+                downloaded_bytes: downloaded,
+                total_bytes,
+                percent: pct,
+                message: format!("Downloading sing-box {tag}..."),
+            });
+        }
+    }
+    out_file.flush()?;
+    out_file.sync_all()?;
+    drop(out_file);
+
+    on_progress(DownloadProgress {
+        stage: "verifying".to_string(),
+        downloaded_bytes: downloaded,
+        total_bytes: total_bytes.or(Some(downloaded)),
+        percent: 90.0,
+        message: format!("Verifying SHA-256 checksum for sing-box {tag}..."),
+    });
+
+    let computed_sha256 = hex::encode(archive_hasher.finalize());
+    if !constant_time_hex_eq(&computed_sha256, &expected_sha256) {
+        return Err(ZhubError::Security(format!(
+            "SHA-256 mismatch for {}: expected {expected_sha256}, got {computed_sha256}",
+            asset.name
+        )));
+    }
+
+    on_progress(DownloadProgress {
+        stage: "extracting".to_string(),
+        downloaded_bytes: downloaded,
+        total_bytes: total_bytes.or(Some(downloaded)),
+        percent: 92.0,
+        message: format!("Extracting verified sing-box {tag}..."),
+    });
+
+    #[cfg(windows)]
+    {
+        let f = File::open(&archive_path)?;
+        let mut archive = zip::ZipArchive::new(f)
+            .map_err(|e| ZhubError::Security(format!("Invalid sing-box zip archive: {e}")))?;
+        let mut extracted_bytes: Option<Vec<u8>> = None;
+        for idx in 0..archive.len() {
+            let entry = archive
+                .by_index(idx)
+                .map_err(|e| ZhubError::Security(format!("Failed reading zip entry: {e}")))?;
+            let raw_name = entry.name().to_string();
+            let enclosed = entry.enclosed_name().ok_or_else(|| {
+                ZhubError::Security(format!(
+                    "Unsafe zip-slip entry path in sing-box archive: {raw_name}"
+                ))
+            })?;
+            if entry.is_dir() {
+                continue;
+            }
+            let name = enclosed.to_string_lossy().replace('\\', "/");
+            if name.ends_with("/sing-box.exe") || name == "sing-box.exe" {
+                if entry.is_symlink() {
+                    return Err(ZhubError::Security(format!(
+                        "Symlink not allowed for sing-box.exe: {name}"
+                    )));
+                }
+                if entry.size() > MAX_SINGBOX_BYTES {
+                    return Err(ZhubError::Security(
+                        "sing-box.exe exceeds 80 MiB limit".to_string(),
+                    ));
+                }
+                let mut buf = Vec::with_capacity(entry.size().min(MAX_SINGBOX_BYTES) as usize);
+                entry.take(MAX_SINGBOX_BYTES + 1).read_to_end(&mut buf)?;
+                if buf.len() as u64 > MAX_SINGBOX_BYTES {
+                    return Err(ZhubError::Security(
+                        "sing-box.exe decompressed size exceeds 80 MiB limit".to_string(),
+                    ));
+                }
+                extracted_bytes = Some(buf);
+            }
+        }
+        let bytes = extracted_bytes.ok_or_else(|| {
+            ZhubError::NotFound(
+                "sing-box.exe not found inside official release archive".to_string(),
+            )
+        })?;
+        atomic_write_bytes(&bin_dir.join("sing-box.exe"), &bytes, false)?;
+    }
+
+    #[cfg(not(windows))]
+    {
+        let bytes = extract_singbox_from_tar_gz(&archive_path)?;
+        atomic_write_executable(&bin_dir.join("sing-box"), &bytes)?;
+    }
+
+    on_progress(DownloadProgress {
+        stage: "done".to_string(),
+        downloaded_bytes: downloaded,
+        total_bytes: total_bytes.or(Some(downloaded)),
+        percent: 100.0,
+        message: format!("Installed official sing-box {tag}"),
+    });
+
+    Ok(tag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+    use zip::write::SimpleFileOptions;
+
+    fn sha256_hex(data: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(data);
+        hex::encode(h.finalize())
+    }
+
+    #[test]
+    fn is_newer_version_handles_two_part_and_three_part_versions() {
+        assert!(is_newer_version("v72.12", "v72.13"));
+        assert!(is_newer_version("72.12", "v72.13"));
+        assert!(!is_newer_version("v72.13", "v72.13"));
+        assert!(!is_newer_version("v72.13", "72.12"));
+
+        assert!(!is_newer_version("3.0.0", "v2.0.0"));
+        assert!(is_newer_version("2.0.0", "2.1.0"));
+        assert!(is_newer_version("v3.0.0", "v3.0.1"));
+        assert!(is_newer_version("v0.9.4.5", "v0.9.4.6"));
+        assert!(!is_newer_version("v0.9.4.5", "v0.9.4.5"));
+        assert!(!is_newer_version("invalid", "3.0.0"));
+    }
+
+    #[test]
+    fn zapret_release_manifest_and_asset_must_agree() {
+        let name = "zapret2-v1.0.9.tar.gz";
+        let hash = "a".repeat(64);
+        let digest = format!("sha256:{hash}");
+        let binaries = format!("{}  zapret2-v1.0.9/binaries/linux-x86_64/nfqws2", "b".repeat(64));
+        let map = resolve_zapret_hashes(&binaries, name, Some(&digest)).unwrap();
+        assert_eq!(map.len(), 2);
+        verify_archive_sha256(name, &hash, &map).unwrap();
+        assert!(verify_archive_sha256(name, &"c".repeat(64), &map).is_err());
+        assert!(resolve_zapret_hashes(&binaries, name, None).is_err());
+        assert!(resolve_zapret_hashes(&binaries, name, Some("sha256:bad")).is_err());
+        let listed = format!("{hash}  {name}");
+        assert!(resolve_zapret_hashes(&listed, name, None).is_ok());
+        assert!(resolve_zapret_hashes(&listed, name, Some(&digest)).is_ok());
+        let different = format!("sha256:{}", "c".repeat(64));
+        assert!(resolve_zapret_hashes(&listed, name, Some(&different)).is_err());
+    }
+
+    #[test]
+    fn zapret_release_local_fixture() {
+        let Some(dir) = std::env::var_os("ZHUB_TEST_ZAPRET_RELEASE") else { return };
+        let dir = Path::new(&dir);
+        let name = "zapret2-v1.0.9.tar.gz";
+        let digest = "sha256:00144e38f19ad1a82e5671310fcf854f0a27a7af3a17e2038b027336eb8caac6";
+        let manifest = fs::read_to_string(dir.join("zsha.txt")).unwrap();
+        let hashes = resolve_zapret_hashes(&manifest, name, Some(digest)).unwrap();
+        let archive = dir.join("zreal.tar.gz");
+        verify_archive_file_sha256(&archive, name, &hashes).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let stage = temp.path().join("stage");
+        let lua = temp.path().join("lua");
+        let files = extract_zapret_tar_gz(&archive, &hashes, true, &stage,
+            &temp.path().join("fake"), Some(&lua), true).unwrap();
+        assert!(!files.is_empty());
+        assert!(fs::read_dir(lua).unwrap().next().is_some());
+        #[cfg(target_os = "linux")]
+        assert!(stage.join("nfqws2").is_file());
+    }
+
+    #[test]
+    fn parse_sha256sum_txt_parses_standard_and_binary_formats() {
+        let h1 = "a".repeat(64);
+        let h2 = "B".repeat(64);
+        let sample = format!(
+            "# comment line\n\
+             {h1}  zapret-v72.13/binaries/windows-x86_64/winws.exe\n\
+             {h2} *./zapret-v72.13\\binaries\\windows-x86_64\\WinDivert.dll\n\
+             not_a_hash  foo.bin\n"
+        );
+        let map = parse_sha256sum_txt(&sample);
+        assert_eq!(map.len(), 2);
+        assert_eq!(
+            map.get("zapret-v72.13/binaries/windows-x86_64/winws.exe")
+                .map(String::as_str),
+            Some(h1.as_str())
+        );
+        assert_eq!(
+            map.get("zapret-v72.13/binaries/windows-x86_64/WinDivert.dll")
+                .map(String::as_str),
+            Some("b".repeat(64).as_str())
+        );
+    }
+
+    #[test]
+    fn validate_zapret_download_url_blocks_untrusted_hosts() {
+        assert!(validate_zapret_download_url(
+            "https://github.com/bol-van/zapret/releases/download/v72.13/zapret-v72.13.zip"
+        )
+        .is_ok());
+        assert!(validate_zapret_download_url(
+            "http://github.com/bol-van/zapret/releases/download/v72.13/zapret-v72.13.zip"
+        )
+        .is_err());
+        assert!(validate_zapret_download_url(
+            "https://evil.example.com/bol-van/zapret/releases/download/v72.13/zapret-v72.13.zip"
+        )
+        .is_err());
+
+        assert!(validate_zapret2_download_url(
+            "https://github.com/bol-van/zapret2/releases/download/v0.9.4.5/zapret2-v0.9.4.5.zip"
+        )
+        .is_ok());
+        assert!(validate_zapret2_download_url(
+            "https://github.com/bol-van/zapret/releases/download/v72.13/zapret-v72.13.zip"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn verify_and_extract_rejects_zip_slip() {
+        let dir = TempDir::new().unwrap();
+        let zip_path = dir.path().join("slip.zip");
+        let file = File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file("../evil.exe", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"pwned").unwrap();
+        writer.finish().unwrap();
+
+        let hashes = HashMap::new();
+        let res = verify_and_extract_zapret_zip(
+            &zip_path,
+            &hashes,
+            &dir.path().join("staging"),
+            &dir.path().join("fake"),
+        );
+        assert!(matches!(res, Err(ZhubError::Security(_))));
+    }
+
+    #[test]
+    fn verify_and_extract_passes_valid_sha256_and_fails_on_tamper() {
+        let dir = TempDir::new().unwrap();
+        let (arch, required) = target_binary_spec();
+
+        let build_zip = |path: &Path, tamper: bool| -> HashMap<String, String> {
+            let f = File::create(path).unwrap();
+            let mut writer = zip::ZipWriter::new(f);
+            let mut hashes = HashMap::new();
+
+            for (idx, &name) in required.iter().enumerate() {
+                let entry_path = format!("zapret-v72.13/binaries/{arch}/{name}");
+                let good_bytes = format!("payload-{name}-{idx}").into_bytes();
+                hashes.insert(entry_path.clone(), sha256_hex(&good_bytes));
+
+                writer
+                    .start_file(&entry_path, SimpleFileOptions::default())
+                    .unwrap();
+                if tamper && idx == 0 {
+                    writer.write_all(b"tampered-bytes").unwrap();
+                } else {
+                    writer.write_all(&good_bytes).unwrap();
+                }
+            }
+
+            writer
+                .start_file(
+                    "zapret-v72.13/files/fake/tls_clienthello_www_google_com.bin",
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(b"\x16\x03\x01fake").unwrap();
+
+            writer.finish().unwrap();
+            hashes
+        };
+
+        // 1. Valid archive passes verification and extracts binaries + fake .bin
+        let good_zip = dir.path().join("good.zip");
+        let good_hashes = build_zip(&good_zip, false);
+        let staging = dir.path().join("staging-ok");
+        let fake_dir = dir.path().join("fake-ok");
+        let extracted =
+            verify_and_extract_zapret_zip(&good_zip, &good_hashes, &staging, &fake_dir).unwrap();
+        assert_eq!(extracted.len(), required.len());
+        for &name in required {
+            assert!(staging.join(name).is_file());
+        }
+        assert!(fake_dir
+            .join("tls_clienthello_www_google_com.bin")
+            .is_file());
+
+        // 2. Tampered archive fails closed with ZhubError::Security
+        let bad_zip = dir.path().join("tampered.zip");
+        let bad_hashes = build_zip(&bad_zip, true);
+        let staging_bad = dir.path().join("staging-bad");
+        let fake_bad = dir.path().join("fake-bad");
+        let res = verify_and_extract_zapret_zip(&bad_zip, &bad_hashes, &staging_bad, &fake_bad);
+        assert!(matches!(res, Err(ZhubError::Security(_))));
+    }
+
+    #[test]
+    fn verify_and_extract_zapret2_extracts_lua_and_rejects_tamper() {
+        let dir = TempDir::new().unwrap();
+        let (arch, required) = target_binary_spec_for_engine(true).unwrap();
+
+        let build_zip = |path: &Path, tamper: bool| -> HashMap<String, String> {
+            let f = File::create(path).unwrap();
+            let mut writer = zip::ZipWriter::new(f);
+            let mut hashes = HashMap::new();
+
+            for (idx, &name) in required.iter().enumerate() {
+                let entry_path = format!("zapret2-v0.9.4.5/binaries/{arch}/{name}");
+                let good_bytes = format!("z2-payload-{name}-{idx}").into_bytes();
+                hashes.insert(entry_path.clone(), sha256_hex(&good_bytes));
+
+                writer
+                    .start_file(&entry_path, SimpleFileOptions::default())
+                    .unwrap();
+                if tamper && idx == 0 {
+                    writer.write_all(b"tampered-z2").unwrap();
+                } else {
+                    writer.write_all(&good_bytes).unwrap();
+                }
+            }
+
+            writer
+                .start_file(
+                    "zapret2-v0.9.4.5/lua/zapret-lib.lua",
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(b"function DLOG() end\n").unwrap();
+
+            writer
+                .start_file(
+                    "zapret2-v0.9.4.5/lua/zapret-antidpi.lua",
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(b"function multisplit() end\n").unwrap();
+
+            writer
+                .start_file(
+                    "zapret2-v0.9.4.5/files/fake/tls_clienthello_www_google_com.bin",
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(b"\x16\x03\x01z2fake").unwrap();
+
+            writer.finish().unwrap();
+            hashes
+        };
+
+        let good_zip = dir.path().join("z2-good.zip");
+        let good_hashes = build_zip(&good_zip, false);
+        let staging = dir.path().join("staging-z2");
+        let lua_dir = dir.path().join("lua-z2");
+        let fake_dir = dir.path().join("fake-z2");
+
+        let extracted = verify_and_extract_zapret2_zip(
+            &good_zip,
+            &good_hashes,
+            &staging,
+            &lua_dir,
+            &fake_dir,
+        )
+        .unwrap();
+        assert_eq!(extracted.len(), required.len());
+        for &name in required {
+            assert!(staging.join(name).is_file());
+        }
+        assert!(lua_dir.join("zapret-lib.lua").is_file());
+        assert!(lua_dir.join("zapret-antidpi.lua").is_file());
+        assert!(fake_dir.join("tls_clienthello_www_google_com.bin").is_file());
+
+        let bad_zip = dir.path().join("z2-bad.zip");
+        let bad_hashes = build_zip(&bad_zip, true);
+        let res = verify_and_extract_zapret2_zip(
+            &bad_zip,
+            &bad_hashes,
+            &dir.path().join("staging-z2-bad"),
+            &dir.path().join("lua-z2-bad"),
+            &dir.path().join("fake-z2-bad"),
+        );
+        assert!(matches!(res, Err(ZhubError::Security(_))));
+    }
+
+    fn append_tar_file<W: Write>(builder: &mut tar::Builder<W>, path: &str, data: &[u8]) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(EntryType::Regular);
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, path, data).unwrap();
+    }
+
+    #[test]
+    fn tar_gz_happy_path_and_archive_sha256_verification() {
+        let dir = TempDir::new().unwrap();
+        let (arch, required) = target_binary_spec_for_engine(true).unwrap();
+        let archive_name = "zapret2-v0.9.4.5.tar.gz";
+        let tar_gz_path = dir.path().join(archive_name);
+
+        {
+            let file = File::create(&tar_gz_path).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(gz);
+
+            for (idx, &name) in required.iter().enumerate() {
+                let entry_path = format!("zapret2-v0.9.4.5/binaries/{arch}/{name}");
+                let payload = format!("tar-z2-payload-{name}-{idx}").into_bytes();
+                append_tar_file(&mut builder, &entry_path, &payload);
+            }
+            append_tar_file(
+                &mut builder,
+                "zapret2-v0.9.4.5/lua/zapret-lib.lua",
+                b"function DLOG() end\n",
+            );
+            append_tar_file(
+                &mut builder,
+                "zapret2-v0.9.4.5/files/fake/tls_clienthello_www_google_com.bin",
+                b"\x16\x03\x01tarfake",
+            );
+
+            let gz = builder.into_inner().unwrap();
+            gz.finish().unwrap();
+        }
+
+        // Standard GitHub release sha256sum.txt hashes the archive itself
+        let archive_bytes = fs::read(&tar_gz_path).unwrap();
+        let mut archive_hashes = HashMap::new();
+        archive_hashes.insert(archive_name.to_string(), sha256_hex(&archive_bytes));
+
+        // 1. Valid archive SHA-256 passes
+        verify_archive_file_sha256(&tar_gz_path, archive_name, &archive_hashes).unwrap();
+
+        // 2. Missing archive entry fails closed with ZhubError::Security
+        let empty_hashes = HashMap::new();
+        assert!(matches!(
+            verify_archive_file_sha256(&tar_gz_path, archive_name, &empty_hashes),
+            Err(ZhubError::Security(_))
+        ));
+
+        // 3. Mismatched archive hash fails closed with ZhubError::Security
+        let mut wrong_hashes = HashMap::new();
+        wrong_hashes.insert(archive_name.to_string(), "0".repeat(64));
+        assert!(matches!(
+            verify_archive_file_sha256(&tar_gz_path, archive_name, &wrong_hashes),
+            Err(ZhubError::Security(_))
+        ));
+
+        // 4. Verified archive extracts cleanly even when sha256sum.txt only has archive hash
+        let staging = dir.path().join("staging-tar-ok");
+        let lua_dir = dir.path().join("lua-tar-ok");
+        let fake_dir = dir.path().join("fake-tar-ok");
+        let extracted = extract_zapret_tar_gz(
+            &tar_gz_path,
+            &archive_hashes,
+            true,
+            &staging,
+            &fake_dir,
+            Some(&lua_dir),
+            true,
+        )
+        .unwrap();
+        assert_eq!(extracted.len(), required.len());
+        for &name in required {
+            assert!(staging.join(name).is_file());
+        }
+        assert!(lua_dir.join("zapret-lib.lua").is_file());
+        assert!(fake_dir
+            .join("tls_clienthello_www_google_com.bin")
+            .is_file());
+    }
+
+    #[test]
+    fn tar_gz_rejects_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let tar_gz_path = dir.path().join("symlink.tar.gz");
+
+        {
+            let file = File::create(&tar_gz_path).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(gz);
+
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            builder
+                .append_link(&mut header, "zapret-v72.13/evil_link", "/etc/passwd")
+                .unwrap();
+
+            let gz = builder.into_inner().unwrap();
+            gz.finish().unwrap();
+        }
+
+        let hashes = HashMap::new();
+        let res = extract_zapret_tar_gz(
+            &tar_gz_path,
+            &hashes,
+            true,
+            &dir.path().join("staging"),
+            &dir.path().join("fake"),
+            None,
+            false,
+        );
+        assert!(matches!(res, Err(ZhubError::Security(_))));
+
+        let sb_res = extract_singbox_from_tar_gz(&tar_gz_path);
+        assert!(matches!(sb_res, Err(ZhubError::Security(_))));
+    }
+
+    #[test]
+    fn tar_gz_rejects_tar_slip() {
+        let dir = TempDir::new().unwrap();
+        let tar_gz_path = dir.path().join("tarslip.tar.gz");
+
+        {
+            let file = File::create(&tar_gz_path).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(gz);
+
+            let mut header = tar::Header::new_gnu();
+            let evil_path = b"../evil.bin";
+            header.as_old_mut().name[..evil_path.len()].copy_from_slice(evil_path);
+            header.set_entry_type(EntryType::Regular);
+            header.set_size(5);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, &b"pwned"[..]).unwrap();
+
+            let gz = builder.into_inner().unwrap();
+            gz.finish().unwrap();
+        }
+
+        let hashes = HashMap::new();
+        let res = extract_zapret_tar_gz(
+            &tar_gz_path,
+            &hashes,
+            true,
+            &dir.path().join("staging"),
+            &dir.path().join("fake"),
+            None,
+            false,
+        );
+        assert!(matches!(res, Err(ZhubError::Security(_))));
+
+        let sb_res = extract_singbox_from_tar_gz(&tar_gz_path);
+        assert!(matches!(sb_res, Err(ZhubError::Security(_))));
+    }
+
+    #[test]
+    fn tar_gz_enforces_size_caps() {
+        let dir = TempDir::new().unwrap();
+        let (arch, required) = target_binary_spec_for_engine(true).unwrap();
+        let tar_gz_path = dir.path().join("oversize.tar.gz");
+
+        {
+            let file = File::create(&tar_gz_path).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(gz);
+
+            for &name in required {
+                let entry_path = format!("zapret2-v0.9.4.5/binaries/{arch}/{name}");
+                append_tar_file(&mut builder, &entry_path, b"bin");
+            }
+            let oversized_lua = vec![b'a'; (MAX_LUA_FILE_BYTES as usize) + 1];
+            append_tar_file(
+                &mut builder,
+                "zapret2-v0.9.4.5/lua/huge.lua",
+                &oversized_lua,
+            );
+
+            let gz = builder.into_inner().unwrap();
+            gz.finish().unwrap();
+        }
+
+        let hashes = HashMap::new();
+        let res = extract_zapret_tar_gz(
+            &tar_gz_path,
+            &hashes,
+            true,
+            &dir.path().join("staging"),
+            &dir.path().join("fake"),
+            Some(&dir.path().join("lua")),
+            true,
+        );
+        assert!(matches!(res, Err(ZhubError::Security(_))));
+    }
+
+    #[test]
+    fn singbox_tar_gz_extracts_binary_and_arch_and_digest_helpers_work() {
+        let dir = TempDir::new().unwrap();
+        let tar_gz_path = dir.path().join("sing-box-1.12.0-linux-amd64.tar.gz");
+
+        {
+            let file = File::create(&tar_gz_path).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(gz);
+            append_tar_file(
+                &mut builder,
+                "sing-box-1.12.0-linux-amd64/LICENSE",
+                b"GPLv3",
+            );
+            append_tar_file(
+                &mut builder,
+                "sing-box-1.12.0-linux-amd64/sing-box",
+                b"\x7fELF-singbox",
+            );
+            let gz = builder.into_inner().unwrap();
+            gz.finish().unwrap();
+        }
+
+        let extracted = extract_singbox_from_tar_gz(&tar_gz_path).unwrap();
+        assert_eq!(extracted, b"\x7fELF-singbox");
+
+        // Arch mappings fail closed on unsupported architectures
+        assert_eq!(linux_zapret_arch_dir("x86_64").unwrap(), "linux-x86_64");
+        assert_eq!(linux_zapret_arch_dir("aarch64").unwrap(), "linux-arm64");
+        assert_eq!(linux_zapret_arch_dir("arm").unwrap(), "linux-arm");
+        assert_eq!(linux_zapret_arch_dir("x86").unwrap(), "linux-x86");
+        assert!(matches!(
+            linux_zapret_arch_dir("riscv64"),
+            Err(ZhubError::Platform(_))
+        ));
+
+        assert_eq!(
+            singbox_linux_asset_suffix("x86_64").unwrap(),
+            "-linux-amd64.tar.gz"
+        );
+        assert_eq!(
+            singbox_linux_asset_suffix("aarch64").unwrap(),
+            "-linux-arm64.tar.gz"
+        );
+        assert_eq!(
+            singbox_linux_asset_suffix("arm").unwrap(),
+            "-linux-armv7.tar.gz"
+        );
+        assert_eq!(
+            singbox_linux_asset_suffix("x86").unwrap(),
+            "-linux-386.tar.gz"
+        );
+        assert_eq!(
+            singbox_linux_asset_suffix("riscv64").unwrap(),
+            "-linux-riscv64.tar.gz"
+        );
+        assert!(matches!(
+            singbox_linux_asset_suffix("powerpc64"),
+            Err(ZhubError::Platform(_))
+        ));
+
+        // GitHub asset digest parsing
+        let valid_hex = "a".repeat(64);
+        assert_eq!(
+            parse_github_asset_sha256_digest(Some(&format!("sha256:{}", valid_hex.to_uppercase())))
+                .as_deref(),
+            Some(valid_hex.as_str())
+        );
+        assert_eq!(parse_github_asset_sha256_digest(Some("sha512:abc")), None);
+        assert_eq!(parse_github_asset_sha256_digest(Some("sha256:short")), None);
+        assert_eq!(parse_github_asset_sha256_digest(None), None);
+
+        // Archive preference: Linux prefers .tar.gz, Windows prefers .zip
+        let rel = GithubRelease {
+            tag_name: "v72.13".to_string(),
+            html_url: String::new(),
+            body: None,
+            assets: vec![
+                GithubAsset {
+                    name: "zapret-v72.13.zip".to_string(),
+                    browser_download_url: String::new(),
+                    digest: None,
+                },
+                GithubAsset {
+                    name: "zapret-v72.13.tar.gz".to_string(),
+                    browser_download_url: String::new(),
+                    digest: None,
+                },
+            ],
+        };
+        assert_eq!(
+            find_release_archive_asset_for_platform(&rel, "zapret", true)
+                .unwrap()
+                .name,
+            "zapret-v72.13.tar.gz"
+        );
+        assert_eq!(
+            find_release_archive_asset_for_platform(&rel, "zapret", false)
+                .unwrap()
+                .name,
+            "zapret-v72.13.zip"
+        );
+
+        // Path traversal / drive letter rejection
+        assert!(sanitize_archive_rel_path(Path::new("../evil")).is_none());
+        assert!(sanitize_archive_rel_path(Path::new("/etc/passwd")).is_none());
+        assert!(sanitize_archive_rel_path(Path::new("C:\\Windows\\evil.dll")).is_none());
+        assert!(sanitize_archive_rel_path(Path::new("a/b/../../evil")).is_none());
+        assert!(sanitize_archive_rel_path(Path::new("zapret-v72.13/binaries/linux-x86_64/nfqws")).is_some());
+    }
+}

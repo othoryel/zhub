@@ -13,3 +13,16 @@ work/
 *.tmp
 *.zhub
 .DS_Store
+
+# Native toolchains and release scratch
+/target/
+/src-tauri/target/
+/ui/node_modules/
+/ui/*.tsbuildinfo
+*.pdb
+*.pem
+*.key
+*.pfx
+*.p12
+*.sqlite
+*.sqlite3
