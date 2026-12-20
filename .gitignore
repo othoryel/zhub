@@ -19,3 +19,40 @@ work/
 *.p12
 *.sqlite
 *.sqlite3
+
+# Windows, Linux and editor files
+[Tt]humbs.db
+[Dd]esktop.ini
+ehthumbs.db
+$RECYCLE.BIN/
+.directory
+.Trash-*/
+.nfs*
+*~
+*.swp
+*.swo
+._*
+.idea/
+.vs/
+
+# Cargo, Tauri, Node.js and Vite
+target/
+node_modules/
+.vite/
+.npm/
+.cache/
+coverage/
+*.tsbuildinfo
+logs/
+*.log.*
+/build/
+/ui/build/
+/src-tauri/gen/android/
+/src-tauri/gen/apple/
+
+# Optional local tooling
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/

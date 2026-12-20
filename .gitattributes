@@ -1,0 +1,55 @@
+* text=auto eol=lf
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.sh text eol=lf
+
+# Images and fonts
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.bmp binary
+*.webp binary
+*.avif binary
+*.ico binary
+*.icns binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.eot binary
+
+# Archives and packages
+*.zip binary
+*.7z binary
+*.rar binary
+*.tar binary
+*.gz binary
+*.tgz binary
+*.xz binary
+*.bz2 binary
+*.zst binary
+*.msi binary
+*.deb binary
+*.rpm binary
+*.AppImage binary
+
+# Native code and binary fixtures, including extensionless ELF files
+*.exe binary
+*.dll binary
+*.so binary
+*.so.* binary
+*.dylib binary
+*.sys binary
+*.ko binary
+*.bin binary
+*.o binary
+*.obj binary
+*.a binary
+*.lib binary
+*.wasm binary
+*.pdb binary
+*.pdf binary
+vendor/zapret/binaries/** binary
