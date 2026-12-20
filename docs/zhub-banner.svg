@@ -1,53 +1,49 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="title description">
-  <title id="title">ZHub 1.0</title>
-  <desc id="description">A dark route map with blue and green tracks connecting Firefox and Steam through the ZHub junction.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="300" viewBox="0 0 1080 300" role="img" aria-labelledby="name">
+  <title id="name">ZHub 1.0 · Firefox через VPN, Discord через Zapret, Steam напрямую</title>
   <defs>
-    <linearGradient id="bg" x2="100%" y2="30%" gradientUnits="objectBoundingBox"><stop stop-color="#0b121d"/><stop offset=".55" stop-color="#0d1928"/><stop offset="1" stop-color="#102035"/></linearGradient>
-    <pattern id="grid" width="26" height="26" patternUnits="userSpaceOnUse"><path d="M26 0H0V26" fill="none" stroke="#90b5d5" stroke-opacity=".10" stroke-width="1"/></pattern>
-    <pattern id="dots" width="13" height="13" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#80b1d0" opacity=".2"/></pattern>
-    <linearGradient id="fade"><stop stop-color="#0c141f"/><stop offset=".72" stop-color="#0c141f" stop-opacity=".85"/><stop offset="1" stop-color="#0c141f" stop-opacity="0"/></linearGradient>
-    <linearGradient id="blue"><stop stop-color="#3989fa"/><stop offset="1" stop-color="#62d8ff"/></linearGradient>
-    <linearGradient id="green"><stop stop-color="#53b8c5"/><stop offset="1" stop-color="#65e4aa"/></linearGradient>
-    <clipPath id="frame"><rect x="1" y="1" width="1278" height="318" rx="22"/></clipPath>
+    <radialGradient id="wash" r=".65"><stop offset="0" stop-color="#18344d"/><stop offset="1" stop-color="#0b121e"/></radialGradient>
+    <pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="9" cy="9" r="1" fill="#a2c2e6" opacity=".14"/></pattern>
   </defs>
-  <g clip-path="url(#frame)">
-    <path d="M0 0h1280v320H0z" fill="url(#bg)"/>
-    <path d="M510 0h770v320H510z" fill="url(#grid)"/>
-    <path d="M955 0h325v320H955z" fill="url(#dots)" opacity=".55"/>
-    <g fill="none" stroke="#203950" stroke-width="2">
-      <path d="M520 -2h111l44 44h137l46 46h136l57-57h231M540 321h102l52-52h89l58-58h178l39 39h221"/>
-      <path d="M510 123h151l62 62h48l66-66h146l54-54h243M636 320l63-63h118l26 26h240l56 37"/>
+  <rect x="1" y="1" width="1078" height="298" rx="22" fill="url(#wash)" stroke="#314457" stroke-width="2"/>
+  <rect x="3" y="3" width="1074" height="294" rx="21" fill="url(#grid)"/>
+  <g font-family="Segoe UI,Arial,sans-serif" font-weight="600" font-size="29">
+    <g>
+      <rect x="44" y="32" width="204" height="58" rx="14" fill="#121e2c" stroke="#304156"/>
+      <circle cx="72" cy="61" r="6" fill="#49c7ff"/>
+      <text x="95" y="71" fill="#f3f8ff">Firefox</text>
+      <path d="M248 61 H345 C420 61 420 125 502 125 H578 C660 125 660 61 739 61 H799" fill="none" stroke="#49c7ff" stroke-width="14" opacity=".06"/>
+      <path d="M248 61 H345 C420 61 420 125 502 125 H578 C660 125 660 61 739 61 H799" fill="none" stroke="#49c7ff" stroke-width="3"/>
+      <path d="M785 54 l12 7 -12 7" fill="none" stroke="#49c7ff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="810" y="32" width="226" height="58" rx="14" fill="#49c7ff" fill-opacity=".08" stroke="#49c7ff" stroke-opacity=".42"/>
+      <text x="923" y="71" text-anchor="middle" fill="#49c7ff">VPN</text>
     </g>
-    <rect x="0" y="0" width="665" height="320" fill="url(#fade)"/>
-    <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M681 99h88c34 0 56 48 92 48h52c43 0 75-62 116-62h166" stroke="#228ade" stroke-opacity=".08" stroke-width="19"/>
-      <path d="M681 220h88c34 0 56-48 92-48h52c43 0 75 62 116 62h166" stroke="#42bd95" stroke-opacity=".08" stroke-width="19"/>
-      <path d="M681 99h88c34 0 56 48 92 48h52c43 0 75-62 116-62h166" stroke="url(#blue)" stroke-width="4.5"/>
-      <path d="M681 220h88c34 0 56-48 92-48h52c43 0 75 62 116 62h166" stroke="url(#green)" stroke-width="4.5"/>
+    <g>
+      <rect x="44" y="121" width="204" height="58" rx="14" fill="#121e2c" stroke="#304156"/>
+      <circle cx="72" cy="150" r="6" fill="#ffbc48"/>
+      <text x="95" y="160" fill="#f3f8ff">Discord</text>
+      <path d="M248 150 H345 C420 150 420 150 502 150 H578 C660 150 660 150 739 150 H799" fill="none" stroke="#ffbc48" stroke-width="14" opacity=".06"/>
+      <path d="M248 150 H345 C420 150 420 150 502 150 H578 C660 150 660 150 739 150 H799" fill="none" stroke="#ffbc48" stroke-width="3"/>
+      <path d="M785 143 l12 7 -12 7" fill="none" stroke="#ffbc48" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="810" y="121" width="226" height="58" rx="14" fill="#ffbc48" fill-opacity=".08" stroke="#ffbc48" stroke-opacity=".42"/>
+      <text x="923" y="160" text-anchor="middle" fill="#ffbc48">Zapret</text>
     </g>
-    <g font-family="Consolas,Menlo,monospace" font-size="17" letter-spacing="1.3">
-      <text x="684" y="79" fill="#bad5ea">FIREFOX</text><text x="684" y="253" fill="#bad5ea">STEAM</text>
-      <text x="1195" y="65" text-anchor="end" fill="#87dfff">VPN</text><text x="1195" y="269" text-anchor="end" fill="#86e4be">DIRECT</text>
+    <g>
+      <rect x="44" y="210" width="204" height="58" rx="14" fill="#121e2c" stroke="#304156"/>
+      <circle cx="72" cy="239" r="6" fill="#50dba8"/>
+      <text x="95" y="249" fill="#f3f8ff">Steam</text>
+      <path d="M248 239 H345 C420 239 420 175 502 175 H578 C660 175 660 239 739 239 H799" fill="none" stroke="#50dba8" stroke-width="14" opacity=".06"/>
+      <path d="M248 239 H345 C420 239 420 175 502 175 H578 C660 175 660 239 739 239 H799" fill="none" stroke="#50dba8" stroke-width="3"/>
+      <path d="M785 232 l12 7 -12 7" fill="none" stroke="#50dba8" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="810" y="210" width="226" height="58" rx="14" fill="#50dba8" fill-opacity=".08" stroke="#50dba8" stroke-opacity=".42"/>
+      <text x="923" y="249" text-anchor="middle" fill="#50dba8">Напрямую</text>
     </g>
-    <g stroke-width="3">
-      <circle cx="681" cy="99" r="6" fill="#102135" stroke="#639cfc"/><circle cx="681" cy="220" r="6" fill="#102135" stroke="#63bec5"/>
-      <circle cx="1195" cy="85" r="8" fill="#102135" stroke="#66cfff"/><circle cx="1195" cy="234" r="8" fill="#102135" stroke="#6bdfaf"/>
-    </g>
-    <rect x="857" y="124" width="72" height="72" rx="19" fill="#122133" stroke="#49617c" stroke-width="1.5"/>
-    <circle cx="893" cy="160" r="22" fill="none" stroke="#42607e" stroke-width="2"/>
-    <path d="M893 138a22 22 0 0 1 19 11" fill="none" stroke="#52b5ff" stroke-width="3.2" stroke-linecap="round"/>
-    <path d="M884 152h17l-17 17h17" fill="none" stroke="#eaf4ff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
-    <circle cx="912" cy="149" r="3" fill="#58bfff"/>
-    <g font-family="Segoe UI,Arial,Helvetica,sans-serif">
-      <text x="54" y="205" font-size="126" font-weight="700" letter-spacing="-8" fill="#f2f6fb">ZHub</text>
-      <rect x="374" y="150" width="82" height="45" rx="22" fill="#142339" stroke="#41607b" stroke-width="1.5"/>
-      <text x="415" y="180" text-anchor="middle" font-family="Consolas,Menlo,monospace" font-size="22" fill="#a2d8ff">1.0</text>
-    </g>
-    <path d="M60 77h28" stroke="#67ccff" stroke-width="3" stroke-linecap="round"/>
-    <g fill="#b9c9d8" font-family="Consolas,Menlo,monospace" font-size="17" letter-spacing="2">
-      <text x="101" y="83">ARCH LINUX  /  WINDOWS</text>
-      <text x="60" y="262">RUST  ·  TAURI</text>
-    </g>
-    <g fill="none" stroke="#5d7c97" stroke-width="1.5" opacity=".55"><path d="M18 37V18h19M1244 18h18v19M1262 283v19h-18M37 302H18v-19"/></g>
-  </g><rect x="1" y="1" width="1278" height="318" rx="22" fill="none" stroke="#2b4054" stroke-width="2"/>
+  </g>
+  <g transform="translate(540 150)">
+    <circle r="91" fill="none" stroke="#6796bd" stroke-opacity=".32" stroke-dasharray="2 7.52" stroke-width="5"/>
+    <circle r="78" fill="#0b1521" stroke="#517290" stroke-width="2"/>
+    <circle r="65" fill="#142436" stroke="#213e59" stroke-width="2"/>
+    <path d="M0 -65 A65 65 0 0 1 56 -33" stroke="#4bc5ff" stroke-width="5" stroke-linecap="round" fill="none"/>
+    <path d="M-25 -24H25L-25 24H25" stroke="#f4f9ff" stroke-width="9" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+    <circle cx="25" cy="-24" r="8" fill="#50c5ff" stroke="#142436" stroke-width="4"/>
+  </g>
 </svg>

@@ -1,12 +1,33 @@
 # История изменений
 
-## 1.0 (native desktop release)
+## В ветке `main` после выпуска 1.0
 
-- Replaced the Python desktop shell with Rust, Tauri, and React for Arch Linux and Windows.
-- Added per-app route controls, grouped VPN servers with latency checks, and connection diagnostics by stage.
-- Split backup creation and restoration into separate screens. Existing password-protected backup files remain supported.
-- Updated component installation to accept official archive checksums published in either release metadata or the checksum list.
+- Максимальный размер ответа при импорте VPN-подписки вырос с 2 до 16 МиБ. В установщиках 1.0 пока действует лимит 2 МиБ.
 
+## [1.0](https://github.com/othoryel/zhub/releases/tag/v1.0) · 20 декабря 2026
+
+Выпуск 1.0 открывает новую ветку ZHub на Rust, Tauri и React. Предыдущая версия на Python называлась 2.0. Для перехода [скачайте установщик вручную](https://github.com/othoryel/zhub/releases/tag/v1.0).
+
+### Добавлено
+
+- Два переключателя для Zapret 2 и VPN с общей кнопкой питания. Для каждой программы можно выбрать Zapret, VPN или прямое подключение.
+- Список серверов по подпискам. Кнопка «Пинг» проверяет серверы группы без переключения активного подключения.
+- Счётчики времени и трафика туннеля, проверка доступности сервисов по этапам и подбор стратегий при работающем VPN.
+
+### Изменено
+
+- Настройки, правила и профили VPN можно сохранить в зашифрованном файле `.zhub`. При восстановлении можно также вставить код копии.
+- Установщик Zapret проверяет контрольную сумму архива по метаданным релиза GitHub или по списку SHA-256. При расхождении установка прерывается.
+
+### Исправлено
+
+- Ответы HTTP 4xx и 5xx сами по себе больше не означают, что соединение оборвалось. Пустой ответ и известная заглушка провайдера по-прежнему считаются сбоем.
+- В Linux после аварийного завершения sing-box в режиме VPN трафик больше не перенаправляется в остановленный процесс.
+
+---
+
+<details>
+<summary>Архив версий на Python</summary>
 
 ## v2.0.0
 
@@ -33,3 +54,5 @@
 - Волнистый рельеф снега сохраняется и при максимальном накоплении.
 - При касании курсором снег разлетается частицами и постепенно исчезает.
 - У частиц рассыпания есть ограничение количества чтобы эффект не перегружал интерфейс.
+
+</details>

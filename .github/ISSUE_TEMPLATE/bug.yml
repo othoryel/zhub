@@ -1,0 +1,53 @@
+name: Ошибка / Bug report
+description: Помогите воспроизвести сбой в ZHub. Help us reproduce a problem.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Это публичная страница.** Удалите ключи, адреса подписок, ссылки Telegram и личные данные из текста и снимков экрана. Не прикладывайте профили VPN и резервные копии.
+
+        **This page is public.** Redact keys, subscription URLs, Telegram proxy links and personal information. Do not attach VPN profiles or backups.
+  - type: input
+    id: version
+    attributes:
+      label: Версия ZHub / ZHub version
+      placeholder: "1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Система / OS
+      options:
+        - Windows 10
+        - Windows 11
+        - Arch Linux
+        - Другая / Other
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Режим / Mode
+      options:
+        - Zapret
+        - VPN
+        - Zapret + VPN
+        - Telegram
+        - Установка или запуск / Installation or startup
+        - Другое / Other
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как повторить / Steps to reproduce
+      description: Какие настройки вы выбрали и что нажали? Which options and actions trigger the problem?
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Что произошло / What happened
+      description: Что вы ожидали? Приведите текст ошибки без личных данных. Include the expected result and the redacted error message.
+    validations:
+      required: true

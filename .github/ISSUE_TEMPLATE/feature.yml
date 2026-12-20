@@ -1,0 +1,18 @@
+name: Предложение / Feature request
+description: Расскажите, что вы хотите сделать в ZHub. Describe what you want to do in ZHub.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: use-case
+    attributes:
+      label: Задача / Use case
+      description: Что вы пытаетесь сделать? Уточните, какая у вас система. What are you trying to do, and on which OS?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Предлагаемое решение / Proposed change
+      description: Как бы вы хотели это настроить? How would you like this to work?
+    validations:
+      required: true
