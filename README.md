@@ -1,64 +1,64 @@
 # ZHub 1.0
 
-A desktop app for managing VPN profiles, per-app routes, and connection checks on **Arch Linux** and **Windows 10/11**.
+Русский · [English](README.en.md)
 
-[Download 1.0](https://github.com/othoryel/zhub/releases/tag/v1.0) · [Changelog](CHANGELOG.md)
+ZHub управляет VPN-профилями и маршрутами приложений на **Arch Linux** и **Windows 10/11**. Например, можно направить Firefox через VPN, оставить Steam на прямом подключении и проверить, на каком этапе возникает ошибка.
 
-![ZHub dashboard with demo data](docs/screenshots/overview.png)
+[Скачать ZHub 1.0](https://github.com/othoryel/zhub/releases/tag/v1.0) · [История изменений](CHANGELOG.md)
 
-## Download
+![Главный экран ZHub с демонстрационными данными](docs/screenshots/overview.png)
 
-| Platform | Release asset | How to start |
+## Скачать и установить
+
+| Платформа | Файл | Как запустить |
 | --- | --- | --- |
-| Windows x64 | `zhub-1.0-windows-x64.zip` | Extract the ZIP and open `zhub.exe`. |
-| Arch Linux x86_64 | `zhub-1.0-arch-linux.sh` | In a terminal, run `bash zhub-1.0-arch-linux.sh`. |
-| Source | GitHub’s **Source code** archive | See [Build from source](#build-from-source). |
+| Windows x64 | [zhub-1.0-windows-x64.zip](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64.zip) | Распакуйте архив и откройте `zhub.exe`. |
+| Arch Linux x86_64 | [zhub-1.0-arch-linux.sh](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-arch-linux.sh) | Выполните в терминале `bash zhub-1.0-arch-linux.sh`. |
+| Исходный код | [zhub-1.0-source.zip](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-source.zip) | См. [сборку из исходников](#сборка-из-исходников). |
 
-The Arch installer builds the Rust application and asks for elevated permissions when it needs to install system files or configure the background service. An installation over an existing copy keeps its application settings. Export a backup first if those settings matter.
+Сверьте скачанный файл с [SHA256SUMS.txt](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) перед запуском. В Windows для изменения маршрутов могут понадобиться права администратора. Установщик Arch собирает приложение на вашем компьютере и запрашивает повышение прав, когда нужно установить системные файлы или настроить службу. При установке поверх предыдущей копии настройки сохраняются; перед обновлением всё равно стоит сделать резервную копию.
 
-Windows may need administrator rights to change network routes. Download from the release page and compare your file with `SHA256SUMS.txt` before running it.
+## Что умеет ZHub
 
-## What it does
+- Импортирует VPN-профили и подписки, группирует серверы и проверяет задержку, не переключая подключение.
+- Назначает маршрут отдельным приложениям: через VPN, Zapret или напрямую. Доступные варианты зависят от активных компонентов.
+- Показывает, на каком этапе возник сбой: DNS, TCP, TLS или HTTP.
+- Сохраняет настройки, правила маршрутизации и VPN-профили в защищённый паролем файл `.zhub`. Для восстановления понадобится тот же пароль.
 
-- Import VPN profiles and subscriptions, group servers by subscription, and check latency before switching.
-- Give each app a route. Depending on the active components, use VPN, Zapret, or a direct connection. For example, Firefox can use the VPN while Steam connects directly.
-- See whether a connection fails at DNS, TCP, TLS, or HTTP instead of getting a single connection error.
-- Export settings, routing rules, and VPN profiles to a password-protected `.zhub` backup. Keep the password somewhere safe; it is needed to restore the file.
+Сетевые компоненты настраиваются в разделе **Настройки**, профили добавляются в разделе **VPN**, а маршруты задаются в разделе **Приложения**. Чтобы применить новые правила к текущему подключению, нажмите **Применить и переподключить**.
 
-Install or configure the network components from **Settings**, then import a profile in **VPN**. Use **Apps** to set routes. Click **Apply and reconnect** to switch existing connections to the new rules.
-
-The app manages supported VPN clients; it does not provide VPN servers. Per-app routing depends on which VPN client is active. ZHub has no strict kill switch: an app can use a fallback route if a component is off. Do not rely on it to block all traffic after a disconnect.
+ZHub управляет VPN-клиентами, но не предоставляет VPN-серверы. В приложении нет строгой блокировки трафика при обрыве VPN (kill switch): при отключении компонента приложение может выйти в сеть по другому маршруту.
 
 <details>
-<summary>Per-app routing screen</summary>
+<summary>Правила маршрутизации на примере</summary>
 
-![Example app routes using demo data](docs/screenshots/routing.png)
+![Маршруты приложений на демонстрационных данных](docs/screenshots/routing.png)
 
 </details>
 
-## Build from source
+## Сборка из исходников
 
-The current app uses a Rust workspace and a Tauri desktop shell. The interface lives in `ui/` and uses React and TypeScript. The older Python release remains available under [v2.0.0](https://github.com/othoryel/zhub/releases/tag/v2.0.0); the older Python launch scripts are not the 1.0 install path.
+Ядро написано на Rust, оконная оболочка использует Tauri. Интерфейс на React и TypeScript находится в каталоге `ui/`.
 
 ### Windows
 
-Use Node.js, npm, Rust with the MSVC toolchain, and the Windows native build prerequisites for Tauri. From the repository root:
+Понадобятся Node.js, npm, Rust с инструментами MSVC и системные зависимости Tauri для Windows. Из корня репозитория запустите:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\windows\build-rust.ps1
 ```
 
-The build produces `dist\zhub.exe` and `dist\zhub-daemon.exe`.
+Сборка создаст `dist\zhub.exe` и `dist\zhub-daemon.exe`.
 
 ### Arch Linux
 
-To build and install from the repository:
+Чтобы собрать и установить приложение из репозитория:
 
 ```bash
 bash scripts/install-arch-rust.sh
 ```
 
-To build or test just the UI:
+Сборка и тесты только для интерфейса:
 
 ```bash
 npm --prefix ui ci
@@ -66,6 +66,6 @@ npm --prefix ui run build
 npm --prefix ui test
 ```
 
-### Upgrade from an older release
+### Переход со старой версии
 
-This release is named **1.0** even though the earlier Python app was named **2.0**. If the older app treats 1.0 as a downgrade and does not offer it, download this release manually. The historical tags and release assets are unchanged.
+Актуальный выпуск на Rust и Tauri называется **1.0**. У прежней версии на Python был тег [v2.0.0](https://github.com/othoryel/zhub/releases/tag/v2.0.0). Если её встроенная проверка обновлений не предлагает 1.0, скачайте выпуск вручную.
