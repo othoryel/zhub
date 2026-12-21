@@ -4,6 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { AlertTriangle, CheckCircle2, Info, RefreshCw, X, XCircle } from 'lucide-react';
 import { EffectsCanvas } from './components/EffectsCanvas';
 import { Sidebar } from './components/Sidebar';
+import { UpdateBubble } from './components/UpdateBubble';
 import { ZapretBanner } from './components/ZapretBanner';
 import { t } from './i18n';
 import { AppsPage } from './pages/AppsPage';
@@ -244,6 +245,7 @@ export function App() {
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <Sidebar />
+      <UpdateBubble />
 
       <main ref={mainRef} className="flex-1 min-w-0 h-full overflow-y-auto custom-scrollbar relative">
         <div className="max-w-[1160px] mx-auto px-7 py-6 pb-12">

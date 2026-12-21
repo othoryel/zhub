@@ -180,3 +180,16 @@ test('adding a checked site reuses diagnostics and deleting it needs one save', 
     assert.ok(!next.catalog.some(c=>c.id==='user-'+host));
   } finally { store.setState(previous); [api.runCheck,api.diagnoseSite] = saved; }
 });
+
+test('update bubble identifies the release and offers an in-app update in settings', async () => {
+  const state = structuredClone(sample);
+  state.updates.zhub_latest = 'v1.2';
+  state.updates.zhub_update_available = true;
+  const settings = await render('Settings','ru',state);
+  const {UpdateBubble} = await vite.ssrLoadModule('/src/components/UpdateBubble.tsx');
+  const bubble = () => renderToStaticMarkup(createElement(UpdateBubble));
+  assert.ok(settings.includes('Обновить ZHub'));
+  assert.ok(bubble().includes('v1.2') && bubble().includes('проверяем файл'));
+  state.updates.zhub_update_available = false;
+  assert.equal(bubble(),'');
+});

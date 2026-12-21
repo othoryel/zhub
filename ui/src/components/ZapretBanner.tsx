@@ -1,6 +1,5 @@
 import { useState } from 'react';
-import { AlertTriangle, ArrowUpRight, Check, Copy, Download, Loader2, RefreshCw } from 'lucide-react';
-import { openExternalUrl } from '../api';
+import { AlertTriangle, Check, Copy, Download, Loader2, RefreshCw } from 'lucide-react';
 import { t } from '../i18n';
 import { useZhubStore } from '../store';
 
@@ -79,9 +78,9 @@ export function ZapretBanner() {
   const zapretUpdate =
     !missing &&
     (isV2 ? state.updates.zapret2_update_available : state.updates.zapret_update_available);
-  const zhubUpdate = state.updates.zhub_update_available;
 
-  if (!daemonMissing && !singboxMissing && !missing && !zapretUpdate && !zhubUpdate && !downloadProgress) {
+
+  if (!daemonMissing && !singboxMissing && !missing && !zapretUpdate && !downloadProgress) {
     return null;
   }
 
@@ -361,41 +360,6 @@ export function ZapretBanner() {
         </div>
       )}
 
-      {/* (d) zhub update available */}
-      {zhubUpdate && (
-        <div
-          data-snow-surface="true"
-          className="surface-card px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-        >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <ArrowUpRight
-              className="w-4 h-4 shrink-0 text-[var(--accent)]"
-              strokeWidth={1.6}
-              aria-hidden="true"
-            />
-            <div className="text-[13px] text-[var(--text-secondary)] truncate tabular-nums">
-              <span className="font-semibold text-[var(--text-primary)]">
-                {t(lang, 'banner.zhubUpdateTitle', {
-                  latest: state.updates.zhub_latest ?? '',
-                })}
-              </span>{' '}
-              —{' '}
-              {t(lang, 'banner.zhubUpdateDesc', {
-                current: state.updates.zhub_current,
-              })}
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => openExternalUrl(state.updates.zhub_release_url)}
-            className="btn-secondary !min-h-[32px] !px-2.5 !text-[12.5px] shrink-0 self-start sm:self-center focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)]"
-          >
-            <span>{t(lang, 'settings.openRelease')}</span>
-            <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.6} aria-hidden="true" />
-          </button>
-        </div>
-      )}
     </div>
   );
 }

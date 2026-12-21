@@ -1548,8 +1548,15 @@ impl AppManager {
         let mgr_updates = Arc::clone(self);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            if let Err(err) = mgr_updates.check_updates().await {
-                tracing::debug!("initial check_updates failed: {err}");
+            let weak = Arc::downgrade(&mgr_updates);
+            drop(mgr_updates);
+            loop {
+                let Some(manager) = weak.upgrade() else { break };
+                if let Err(err) = manager.check_updates().await {
+                    tracing::debug!("scheduled check_updates failed: {err}");
+                }
+                drop(manager);
+                tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
             }
         });
 

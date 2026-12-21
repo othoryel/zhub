@@ -1,3 +1,4 @@
+import { showUpdate } from '../components/UpdateBubble';
 import { StartupOptions } from './HomePage';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -1254,14 +1255,9 @@ export function SettingsPage() {
             )}
           </div>
 
-          {state.updates.zhub_release_url && (
-            <button
-              type="button"
-              onClick={() => openExternalUrl(state.updates.zhub_release_url)}
-              className="btn-secondary !min-h-[32px] !px-3 !text-[12.5px] shrink-0"
-            >
-              <span>{t(lang, 'settings.openRelease')}</span>
-              <ExternalLink className="w-3.5 h-3.5 text-[var(--text-secondary)]" strokeWidth={1.6} />
+          {state.updates.zhub_update_available && (
+            <button type="button" className="btn-primary shrink-0" onClick={showUpdate}>
+              {lang==='ru'?'Обновить ZHub':'Update ZHub'}
             </button>
           )}
         </div>

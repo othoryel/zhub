@@ -664,7 +664,7 @@ fn setup_tray(
 
     let mut builder = TrayIconBuilder::with_id("zhub-tray")
         .menu(&menu)
-        .tooltip("ZHub 1.1")
+        .tooltip(concat!("ZHub ",env!("CARGO_PKG_VERSION")))
         .show_menu_on_left_click(false)
         .on_menu_event(move |app_handle, event| {
             let id = event.id().as_ref().to_string();
@@ -2121,6 +2121,29 @@ async fn import_encrypted_backup(
     Ok(st)
 }
 
+static APP_PACKAGE: tokio::sync::Mutex<Option<zhub_core::app_update::Package>> =
+    tokio::sync::Mutex::const_new(None);
+
+#[tauri::command]
+async fn prepare_app_update(tag: String) -> Result<(), String> {
+    let mut slot = APP_PACKAGE.lock().await;
+    if slot.as_ref().is_none_or(|p| p.tag != tag) {
+        *slot = Some(zhub_core::app_update::download(&tag).await?);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn install_app_update(tag: String) -> Result<(), String> {
+    let mut slot = APP_PACKAGE.lock().await;
+    if !slot.as_ref().is_some_and(|p| p.tag == tag) {
+        return Err("Update not ready".into());
+    }
+    let package = slot.take().unwrap();
+    tauri::async_runtime::spawn_blocking(move || package.install())
+        .await.map_err(|e| e.to_string())?
+}
+
 pub fn run() {
     zhub_core::init_crypto_provider();
 
@@ -2432,6 +2455,8 @@ pub fn run() {
             import_strategy,
             export_strategy_link,
             check_updates,
+            prepare_app_update,
+            install_app_update,
             install_official_zapret,
             diagnose_installation,
             diagnose_network,

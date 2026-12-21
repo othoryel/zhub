@@ -16,6 +16,7 @@ pub mod tg_proxy;
 pub mod theme;
 pub mod types;
 pub mod updater;
+pub mod app_update;
 pub mod components;
 pub mod vpn;
 pub mod zapret_config;
