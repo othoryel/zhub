@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1080" height="300" viewBox="0 0 1080 300" role="img" aria-labelledby="name">
-  <title id="name">ZHub 1.0 · Firefox via VPN, Discord via Zapret, Steam direct</title>
+  <title id="name">ZHub 1.1 · Firefox via VPN, Discord via Zapret, Steam direct</title>
   <defs>
     <radialGradient id="wash" r=".65"><stop offset="0" stop-color="#18344d"/><stop offset="1" stop-color="#0b121e"/></radialGradient>
     <pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="9" cy="9" r="1" fill="#a2c2e6" opacity=".14"/></pattern>

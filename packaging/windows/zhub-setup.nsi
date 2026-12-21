@@ -5,6 +5,7 @@ SetCompressor /SOLID lzma
 !include "LogicLib.nsh"
 !include "WinVer.nsh"
 !include "x64.nsh"
+!include "close-zhub.nsh"
 
 !ifndef PAYLOAD_DIR
   !error "Supply PAYLOAD_DIR from Build-WindowsSetup.ps1."
@@ -13,33 +14,39 @@ SetCompressor /SOLID lzma
   !error "Supply SETUP_OUT from Build-WindowsSetup.ps1."
 !endif
 
+!define RUNKEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define PRODUCT "ZHub"
-!define VERSION "1.0"
+!define VERSION "1.1"
 !define INSTPATH "$LOCALAPPDATA\Programs\ZHub"
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZHub"
 !define WEBVIEW2 "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
 Var BackupDir
-Name "ZHub 1.0 (build 2)"
+Var StartupCheckbox
+Name "ZHub 1.1"
 OutFile "${SETUP_OUT}"
 InstallDir "${INSTPATH}"
 RequestExecutionLevel user
 ShowInstDetails show
 ShowUninstDetails show
-BrandingText "ZHub 1.0"
+BrandingText "ZHub 1.1"
 Icon "..\..\src-tauri\icons\icon.ico"
 UninstallIcon "..\..\src-tauri\icons\icon.ico"
 
-VIProductVersion "1.0.0.0"
+VIProductVersion "1.1.0.0"
 VIAddVersionKey /LANG=1033 "ProductName" "ZHub"
-VIAddVersionKey /LANG=1033 "ProductVersion" "1.0"
-VIAddVersionKey /LANG=1033 "FileVersion" "1.0.0.0"
-VIAddVersionKey /LANG=1033 "FileDescription" "ZHub 1.0 Setup"
+VIAddVersionKey /LANG=1033 "ProductVersion" "1.1"
+VIAddVersionKey /LANG=1033 "FileVersion" "1.1.0.0"
+VIAddVersionKey /LANG=1033 "FileDescription" "ZHub 1.1 Setup"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "ZHub contributors"
 
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_TEXT "$(LaunchLabel)"
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchZHub
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE SaveStartup
 !define MUI_FINISHPAGE_SHOWREADME
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "$(DesktopLabel)"
 !define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut
@@ -57,10 +64,12 @@ LangString PreserveCopy ${LANG_ENGLISH} "Setup cannot identify all files in $INS
 LangString PreserveCopy ${LANG_RUSSIAN} "Не удалось распознать установку в $INSTDIR. Сохранить всю папку под именем $BackupDir и установить ZHub заново по прежнему пути? Старые файлы останутся в резервной папке."
 LangString PreserveError ${LANG_ENGLISH} "Could not move $INSTDIR. Close ZHub and any programs using this folder, then retry. Setup has not replaced any files."
 LangString PreserveError ${LANG_RUSSIAN} "Не удалось переместить $INSTDIR. Закройте ZHub и программы, использующие эту папку, и повторите попытку. Файлы не заменены."
-LangString RepairCopy ${LANG_ENGLISH} "ZHub 1.0 was found in $INSTDIR without a matching installation record. Update the program files here and register this copy in Windows?"
-LangString RepairCopy ${LANG_RUSSIAN} "В $INSTDIR найдена копия ZHub 1.0 без соответствующей записи об установке. Обновить файлы программы в этой папке и зарегистрировать её в Windows?"
-LangString CloseApp ${LANG_ENGLISH} "Close ZHub and its background process before continuing."
-LangString CloseApp ${LANG_RUSSIAN} "Закройте ZHub и его фоновый процесс перед продолжением."
+LangString RepairCopy ${LANG_ENGLISH} "ZHub was found in $INSTDIR without a matching installation record. Update the program files here and register this copy in Windows?"
+LangString RepairCopy ${LANG_RUSSIAN} "В $INSTDIR найдена копия ZHub без соответствующей записи об установке. Обновить файлы программы в этой папке и зарегистрировать её в Windows?"
+LangString CloseApp ${LANG_ENGLISH} "ZHub files are still in use. Exit ZHub from the system tray and try again."
+LangString CloseApp ${LANG_RUSSIAN} "Файлы ZHub ещё используются. Выйдите из ZHub через значок в трее и повторите установку."
+LangString ClosingApp ${LANG_ENGLISH} "Closing the installed copy of ZHub..."
+LangString ClosingApp ${LANG_RUSSIAN} "Завершение работы установленной копии ZHub..."
 LangString MissingRuntime ${LANG_ENGLISH} "ZHub needs Microsoft Edge WebView2. Setup can install it from Microsoft now (internet required). Continue?"
 LangString MissingRuntime ${LANG_RUSSIAN} "Для ZHub нужен Microsoft Edge WebView2. Установить его с серверов Microsoft? Потребуется интернет."
 LangString RuntimeError ${LANG_ENGLISH} "WebView2 installation did not complete. Check your internet connection or install the runtime from Microsoft, then run Setup again."
@@ -68,16 +77,81 @@ LangString RuntimeError ${LANG_RUSSIAN} "Не удалось установит�
 LangString InstallError ${LANG_ENGLISH} "Could not finish installing ZHub. Check available disk space and try again."
 LangString InstallError ${LANG_RUSSIAN} "Установка ZHub не завершена. Проверьте свободное место и повторите попытку."
 
+LangString LaunchLabel ${LANG_ENGLISH} "Launch ZHub now"
+LangString LaunchLabel ${LANG_RUSSIAN} "Запустить ZHub после установки"
+LangString LaunchError ${LANG_ENGLISH} "ZHub did not start. You can open it from the Start menu."
+LangString LaunchError ${LANG_RUSSIAN} "ZHub не запущен. Его можно открыть через меню «Пуск»."
+LangString DesktopExists ${LANG_ENGLISH} "ZHub desktop shortcut already exists"
+LangString DesktopExists ${LANG_RUSSIAN} "Ярлык ZHub уже есть на рабочем столе"
 LangString DesktopLabel ${LANG_ENGLISH} "Create a desktop shortcut"
 LangString DesktopLabel ${LANG_RUSSIAN} "Создать ярлык на рабочем столе"
 LangString DesktopError ${LANG_ENGLISH} "Could not create the shortcut. You can open ZHub from Start."
 LangString DesktopError ${LANG_RUSSIAN} "Не удалось создать ярлык. Откройте ZHub через меню «Пуск»."
 
-Function PrepareFinish
-  ${If} ${FileExists} "$DESKTOP\ZHub.lnk"
-    ${NSD_Uncheck} $mui.FinishPage.ShowReadme
-    ShowWindow $mui.FinishPage.ShowReadme ${SW_HIDE}
+LangString StartupLabel ${LANG_ENGLISH} "Start ZHub at sign-in (Windows will ask for permission)"
+LangString StartupLabel ${LANG_RUSSIAN} "Запускать ZHub при входе в Windows (с запросом прав)"
+LangString StartupError ${LANG_ENGLISH} "Could not change startup. Check ZHub Settings."
+LangString StartupError ${LANG_RUSSIAN} "Не удалось изменить автозапуск. Проверьте настройки ZHub."
+
+!macro MatchStartup
+  ReadRegStr $0 HKCU "${RUNKEY}" "zhub"
+  ${If} $0 == '"$INSTDIR\zhub-startup.exe"'
+  ${OrIf} $0 == '"$INSTDIR\zhub-startup.exe" --minimized'
+  ${OrIf} $0 == '"$INSTDIR\zhub.exe"'
+  ${OrIf} $0 == '"$INSTDIR\zhub.exe" --minimized'
+!macroend
+
+Function EnableStartup
+  ReadRegStr $0 HKCU "${RUNKEY}" "zhub"
+  StrCpy $1 ' --minimized'
+  ${If} $0 == '"$INSTDIR\zhub-startup.exe"'
+  ${OrIf} $0 == '"$INSTDIR\zhub.exe"'
+    StrCpy $1 ""
   ${EndIf}
+  ClearErrors
+  WriteRegStr HKCU "${RUNKEY}" "zhub" '"$INSTDIR\zhub-startup.exe"$1'
+  IfErrors 0 +2
+  MessageBox MB_OK|MB_ICONEXCLAMATION "$(StartupError)" /SD IDOK
+FunctionEnd
+
+Function SaveStartup
+  ${If} $StartupCheckbox == ""
+  ${OrIf} $StartupCheckbox == "error"
+    Return
+  ${EndIf}
+  ${NSD_GetState} $StartupCheckbox $2
+  ${If} $2 == ${BST_CHECKED}
+    Call EnableStartup
+  ${Else}
+    !insertmacro MatchStartup
+      DeleteRegValue HKCU "${RUNKEY}" "zhub"
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function PrepareFinish
+  ${If} ${RebootFlag}
+    Return
+  ${EndIf}
+  ; MUI places Launch and Desktop at 90u and 110u respectively.
+  ${NSD_CreateCheckbox} 120u 130u 195u 18u "$(StartupLabel)"
+  Pop $StartupCheckbox
+  SetCtlColors $StartupCheckbox "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
+  !insertmacro MatchStartup
+    ${NSD_Check} $StartupCheckbox
+  ${EndIf}
+  ${If} ${FileExists} "$DESKTOP\ZHub.lnk"
+    ${NSD_SetText} $mui.FinishPage.ShowReadme "$(DesktopExists)"
+    EnableWindow $mui.FinishPage.ShowReadme 0
+  ${EndIf}
+FunctionEnd
+
+Function LaunchZHub
+  SetOutPath "$INSTDIR"
+  ClearErrors
+  ExecShell "runas" "$INSTDIR\zhub.exe" "" SW_SHOWNORMAL
+  IfErrors 0 +2
+  MessageBox MB_OK|MB_ICONEXCLAMATION "$(LaunchError)" /SD IDOK
 FunctionEnd
 
 Function CreateDesktopShortcut
@@ -116,11 +190,13 @@ Function .onInit
   ${EndIf}
   SetShellVarContext current
   StrCpy $INSTDIR "${INSTPATH}"
+  Call HandleCloseOnly
   SetRegView 32
   ReadRegStr $0 HKCU "${ARP}" "InstallLocation"
   ${If} $0 != $INSTDIR
     IfFileExists "$INSTDIR\zhub.exe" check_copy
     IfFileExists "$INSTDIR\zhub-daemon.exe" foreign
+    IfFileExists "$INSTDIR\tg-ws-proxy.exe" foreign
     IfFileExists "$INSTDIR\Uninstall.exe" foreign
   ${EndIf}
   Return
@@ -139,6 +215,10 @@ check_copy:
   IfErrors foreign
   FileRead $1 $2
   FileClose $1
+  StrCmp $2 "ZHub 1.0.3-preview for Windows 10/11 x64$\r$\n" confirm
+  StrCmp $2 "ZHub 1.1 for Windows 10/11 x64$\r$\n" confirm
+  StrCmp $2 "ZHub 1.0.3-preview for Windows 10/11 x64$\n" confirm
+  StrCmp $2 "ZHub 1.1 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.0 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.0 for Windows 10/11 x64$\n" confirm foreign
 confirm:
@@ -188,8 +268,6 @@ Function WebView2Version
 FunctionEnd
 
 Section "ZHub"
-  !insertmacro RequireClosed "$INSTDIR\zhub.exe"
-  !insertmacro RequireClosed "$INSTDIR\zhub-daemon.exe"
   !insertmacro RequireClosed "$INSTDIR\Uninstall.exe"
 
   Call WebView2Version
@@ -216,11 +294,25 @@ install_runtime:
     ${EndIf}
   ${EndIf}
 
+  ; Only stop a recognized copy, after prerequisites and user confirmation.
+  ${If} $BackupDir == ""
+  ${AndIf} ${FileExists} "$INSTDIR\zhub.exe"
+    DetailPrint "$(ClosingApp)"
+    Call CloseInstalledZHub
+    ${If} $NeedsElevation == 1
+      ExecShellWait "runas" "$EXEPATH" "--close-zhub=$INSTDIR" SW_HIDE $0
+    ${EndIf}
+  ${EndIf}
+  !insertmacro RequireClosed "$INSTDIR\zhub.exe"
+  !insertmacro RequireClosed "$INSTDIR\zhub-daemon.exe"
+  !insertmacro RequireClosed "$INSTDIR\tg-ws-proxy.exe"
   Call PreservePreviousFolder
   ClearErrors
   SetOutPath "$INSTDIR"
   File "${PAYLOAD_DIR}\zhub.exe"
+  File "${PAYLOAD_DIR}\zhub-startup.exe"
   File "${PAYLOAD_DIR}\zhub-daemon.exe"
+  File "${PAYLOAD_DIR}\tg-ws-proxy.exe"
   File "${PAYLOAD_DIR}\README.txt"
   File "${PAYLOAD_DIR}\THIRD_PARTY_NOTICES.md"
   IfErrors could_not_install
@@ -235,8 +327,8 @@ install_runtime:
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortCut "$SMPROGRAMS\ZHub.lnk" "$INSTDIR\zhub.exe"
-  WriteRegStr HKCU "${ARP}" "DisplayName" "ZHub 1.0"
-  WriteRegStr HKCU "${ARP}" "DisplayVersion" "1.0"
+  WriteRegStr HKCU "${ARP}" "DisplayName" "ZHub 1.1"
+  WriteRegStr HKCU "${ARP}" "DisplayVersion" "1.1"
   WriteRegStr HKCU "${ARP}" "DisplayIcon" "$INSTDIR\zhub.exe"
   WriteRegStr HKCU "${ARP}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${ARP}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
@@ -271,9 +363,16 @@ FunctionEnd
 Section "Uninstall"
   !insertmacro RequireClosed "$INSTDIR\zhub.exe"
   !insertmacro RequireClosed "$INSTDIR\zhub-daemon.exe"
+  !insertmacro RequireClosed "$INSTDIR\tg-ws-proxy.exe"
   ClearErrors
+  !insertmacro MatchStartup
+    DeleteRegValue HKCU "${RUNKEY}" "zhub"
+  ${EndIf}
+  ClearErrors
+  Delete "$INSTDIR\zhub-startup.exe"
   Delete "$INSTDIR\zhub.exe"
   Delete "$INSTDIR\zhub-daemon.exe"
+  Delete "$INSTDIR\tg-ws-proxy.exe"
   Delete "$INSTDIR\README.txt"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
   Delete "$INSTDIR\assets\zapret2\licenses\Flowseal-LICENSE.txt"

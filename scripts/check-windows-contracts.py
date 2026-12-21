@@ -1,0 +1,49 @@
+"""Source-level guard rails. Run alongside the installer payload check."""
+from pathlib import Path
+import unittest
+
+root = Path(__file__).resolve().parents[1]
+src = root / 'crates/zhub-core/src'
+setup = (root / 'packaging/windows/zhub-setup.nsi').read_text('utf8')
+
+
+class WindowsContracts(unittest.TestCase):
+    def test_external_process_ownership(self):
+        for name in ['platform', 'updater', 'components']:
+            text = (src / (name + '.rs')).read_text('utf8')
+            self.assertFalse('"taskkill"' in text, name)
+            self.assertFalse('["stop", "WinDivert"]' in text, name)
+
+    def test_startup_is_optional_and_cleaned_up(self):
+        self.assertIn('NSD_GetState} $StartupCheckbox', setup)
+        self.assertIn('NSD_Check} $StartupCheckbox', setup)
+        self.assertTrue('WriteRegStr HKCU "$' in setup and 'zhub-startup.exe' in setup)
+        uninstall = setup.split('Section "Uninstall"')[1]
+        self.assertIn('ReadRegStr', uninstall)
+        self.assertIn('DeleteRegValue HKCU', uninstall)
+        self.assertIn('zhub-startup.exe', uninstall)
+        runner = (root / 'packaging/windows/zhub-startup.nsi').read_text('utf8')
+        self.assertIn('RequestExecutionLevel user', runner)
+        self.assertIn('ExecShell "runas"', runner)
+
+    def test_finish_launch_and_desktop_are_independent(self):
+        self.assertIn('MUI_FINISHPAGE_RUN_FUNCTION LaunchZHub', setup)
+        self.assertIn('MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut', setup)
+        self.assertNotIn('MUI_FINISHPAGE_RUN_NOTCHECKED', setup)
+        self.assertNotIn('MUI_FINISHPAGE_SHOWREADME_NOTCHECKED', setup)
+        launch = setup.split('Function LaunchZHub')[1].split('FunctionEnd')[0]
+        self.assertIn(r'ExecShell "runas" "$INSTDIR\zhub.exe"', launch)
+        self.assertNotIn('--minimized', launch)
+        self.assertNotIn('ShowWindow $mui.FinishPage.ShowReadme', setup)
+        self.assertIn('EnableWindow $mui.FinishPage.ShowReadme 0', setup)
+        self.assertIn(r'IfFileExists "$DESKTOP\ZHub.lnk" done', setup)
+
+    def test_no_interactive_installers(self):
+        text = (src / 'components.rs').read_text('utf8')
+        self.assertFalse('"--interactive"' in text)
+        for option in ['DO_NOT_LAUNCH=1', '/qn', '--silent', '--disable-interactivity', 'OpenVPN.GUI.OnLogon']:
+            self.assertTrue(option in text, option)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -15,10 +15,10 @@ import {
 } from 'lucide-react';
 import { Hint } from '../components/Hint';
 import { api } from '../api';
-import { processKey as normalizeKey, validProcess } from '../utils/routing';
+import { normalizeDomainRule, processKey as normalizeKey, validDomain, validProcess } from '../utils/routing';
 import { t } from '../i18n';
 import { useZhubStore } from '../store';
-import type { AppRouteRule, InstalledApp } from '../types';
+import type { AppRouteRule, DomainRouteRule, InstalledApp } from '../types';
 
 type FilterTab = 'all' | 'custom';
 
@@ -141,6 +141,7 @@ export function AppsPage() {
   const state = useZhubStore((s) => s.state);
   const lang = useZhubStore((s) => s.lang);
   const saveAppRules = useZhubStore((s) => s.saveAppRules);
+  const saveDomainRules = useZhubStore((s) => s.saveDomainRules);
   const showToast = useZhubStore((s) => s.showToast);
 
   const ru = lang === 'ru';
@@ -155,6 +156,9 @@ export function AppsPage() {
   const [manualOpen, setManualOpen] = useState(false);
   const [customProcess, setCustomProcess] = useState('');
   const [customRoute, setCustomRoute] = useState<AppTarget>('vpn');
+  const [domainOpen, setDomainOpen] = useState(false);
+  const [customDomain, setCustomDomain] = useState('');
+  const [customDomainRoute, setCustomDomainRoute] = useState<AppTarget>('vpn');
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [savedKey, setSavedKey] = useState<string | null>(null);
 
@@ -179,9 +183,11 @@ export function AppsPage() {
   }, [loadApps]);
 
   const rules = state?.combined_rules ?? [];
+  const domainRules = state?.domain_rules ?? [];
   const defaultRoute = state?.combined_default_route ?? 'zapret';
   useEffect(() => {
     setCustomRoute(defaultRoute === 'vpn' ? 'zapret' : 'vpn');
+    setCustomDomainRoute(defaultRoute === 'vpn' ? 'zapret' : 'vpn');
   }, [defaultRoute]);
 
   const rulesByKey = useMemo(() => {
@@ -326,6 +332,47 @@ export function AppsPage() {
     if (await commitRules(nextRules, defaultRoute, key)) setCustomProcess('');
   };
 
+  const commitDomainRules = async (nextRules: DomainRouteRule[], key: string) => {
+    if (locked) return false;
+    setSavingKey(key);
+    try {
+      const ok = await saveDomainRules(nextRules);
+      if (ok) markSaved(key);
+      return ok;
+    } finally {
+      setSavingKey((cur) => (cur === key ? null : cur));
+    }
+  };
+
+  const handleAddDomain = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const domain = normalizeDomainRule(customDomain);
+    if (!domain || !validDomain(customDomain) || locked) {
+      showToast(ru ? 'Укажите домен или IP без схемы и пути.' : 'Enter a domain or IP without a scheme or path.', 'error');
+      return;
+    }
+    if (domainRules.some((r) => r.domain_suffix === domain)) {
+      showToast(ru ? 'Для этого домена уже есть правило.' : 'A rule for this domain already exists.', 'error');
+      return;
+    }
+    const next = [...domainRules, { domain_suffix: domain, route: customDomainRoute, source: 'manual' }];
+    if (await commitDomainRules(next, 'domain:' + domain)) setCustomDomain('');
+  };
+
+  const handleDomainRouteChange = async (domain: string, route: AppTarget) => {
+    const next = domainRules.map((r) => r.domain_suffix === domain ? { ...r, route, source: 'manual' } : r);
+    await commitDomainRules(next, 'domain:' + domain);
+  };
+
+  const handleDeleteDomain = async (domain: string) => {
+    await commitDomainRules(domainRules.filter((r) => r.domain_suffix !== domain), 'domain:' + domain);
+  };
+
+  const filteredDomainRules = domainRules.filter((r) => {
+    const q = search.trim().toLowerCase();
+    return !q || r.domain_suffix.toLowerCase().includes(q) || r.route.toLowerCase().includes(q);
+  });
+
   const directWarning =
     state.active_profile &&
     state.profiles.some(
@@ -355,12 +402,12 @@ export function AppsPage() {
       <header className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <h1 className="text-[20px] font-medium tracking-tight">{t(lang, 'apps.title')}</h1>
-          <span className="tag-mono">{t(lang, 'apps.rulesCount', { count: rules.length })}</span>
+          <span className="tag-mono">{t(lang, 'apps.rulesCount', { count: rules.length + domainRules.length })}</span>
           <Hint
             text={
               ru
-                ? 'Полный путь имеет приоритет над именем процесса. Если один компонент выключен, его приложения используют второй. «Напрямую» исключает оба. Для разделения нужен sing-box.'
-                : 'Paths take priority over names. When one component is off, its apps use the other. Direct skips both. App routing requires sing-box.'
+                ? 'Правило процесса важнее доменного, полный путь важнее имени процесса. Доменное правило действует и на поддомены. Если один компонент выключен, его трафик использует второй. «Напрямую» исключает оба. Для разделения нужен sing-box.'
+                : 'Process rules win over domain rules; paths win over process names. A domain rule also covers subdomains. When one component is off, its traffic uses the other. Direct skips both. Routing requires sing-box.'
             }
           />
         </div>
@@ -407,8 +454,8 @@ export function AppsPage() {
       {directWarning ? (
         <p className="text-[13px] text-[var(--status-warn)]">
           {ru
-            ? 'Для OpenVPN и AmneziaWG действуют маршруты профиля. Выберите профиль sing-box для правил приложений.'
-            : 'OpenVPN and AmneziaWG use profile routes. Select a sing-box profile for app routing.'}
+            ? 'Для OpenVPN и AmneziaWG действуют маршруты профиля. Выберите профиль sing-box для правил приложений и доменов.'
+            : 'OpenVPN and AmneziaWG use profile routes. Select a sing-box profile for app and domain routing.'}
         </p>
       ) : (
         state.combined_pending && (
@@ -424,7 +471,7 @@ export function AppsPage() {
             type="search"
             spellCheck={false}
             className="w-full min-w-0 bg-transparent outline-none text-[13px]"
-            placeholder={ru ? 'Название или процесс' : 'App or process'}
+            placeholder={ru ? 'Название, процесс или домен' : 'App, process or domain'}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
@@ -550,6 +597,63 @@ export function AppsPage() {
             </div>
           );
         })}
+      </section>
+      <section className="surface-card">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+          <span className="text-[14px] font-medium">
+            {ru ? 'Доменные правила' : 'Domain rules'}
+            <span className="block text-[12px] font-normal text-[var(--text-tertiary)]">
+              {ru ? 'Домен и его поддомены, либо один IP-адрес. Правило процесса важнее.' : 'A domain and its subdomains, or a single IP address. Process rules win.'}
+            </span>
+          </span>
+          <button className="btn-secondary" aria-expanded={domainOpen} onClick={() => setDomainOpen(!domainOpen)}>
+            <Plus size={14} />
+            {ru ? 'Добавить домен' : 'Add domain'}
+          </button>
+        </div>
+        {domainOpen && (
+          <form className="flex flex-wrap gap-2 items-center px-4 pb-3" onSubmit={handleAddDomain}>
+            <input
+              spellCheck={false}
+              autoFocus
+              className="flex-1 min-w-[180px] text-[13px] px-2 py-2 bg-[var(--bg-input)] border border-[var(--border-subtle)] rounded-lg"
+              value={customDomain}
+              onChange={(e) => setCustomDomain(e.target.value)}
+              placeholder="example.com · *.example.com · 192.0.2.10"
+              aria-label={ru ? 'Добавить домен' : 'Add domain'}
+            />
+            <Routes name={ru ? 'Маршрут домена' : 'Domain route'} value={customDomainRoute} onChange={setCustomDomainRoute} disabled={locked} ru={ru} />
+            <button aria-label={ru ? 'Сохранить' : 'Save'} className="btn-primary !px-2" disabled={!customDomain.trim() || locked} title={ru ? 'Сохранить' : 'Save'}>
+              <Check size={16} />
+            </button>
+            <button type="button" aria-label={ru ? 'Закрыть' : 'Close'} onClick={() => setDomainOpen(false)} className="btn-ghost !px-1">
+              <X size={15} />
+            </button>
+          </form>
+        )}
+        <div className="divide-y divide-[var(--border-subtle)] border-t border-[var(--border-subtle)]">
+          {!filteredDomainRules.length && (
+            <div className="p-4 text-center text-[13px] text-[var(--text-secondary)]">
+              {ru ? 'Доменных правил нет' : 'No domain rules'}
+            </div>
+          )}
+          {filteredDomainRules.map((rule) => (
+            <div key={rule.domain_suffix} className="flex items-center gap-3 px-4 py-3 hover:bg-[var(--bg-hover)]">
+              <Globe className="text-[var(--accent)]" size={17} />
+              <div className="min-w-0 flex-1">
+                <div className="text-[14px] font-medium leading-relaxed truncate" title={rule.domain_suffix}>{rule.domain_suffix}</div>
+                <div className="text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
+                  {rule.source === 'auto_fix' ? (ru ? 'Автофикс' : 'Auto-fix') : (ru ? 'Вручную' : 'Manual')}
+                </div>
+              </div>
+              {savedKey === 'domain:' + rule.domain_suffix && <Check size={14} className="text-[var(--status-ok)]" />}
+              <button type="button" disabled={locked} className="btn-ghost !px-1.5" onClick={() => void handleDeleteDomain(rule.domain_suffix)} title={t(lang, 'common.delete')} aria-label={t(lang, 'common.delete')}>
+                <Trash2 size={14} />
+              </button>
+              <Routes name={rule.domain_suffix} value={rule.route} disabled={locked} ru={ru} onChange={(route) => void handleDomainRouteChange(rule.domain_suffix, route)} />
+            </div>
+          ))}
+        </div>
       </section>
     </div>
   );

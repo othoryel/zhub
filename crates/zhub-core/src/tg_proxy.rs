@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
@@ -11,8 +13,12 @@ use base64::Engine as _;
 use rand::RngCore;
 use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+    ReadHalf, WriteHalf,
+};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tokio_rustls::client::TlsStream;
@@ -20,7 +26,7 @@ use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{ZhubError, ZhubResult};
-use crate::types::{TgProxySettings, TgProxyStatus, TgProxyTestReport};
+use crate::types::{Tele2DriveStatus, TgProxySettings, TgProxyStatus, TgProxyTestReport};
 
 type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
 
@@ -155,6 +161,338 @@ pub fn validate_bind_host(raw: &str) -> ZhubResult<String> {
     Ok(ip.to_string())
 }
 
+const TELE2DRIVE_MARKER: &str = ".zhub-owned";
+
+fn tele2drive_status(
+    state: &str,
+    config_path: &Path,
+    listener_ok: bool,
+    detail: impl Into<String>,
+) -> Tele2DriveStatus {
+    Tele2DriveStatus {
+        state: state.to_string(),
+        config_path: config_path.display().to_string(),
+        listener_ok,
+        detail: detail.into(),
+    }
+}
+
+fn path_entry_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+fn tele2drive_marker_is_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn tele2drive_paths(config_root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    (
+        config_root.join("TgWsProxy").join("config.json"),
+        config_root.join("tg-ws-proxy").join("config.json"),
+        config_root.join("tg-ws-proxy").join(TELE2DRIVE_MARKER),
+    )
+}
+
+fn remove_owned_tele2drive_files(config_path: &Path, marker_path: &Path) {
+    if tele2drive_marker_is_file(marker_path) {
+        let _ = std::fs::remove_file(config_path);
+        let _ = std::fs::remove_file(marker_path);
+    }
+}
+
+pub fn tele2drive_config_root() -> Option<PathBuf> {
+    #[cfg(unix)]
+    if let Some(path) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Some(path);
+    }
+    dirs::config_dir().or_else(|| {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
+    })
+}
+
+fn publish_tele2drive_config_internal(
+    config_root: &Path,
+    host: &str,
+    port: u16,
+    secret: &str,
+    listener_ok: bool,
+) -> ZhubResult<Tele2DriveStatus> {
+    let (foreign_path, config_path, marker_path) = tele2drive_paths(config_root);
+    if path_entry_exists(&foreign_path) {
+        remove_owned_tele2drive_files(&config_path, &marker_path);
+        return Ok(tele2drive_status(
+            "conflict",
+            &foreign_path,
+            false,
+            "A foreign TgWsProxy config already exists; ZHub will not overwrite it",
+        ));
+    }
+    if path_entry_exists(&config_path) && !tele2drive_marker_is_file(&marker_path) {
+        return Ok(tele2drive_status(
+            "conflict",
+            &config_path,
+            false,
+            "A foreign tg-ws-proxy config already exists; ZHub will not overwrite it",
+        ));
+    }
+    let content = match tele2drive_publish_content(host, port, secret) {
+        Ok(content) => content,
+        Err(detail) => {
+            remove_owned_tele2drive_files(&config_path, &marker_path);
+            return Ok(tele2drive_status("error", &config_path, false, detail));
+        }
+    };
+    let dir = config_path.parent().unwrap_or(config_root).to_path_buf();
+    #[cfg(unix)]
+    let dir_existed = dir.is_dir();
+    let marker_existed = tele2drive_marker_is_file(&marker_path);
+    std::fs::create_dir_all(&dir)?;
+    if !marker_existed {
+        crate::platform::atomic_write_bytes(&marker_path, b"zhub\n", true)?;
+    }
+    let existing = std::fs::read_to_string(&config_path).ok();
+    if existing.as_deref() != Some(content.as_str()) {
+        crate::platform::atomic_write_bytes(&config_path, content.as_bytes(), true)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600))?;
+        if !dir_existed || marker_existed {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(tele2drive_status(
+        "published",
+        &config_path,
+        listener_ok,
+        if listener_ok {
+            "Tele2Drive config published and tg-ws-proxy is listening"
+        } else {
+            "Tele2Drive config published; tg-ws-proxy is not listening yet"
+        },
+    ))
+}
+
+pub fn publish_tele2drive_config(
+    config_root: &Path,
+    host: &str,
+    port: u16,
+    secret: &str,
+) -> ZhubResult<Tele2DriveStatus> {
+    publish_tele2drive_config_internal(config_root, host, port, secret, false)
+}
+
+pub fn sync_tele2drive_config(
+    config_root: &Path,
+    settings: &TgProxySettings,
+    listener_ok: bool,
+) -> ZhubResult<Tele2DriveStatus> {
+    if settings.enabled && settings.tele2drive_bridge {
+        return publish_tele2drive_config_internal(
+            config_root,
+            &settings.host,
+            settings.port,
+            &settings.secret,
+            listener_ok,
+        );
+    }
+    let (foreign_path, config_path, marker_path) = tele2drive_paths(config_root);
+    if path_entry_exists(&config_path) && !tele2drive_marker_is_file(&marker_path) {
+        return Ok(tele2drive_status(
+            "conflict",
+            &config_path,
+            false,
+            "A foreign tg-ws-proxy config already exists; ZHub will not overwrite it",
+        ));
+    }
+    remove_owned_tele2drive_files(&config_path, &marker_path);
+    if path_entry_exists(&foreign_path) {
+        return Ok(tele2drive_status(
+            "conflict",
+            &foreign_path,
+            false,
+            "A foreign TgWsProxy config already exists; ZHub will not overwrite it",
+        ));
+    }
+    Ok(tele2drive_status(
+        "off",
+        &config_path,
+        false,
+        if settings.enabled {
+            "Tele2Drive bridge is disabled"
+        } else {
+            "TG WS Proxy is disabled"
+        },
+    ))
+}
+
+fn tele2drive_publish_content(host: &str, port: u16, secret: &str) -> Result<String, String> {
+    if port == 0 {
+        return Err(
+            "TG WS Proxy port is invalid; Tele2Drive config was not published".to_string(),
+        );
+    }
+    let secret = validate_and_normalize_secret(secret).map_err(|_| {
+        "TG WS Proxy secret is invalid; Tele2Drive config was not published".to_string()
+    })?;
+    let publish_host = match host.trim().parse::<IpAddr>() {
+        Ok(ip) if ip.is_unspecified() => {
+            if ip.is_ipv6() {
+                "::1".to_string()
+            } else {
+                "127.0.0.1".to_string()
+            }
+        }
+        Ok(ip) if ip.is_loopback() => ip.to_string(),
+        _ => {
+            return Err(
+                "Tele2Drive requires TG WS Proxy on 127.0.0.1 or 0.0.0.0".to_string(),
+            )
+        }
+    };
+    Ok(format!(
+        "{}\n",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "host": publish_host,
+            "port": port,
+            "secret": secret,
+        }))
+        .unwrap_or_default()
+    ))
+}
+
+fn unique_tele2drive_backup_path(config_path: &Path) -> PathBuf {
+    for counter in 0_u32.. {
+        let file_name = if counter == 0 {
+            "config.json.zhub-backup".to_string()
+        } else {
+            format!("config.json.zhub-backup-{counter}")
+        };
+        let candidate = config_path.with_file_name(file_name);
+        if !path_entry_exists(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("backup counter is unbounded")
+}
+
+/// Explicitly replaces foreign Tele2Drive configs after backing them up.
+/// This is never called by ordinary sync: the user must choose replacement
+/// in the UI. Foreign files are preserved beside the originals with mode
+/// 0600 because they contain a proxy secret.
+pub fn replace_foreign_tele2drive_config(
+    config_root: &Path,
+    settings: &TgProxySettings,
+    listener_ok: bool,
+) -> ZhubResult<Tele2DriveStatus> {
+    if !settings.enabled || !settings.tele2drive_bridge {
+        return sync_tele2drive_config(config_root, settings, listener_ok);
+    }
+    let (foreign_path, config_path, marker_path) = tele2drive_paths(config_root);
+    if let Err(detail) =
+        tele2drive_publish_content(&settings.host, settings.port, &settings.secret)
+    {
+        return Ok(tele2drive_status("error", &config_path, false, detail));
+    }
+    if path_entry_exists(&marker_path) && !tele2drive_marker_is_file(&marker_path) {
+        return Ok(tele2drive_status(
+            "error",
+            &config_path,
+            false,
+            format!(
+                "Tele2Drive ownership marker path is not a regular file: {}",
+                marker_path.display()
+            ),
+        ));
+    }
+    if let Some(parent) = config_path.parent() {
+        if path_entry_exists(parent) && !parent.is_dir() {
+            return Ok(tele2drive_status(
+                "error",
+                &config_path,
+                false,
+                format!(
+                    "Tele2Drive config directory is not a directory: {}",
+                    parent.display()
+                ),
+            ));
+        }
+    }
+
+    let mut foreign_entries = Vec::new();
+    if path_entry_exists(&foreign_path) {
+        foreign_entries.push(foreign_path);
+    }
+    if path_entry_exists(&config_path) && !tele2drive_marker_is_file(&marker_path) {
+        foreign_entries.push(config_path.clone());
+    }
+    if foreign_entries.is_empty() {
+        return publish_tele2drive_config_internal(
+            config_root,
+            &settings.host,
+            settings.port,
+            &settings.secret,
+            listener_ok,
+        );
+    }
+
+    // Read and validate every foreign config before writing backups or
+    // removing anything, so a bad entry cannot cause a partial replacement.
+    let mut backups = Vec::new();
+    for path in foreign_entries {
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if !metadata.file_type().is_file() && !metadata.file_type().is_symlink() {
+            return Ok(tele2drive_status(
+                "error",
+                &config_path,
+                false,
+                format!(
+                    "Foreign Tele2Drive config is not a regular file: {}",
+                    path.display()
+                ),
+            ));
+        }
+        let bytes = std::fs::read(&path)?;
+        let backup_path = unique_tele2drive_backup_path(&path);
+        backups.push((path, backup_path, bytes));
+    }
+    for (_, backup_path, bytes) in &backups {
+        crate::platform::atomic_write_bytes(backup_path, bytes, true)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(backup_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    for (path, _, _) in &backups {
+        std::fs::remove_file(path)?;
+    }
+
+    let mut status = publish_tele2drive_config_internal(
+        config_root,
+        &settings.host,
+        settings.port,
+        &settings.secret,
+        listener_ok,
+    )?;
+    if status.state == "published" {
+        let backup_list = backups
+            .iter()
+            .map(|(_, backup_path, _)| backup_path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        status.detail =
+            format!("Foreign Tele2Drive config replaced; backup saved to {backup_list}");
+    }
+    Ok(status)
+}
+
 pub fn validate_custom_cf_domains(domains: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -189,7 +527,10 @@ pub fn validate_custom_cf_domains(domains: Vec<String>) -> Vec<String> {
 }
 
 pub fn build_proxy_links(host: &str, port: u16, secret: &str) -> (String, String) {
-    let display_host = if host == "0.0.0.0" || host == "::" || host.is_empty() {
+    let secret = validate_and_normalize_secret(secret).unwrap_or_else(|_| secret.to_string());
+    let display_host = if host == "::" {
+        "::1"
+    } else if host == "0.0.0.0" || host.is_empty() {
         "127.0.0.1"
     } else {
         host
@@ -199,14 +540,52 @@ pub fn build_proxy_links(host: &str, port: u16, secret: &str) -> (String, String
     (tg_link, tme_link)
 }
 
-/// Detects the primary local LAN IPv4 address via UDP route lookup (no packets sent).
+fn phone_address(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_private() && ip.octets() != [172, 29, 209, 1] // Never advertise zh-tun.
+}
+
+#[cfg(windows)]
+fn windows_lan_address() -> Option<std::net::Ipv4Addr> {
+    use windows_sys::Win32::{
+        NetworkManagement::IpHelper::*,
+        Networking::WinSock::{AF_INET, IpDadStatePreferred},
+    };
+    // SAFETY: IP Helper allocates NumEntries IPv4 rows. Copy the selected address
+    // before freeing the table. Never return a reference into the table.
+    unsafe {
+        let mut table = std::ptr::null_mut();
+        if GetUnicastIpAddressTable(AF_INET, &mut table) != 0 || table.is_null() {
+            return None;
+        }
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        let best = rows.iter().filter_map(|row| {
+            if row.SkipAsSource != 0 || row.DadState != IpDadStatePreferred { return None; }
+            let ip = std::net::Ipv4Addr::from(row.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes());
+            if !phone_address(ip) { return None; }
+            let mut adapter: MIB_IF_ROW2 = std::mem::zeroed();
+            adapter.InterfaceIndex = row.InterfaceIndex;
+            if GetIfEntry2(&mut adapter) != 0 || adapter.OperStatus != 1 { return None; }
+            let priority = match adapter.Type {
+                IF_TYPE_IEEE80211 => 0,
+                IF_TYPE_ETHERNET_CSMACD if adapter.InterfaceAndOperStatusFlags._bitfield & 1 != 0 => 1,
+                _ => return None,
+            };
+            Some((priority, ip))
+        }).min();
+        FreeMibTable(table.cast());
+        best.map(|(_, ip)| ip)
+    }
+}
+
 pub fn detect_lan_ipv4() -> Option<String> {
+    #[cfg(windows)]
+    if let Some(ip) = windows_lan_address() {
+        return Some(ip.to_string());
+    }
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("1.1.1.1:80").ok()?;
     match sock.local_addr().ok()?.ip() {
-        IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local() => {
-            Some(v4.to_string())
-        }
+        IpAddr::V4(ip) if phone_address(ip) => Some(ip.to_string()),
         _ => None,
     }
 }
@@ -716,6 +1095,35 @@ pub struct RawWebSocket {
     writer: Arc<AsyncMutex<WsWriter>>,
 }
 
+// RFC 6455 section 4.2.2. A status line alone does not establish a
+// WebSocket. A bogus upgrade must leave the other routes in contention.
+fn valid_upgrade(headers: &str, key: &str) -> bool {
+    let mut lines = headers.lines();
+    let mut status = lines.next().unwrap_or_default().split_ascii_whitespace();
+    if status.next() != Some("HTTP/1.1") || status.next() != Some("101") {
+        return false;
+    }
+    let digest = sha1::Sha1::new().chain_update(key)
+        .chain_update("258EAFA5-E914-47DA-95CA-C5AB0DC85B11").finalize();
+    let expected = base64::engine::general_purpose::STANDARD.encode(digest);
+    let (mut upgrade, mut connection, mut accepted) = (false, false, false);
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else { continue };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("upgrade") {
+            upgrade |= value.eq_ignore_ascii_case("websocket");
+        } else if name.eq_ignore_ascii_case("connection") {
+            connection |= value.split(',').any(|v| v.trim().eq_ignore_ascii_case("upgrade"));
+        } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
+            if accepted || value != expected {
+                return false;
+            }
+            accepted = true;
+        }
+    }
+    upgrade && connection && accepted
+}
+
 impl RawWebSocket {
     /// Connects to `connect_host:port` (using `sni_and_host` for TLS SNI and HTTP `Host` header),
     /// sends an HTTP/1.1 WebSocket Upgrade to `path` (`/apiws` or `/apiws_test`), and verifies HTTP 101.
@@ -726,6 +1134,11 @@ impl RawWebSocket {
         use_tls: bool,
         timeout: Duration,
     ) -> ZhubResult<Self> {
+        // Fault injection is compiled only into the Rust test harness.
+        #[cfg(test)]
+        if std::env::var_os("ZHUB_TEST_STALL_WS").is_some() {
+            return std::future::pending().await;
+        }
         let port: u16 = if use_tls { 443 } else { 80 };
         let addr_str = format!("{connect_host}:{port}");
 
@@ -800,17 +1213,10 @@ impl RawWebSocket {
         .await
         .map_err(|_| ZhubError::Network("WebSocket upgrade response timeout".to_string()))??;
 
-        let status_line = String::from_utf8_lossy(&resp_buf[..header_end])
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-
-        if !status_line.starts_with("HTTP/1.1 101") && !status_line.starts_with("HTTP/1.0 101") {
-            return Err(ZhubError::Network(format!(
-                "WebSocket upgrade rejected ({sni_and_host}): {status_line}"
-            )));
+        if header_end > MAX_HTTP_HEADER_BYTES
+            || !valid_upgrade(&String::from_utf8_lossy(&resp_buf[..header_end]), &ws_key)
+        {
+            return Err(ZhubError::Network(format!("Invalid WebSocket upgrade ({sni_and_host})")));
         }
 
         let leftover = resp_buf.split_off(header_end);
@@ -835,6 +1241,113 @@ impl RawWebSocket {
     fn into_parts(self) -> (WsReader, Arc<AsyncMutex<WsWriter>>) {
         (self.reader, self.writer)
     }
+}
+
+fn helper_candidates(exe_path: &Path, helper_name: &str) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(parent) = exe_path.parent() {
+        candidates.push(parent.join(helper_name));
+    }
+    // Cargo test binaries live under target/<profile>/build/<crate>/<hash>/out,
+    // while the helper is built into target/<profile>. Only trust that exact
+    // build-tree layout: a bare /usr/bin/tg-ws-proxy may be a foreign app.
+    for dir in exe_path.ancestors().skip(1) {
+        let profile = dir.file_name().and_then(|name| name.to_str());
+        if !matches!(profile, Some("debug" | "release")) {
+            continue;
+        }
+        let parent_is_target = dir
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            == Some("target");
+        let grandparent_is_target = dir
+            .parent()
+            .and_then(|parent| parent.parent())
+            .and_then(|grandparent| grandparent.file_name())
+            .and_then(|name| name.to_str())
+            == Some("target");
+        if parent_is_target || grandparent_is_target {
+            candidates.push(dir.join(helper_name));
+            break;
+        }
+    }
+    candidates
+}
+
+fn helper_binary_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = std::env::var_os("ZHUB_TG_WS_PROXY_BIN").map(PathBuf::from) {
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let helper_name = if cfg!(windows) {
+        "tg-ws-proxy.exe"
+    } else {
+        "tg-ws-proxy"
+    };
+    let exe = std::env::current_exe().ok()?;
+    helper_candidates(&exe, helper_name)
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+#[cfg(unix)]
+fn owner_uid_gid() -> Option<(u32, u32)> {
+    let uid = std::fs::read_to_string("/etc/zhub/owner-uid")
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()?;
+    if uid == 0 {
+        return None;
+    }
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    for line in passwd.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() >= 4 && fields[2].parse::<u32>().ok() == Some(uid) {
+            return fields[3].parse::<u32>().ok().map(|gid| (uid, gid));
+        }
+    }
+    Some((uid, uid))
+}
+
+async fn stop_running_proxy(
+    prev: RunningProxy,
+    stats: &Arc<TgProxyStats>,
+    helper_running: &Arc<AtomicBool>,
+) {
+    match prev {
+        RunningProxy::InProcess {
+            cancel,
+            accept_task,
+            ..
+        } => {
+            cancel.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(2), accept_task).await;
+        }
+        RunningProxy::Helper {
+            mut child,
+            stdin,
+            reader_task,
+            cancel,
+            ..
+        } => {
+            cancel.cancel();
+            drop(stdin);
+            if tokio::time::timeout(Duration::from_secs(2), child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            reader_task.abort();
+        }
+    }
+    stats.running.store(false, Ordering::Relaxed);
+    helper_running.store(false, Ordering::Relaxed);
 }
 
 #[derive(Default)]
@@ -862,15 +1375,36 @@ impl TgProxyStats {
     }
 }
 
-struct RunningProxy {
-    cancel: CancellationToken,
-    accept_task: JoinHandle<()>,
-    bound_addr: SocketAddr,
+enum RunningProxy {
+    InProcess {
+        cancel: CancellationToken,
+        accept_task: JoinHandle<()>,
+        bound_addr: SocketAddr,
+    },
+    Helper {
+        child: Child,
+        stdin: Option<ChildStdin>,
+        reader_task: JoinHandle<()>,
+        cancel: CancellationToken,
+        bound_addr: SocketAddr,
+    },
+}
+
+impl RunningProxy {
+    fn bound_addr(&self) -> SocketAddr {
+        match self {
+            Self::InProcess { bound_addr, .. } => *bound_addr,
+            Self::Helper { bound_addr, .. } => *bound_addr,
+        }
+    }
 }
 
 pub struct TgProxyRuntime {
     stats: Arc<TgProxyStats>,
     running: AsyncMutex<Option<RunningProxy>>,
+    tele2drive: StdRwLock<Tele2DriveStatus>,
+    helper_enabled: AtomicBool,
+    helper_running: Arc<AtomicBool>,
 }
 
 impl Default for TgProxyRuntime {
@@ -884,6 +1418,9 @@ impl TgProxyRuntime {
         Self {
             stats: Arc::new(TgProxyStats::default()),
             running: AsyncMutex::new(None),
+            tele2drive: StdRwLock::new(Tele2DriveStatus::default()),
+            helper_enabled: AtomicBool::new(false),
+            helper_running: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -891,10 +1428,31 @@ impl TgProxyRuntime {
         self.stats.running.load(Ordering::Relaxed)
     }
 
+    pub fn enable_helper_supervision(&self) {
+        self.helper_enabled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn helper_running(&self) -> bool {
+        self.helper_running.load(Ordering::Relaxed)
+    }
+
+    pub fn set_tele2drive_status(&self, status: Tele2DriveStatus) {
+        if let Ok(mut slot) = self.tele2drive.write() {
+            *slot = status;
+        }
+    }
+
+    pub fn tele2drive_status(&self) -> Tele2DriveStatus {
+        self.tele2drive
+            .read()
+            .map(|slot| slot.clone())
+            .unwrap_or_default()
+    }
+
     pub fn status(&self, settings: &TgProxySettings) -> TgProxyStatus {
         let (tg_link, tme_link) = build_proxy_links(&settings.host, settings.port, &settings.secret);
-        let lan_ip = detect_lan_ipv4();
         let lan_enabled = settings.host == "0.0.0.0" || settings.host == "::";
+        let lan_ip = if lan_enabled { detect_lan_ipv4() } else { None };
         let (lan_tg_link, lan_tme_link) = if lan_enabled {
             match lan_ip.as_deref() {
                 Some(ip) => {
@@ -906,8 +1464,14 @@ impl TgProxyRuntime {
         } else {
             (None, None)
         };
+        let mut tele2drive = self.tele2drive_status();
+        if tele2drive.state == "published" {
+            tele2drive.listener_ok =
+                tele2drive.listener_ok && self.helper_running.load(Ordering::Relaxed);
+        }
         TgProxyStatus {
             running: self.stats.running.load(Ordering::Relaxed),
+            helper_running: self.helper_running.load(Ordering::Relaxed),
             host: settings.host.clone(),
             port: settings.port,
             secret: settings.secret.clone(),
@@ -924,6 +1488,7 @@ impl TgProxyRuntime {
             bytes_up: self.stats.bytes_up.load(Ordering::Relaxed),
             bytes_down: self.stats.bytes_down.load(Ordering::Relaxed),
             last_error: self.stats.get_error(),
+            tele2drive,
             settings: settings.clone(),
         }
     }
@@ -941,14 +1506,34 @@ impl TgProxyRuntime {
         secret.copy_from_slice(&secret_vec);
 
         let mut guard = self.running.lock().await;
+        let bind_addr = SocketAddr::new(host.parse().expect("validated IP"), settings.port);
+        // Reserve a new port before cancelling the old accept loop. A failed
+        // settings edit must leave active Telegram connections untouched.
+        let reserved = if guard.as_ref().is_some_and(|prev| prev.bound_addr().port() != bind_addr.port()) {
+            Some(TcpListener::bind(bind_addr).await.map_err(|err| {
+                ZhubError::Network(format!("Failed to bind TG WS Proxy on {bind_addr}: {err}"))
+            })?)
+        } else {
+            None
+        };
         if let Some(prev) = guard.take() {
-            prev.cancel.cancel();
-            let _ = tokio::time::timeout(Duration::from_secs(2), prev.accept_task).await;
-            self.stats.running.store(false, Ordering::Relaxed);
+            stop_running_proxy(prev, &self.stats, &self.helper_running).await;
+        }
+        if self.helper_enabled.load(Ordering::Relaxed) {
+            if let Some(helper_path) = helper_binary_path() {
+                // The helper binds its own socket after the port preflight.
+                drop(reserved);
+                return self
+                    .start_helper_locked(&mut guard, settings, &host, &secret_hex, helper_path)
+                    .await;
+            }
         }
 
-        let bind_addr = format!("{host}:{}", settings.port);
-        let listener = match TcpListener::bind(&bind_addr).await {
+        let result = match reserved {
+            Some(listener) => Ok(listener),
+            None => TcpListener::bind(bind_addr).await,
+        };
+        let listener = match result {
             Ok(l) => l,
             Err(err) => {
                 let msg = format!("Failed to bind TG WS Proxy on {bind_addr}: {err}");
@@ -1010,7 +1595,7 @@ impl TgProxyRuntime {
             tracing::info!("TG WS Proxy stopped ({bound_addr})");
         });
 
-        *guard = Some(RunningProxy {
+        *guard = Some(RunningProxy::InProcess {
             cancel,
             accept_task,
             bound_addr,
@@ -1022,14 +1607,234 @@ impl TgProxyRuntime {
     pub async fn stop(&self) {
         let mut guard = self.running.lock().await;
         if let Some(prev) = guard.take() {
-            prev.cancel.cancel();
-            let _ = tokio::time::timeout(Duration::from_secs(2), prev.accept_task).await;
+            stop_running_proxy(prev, &self.stats, &self.helper_running).await;
+        } else {
+            self.stats.running.store(false, Ordering::Relaxed);
+            self.helper_running.store(false, Ordering::Relaxed);
         }
-        self.stats.running.store(false, Ordering::Relaxed);
     }
 
     pub async fn bound_addr(&self) -> Option<SocketAddr> {
-        self.running.lock().await.as_ref().map(|r| r.bound_addr)
+        self.running
+            .lock()
+            .await
+            .as_ref()
+            .map(|running| running.bound_addr())
+    }
+
+    async fn start_helper_locked(
+        &self,
+        guard: &mut Option<RunningProxy>,
+        settings: &TgProxySettings,
+        host: &str,
+        secret_hex: &str,
+        helper_path: PathBuf,
+    ) -> ZhubResult<SocketAddr> {
+        let mut helper_settings = settings.clone();
+        helper_settings.enabled = true;
+        helper_settings.host = host.to_string();
+        helper_settings.secret = secret_hex.to_string();
+
+        let mut command = Command::new(&helper_path);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .env_clear()
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            command.creation_flags(0x08000000);
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", &root).current_dir(root);
+            }
+        }
+        #[cfg(unix)]
+        {
+            command.env("PATH", "/usr/bin:/bin").current_dir("/");
+            if unsafe { libc::geteuid() == 0 } {
+                if let Some((uid, gid)) = owner_uid_gid() {
+                    unsafe {
+                        command.pre_exec(move || {
+                            if libc::setgroups(0, std::ptr::null()) != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            if libc::setgid(gid) != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            if libc::setuid(uid) != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            Ok(())
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                let msg = format!("Failed to start tg-ws-proxy helper: {err}");
+                self.stats.set_error(Some(msg.clone()));
+                self.stats.running.store(false, Ordering::Relaxed);
+                self.helper_running.store(false, Ordering::Relaxed);
+                return Err(ZhubError::Network(msg));
+            }
+        };
+        let mut stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let msg = "tg-ws-proxy helper stdin is unavailable".to_string();
+                self.stats.set_error(Some(msg.clone()));
+                return Err(ZhubError::Network(msg));
+            }
+        };
+        let payload = match serde_json::to_string(&helper_settings) {
+            Ok(payload) => payload,
+            Err(err) => {
+                drop(stdin);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = stdin.write_all(payload.as_bytes()).await {
+            drop(stdin);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let msg = format!("Failed to configure tg-ws-proxy helper: {err}");
+            self.stats.set_error(Some(msg.clone()));
+            return Err(ZhubError::Network(msg));
+        }
+        if let Err(err) = stdin.write_all(b"\n").await {
+            drop(stdin);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let msg = format!("Failed to configure tg-ws-proxy helper: {err}");
+            self.stats.set_error(Some(msg.clone()));
+            return Err(ZhubError::Network(msg));
+        }
+        if let Err(err) = stdin.flush().await {
+            drop(stdin);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let msg = format!("Failed to configure tg-ws-proxy helper: {err}");
+            self.stats.set_error(Some(msg.clone()));
+            return Err(ZhubError::Network(msg));
+        }
+
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                drop(stdin);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let msg = "tg-ws-proxy helper stdout is unavailable".to_string();
+                self.stats.set_error(Some(msg.clone()));
+                return Err(ZhubError::Network(msg));
+            }
+        };
+        let mut lines = BufReader::new(stdout).lines();
+        let ready = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await;
+        let ready_line = match ready {
+            Ok(Ok(Some(line))) => line,
+            _ => {
+                drop(stdin);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let msg = "tg-ws-proxy helper did not report readiness".to_string();
+                self.stats.set_error(Some(msg.clone()));
+                self.stats.running.store(false, Ordering::Relaxed);
+                self.helper_running.store(false, Ordering::Relaxed);
+                return Err(ZhubError::Network(msg));
+            }
+        };
+        let ready_value: serde_json::Value =
+            serde_json::from_str(&ready_line).unwrap_or(serde_json::Value::Null);
+        if ready_value.get("event").and_then(|value| value.as_str()) != Some("ready") {
+            let detail = ready_value
+                .get("detail")
+                .and_then(|value| value.as_str())
+                .unwrap_or("tg-ws-proxy helper failed to start")
+                .to_string();
+            drop(stdin);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            self.stats.set_error(Some(detail.clone()));
+            self.stats.running.store(false, Ordering::Relaxed);
+            self.helper_running.store(false, Ordering::Relaxed);
+            return Err(ZhubError::Network(detail));
+        }
+        let bound_addr = ready_value
+            .get("bound_addr")
+            .and_then(|value| value.as_str())
+            .and_then(|value| value.parse::<SocketAddr>().ok())
+            .unwrap_or_else(|| SocketAddr::new(host.parse().unwrap_or(IpAddr::from([127, 0, 0, 1])), settings.port));
+
+        self.stats.set_error(None);
+        self.stats.running.store(true, Ordering::Relaxed);
+        self.helper_running.store(true, Ordering::Relaxed);
+
+        let cancel = CancellationToken::new();
+        let reader_cancel = cancel.clone();
+        let stats = Arc::clone(&self.stats);
+        let helper_running = Arc::clone(&self.helper_running);
+        let reader_task = tokio::spawn(async move {
+            let mut lines = lines;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                if value.get("event").and_then(|event| event.as_str()) != Some("stats") {
+                    continue;
+                }
+                if let Some(active) = value.get("active_connections").and_then(|v| v.as_u64()) {
+                    stats.active_connections.store(active, Ordering::Relaxed);
+                }
+                if let Some(total) = value.get("total_connections").and_then(|v| v.as_u64()) {
+                    stats.total_connections.store(total, Ordering::Relaxed);
+                }
+                if let Some(ws) = value.get("ws_connections").and_then(|v| v.as_u64()) {
+                    stats.ws_connections.store(ws, Ordering::Relaxed);
+                }
+                if let Some(cf) = value.get("cf_connections").and_then(|v| v.as_u64()) {
+                    stats.cf_connections.store(cf, Ordering::Relaxed);
+                }
+                if let Some(tcp) = value.get("tcp_connections").and_then(|v| v.as_u64()) {
+                    stats.tcp_connections.store(tcp, Ordering::Relaxed);
+                }
+                if let Some(bytes_up) = value.get("bytes_up").and_then(|v| v.as_u64()) {
+                    stats.bytes_up.store(bytes_up, Ordering::Relaxed);
+                }
+                if let Some(bytes_down) = value.get("bytes_down").and_then(|v| v.as_u64()) {
+                    stats.bytes_down.store(bytes_down, Ordering::Relaxed);
+                }
+                if let Some(running) = value.get("running").and_then(|v| v.as_bool()) {
+                    stats.running.store(running, Ordering::Relaxed);
+                    helper_running.store(running, Ordering::Relaxed);
+                }
+                if let Some(error) = value.get("last_error") {
+                    stats.set_error(error.as_str().map(|value| value.to_string()));
+                }
+            }
+            if !reader_cancel.is_cancelled() {
+                stats.running.store(false, Ordering::Relaxed);
+                helper_running.store(false, Ordering::Relaxed);
+                stats.set_error(Some("tg-ws-proxy helper exited".to_string()));
+            }
+        });
+
+        *guard = Some(RunningProxy::Helper {
+            child,
+            stdin: Some(stdin),
+            reader_task,
+            cancel,
+            bound_addr,
+        });
+        Ok(bound_addr)
     }
 }
 
@@ -1055,76 +1860,78 @@ enum UpstreamRoute {
     DirectTcp(TcpStream),
 }
 
+// Drop the other futures as soon as one route works, including in-flight
+// DNS, TCP and TLS attempts. Never detach a connection task from the client.
+async fn first_available<T, F: std::future::Future<Output = Option<T>>>(routes: Vec<F>) -> Option<T> {
+    use futures_util::{stream::FuturesUnordered, StreamExt};
+    let mut pending = routes.into_iter().collect::<FuturesUnordered<_>>();
+    while let Some(result) = pending.next().await {
+        if result.is_some() {
+            return result;
+        }
+    }
+    None
+}
+
+async fn direct_ws(domain: &str, pinned: Option<&str>, path: &str) -> Option<RawWebSocket> {
+    let dial = |host, delay| async move {
+        tokio::time::sleep(delay).await;
+        RawWebSocket::connect(host, domain, path, true, UPSTREAM_CONNECT_TIMEOUT).await.ok()
+    };
+    if let Some(ip) = pinned {
+        first_available(vec![
+            dial(ip, Duration::ZERO),
+            dial(domain, Duration::from_millis(250)),
+        ]).await
+    } else {
+        dial(domain, Duration::ZERO).await
+    }
+}
+
 async fn connect_upstream_route(
     info: &HandshakeInfo,
     fallback_cfproxy: bool,
     cf_domains: &[String],
 ) -> Option<UpstreamRoute> {
-    let ws_path = if info.is_test_dc {
-        "/apiws_test"
-    } else {
-        "/apiws"
-    };
-
-    // 1. Primary: Direct TLS+WS to Telegram (pinned redirect IP for DC2/DC4 or domain:443)
-    let domains = ws_domains(info.dc_id, info.is_media);
-    let pinned_ip = if !info.is_test_dc {
-        dc_ws_redirect_ip(info.dc_id)
-    } else {
-        None
-    };
-
-    for domain in &domains {
-        let connect_host = pinned_ip.unwrap_or(domain.as_str());
-        if let Ok(ws) = RawWebSocket::connect(
-            connect_host,
-            domain,
-            ws_path,
-            true,
-            UPSTREAM_CONNECT_TIMEOUT,
-        )
-        .await
-        {
-            return Some(UpstreamRoute::DirectWs(ws));
+    use futures_util::{future::BoxFuture, FutureExt};
+    let path = if info.is_test_dc { "/apiws_test" } else { "/apiws" };
+    let pinned = if info.is_test_dc { None } else { dc_ws_redirect_ip(info.dc_id) };
+    let mut routes: Vec<BoxFuture<'_, Option<UpstreamRoute>>> = Vec::new();
+    for (i, domain) in ws_domains(info.dc_id, info.is_media).into_iter().enumerate() {
+        routes.push(async move {
+            tokio::time::sleep(Duration::from_millis(150 * i as u64)).await;
+            direct_ws(&domain, pinned, path).await.map(UpstreamRoute::DirectWs)
+        }.boxed());
+    }
+    if fallback_cfproxy {
+        let dc = if info.dc_id == 203 { 2 } else { info.dc_id };
+        let suffix = if info.is_media { "-1" } else { "" };
+        for (i, base) in cf_domains.iter().take(4).enumerate() {
+            let host = format!("kws{dc}{suffix}.{base}");
+            routes.push(async move {
+                tokio::time::sleep(Duration::from_millis(650 + i as u64 * 450)).await;
+                for tls in [true, false] {
+                    let attempt = RawWebSocket::connect(&host, &host, path, tls, CF_CONNECT_TIMEOUT);
+                    if let Ok(Ok(ws)) = tokio::time::timeout(CF_CONNECT_TIMEOUT, attempt).await {
+                        return Some(UpstreamRoute::CfWs(ws));
+                    }
+                }
+                None
+            }.boxed());
         }
     }
-
-    // 2. Fallback 1: Cloudflare Proxy WS (TLS 443, then plain port 80)
-    if fallback_cfproxy && !cf_domains.is_empty() {
-        let eff_dc = if info.dc_id == 203 { 2 } else { info.dc_id };
-        let sub_prefix = if info.is_media {
-            format!("kws{eff_dc}-1")
-        } else {
-            format!("kws{eff_dc}")
-        };
-
-        for cf_domain in cf_domains.iter().take(4) {
-            let cf_host = format!("{sub_prefix}.{cf_domain}");
-            if let Ok(ws) =
-                RawWebSocket::connect(&cf_host, &cf_host, ws_path, true, CF_CONNECT_TIMEOUT).await
-            {
-                return Some(UpstreamRoute::CfWs(ws));
-            }
-            if let Ok(ws) =
-                RawWebSocket::connect(&cf_host, &cf_host, ws_path, false, CF_CONNECT_TIMEOUT).await
-            {
-                return Some(UpstreamRoute::CfWs(ws));
-            }
+    // A test DC must never be redirected to a production TCP endpoint.
+    if !info.is_test_dc {
+        if let Some(ip) = dc_default_tcp_ip(info.dc_id) {
+            routes.push(async move {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                let tcp = TcpStream::connect((ip, 443)).await.ok()?;
+                let _ = tcp.set_nodelay(true);
+                Some(UpstreamRoute::DirectTcp(tcp))
+            }.boxed());
         }
     }
-
-    // 3. Fallback 2: Direct TCP MTProto relay to DC_DEFAULT_IPS[dc]:443
-    if let Some(ip) = dc_default_tcp_ip(info.dc_id) {
-        let addr = format!("{ip}:443");
-        if let Ok(Ok(stream)) =
-            tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(&addr)).await
-        {
-            let _ = stream.set_nodelay(true);
-            return Some(UpstreamRoute::DirectTcp(stream));
-        }
-    }
-
-    None
+    tokio::time::timeout(Duration::from_secs(8), first_available(routes)).await.ok().flatten()
 }
 
 async fn handle_client_connection(
@@ -1161,10 +1968,11 @@ async fn handle_client_connection(
     };
 
     let Some(route) = route else {
-        tracing::debug!("TG WS Proxy: all upstream routes failed for DC{}", info.dc_id);
+        stats.set_error(Some(format!("All Telegram routes failed for DC{}", info.dc_id)));
         return;
     };
 
+    stats.set_error(None);
     match route {
         UpstreamRoute::DirectWs(ws) => {
             stats.ws_connections.fetch_add(1, Ordering::Relaxed);
@@ -1322,13 +2130,14 @@ async fn relay_tcp(
 
 async fn probe_dc_ws(connect_ip: &str, domain: &str) -> (bool, Option<u32>, String) {
     let start = Instant::now();
-    match RawWebSocket::connect(connect_ip, domain, "/apiws", true, Duration::from_secs(5)).await {
-        Ok(ws) => {
+    match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, direct_ws(domain, Some(connect_ip), "/apiws")).await {
+        Ok(Some(ws)) => {
             let ms = elapsed_ms(start);
             ws.close().await;
             (true, Some(ms), format!("HTTP 101 WebSocket OK ({ms} ms)"))
         }
-        Err(err) => (false, None, err.to_string().chars().take(120).collect()),
+        Ok(None) => (false, None, format!("WebSocket upgrade failed via IP and DNS ({domain})")),
+        Err(_) => (false, None, format!("WebSocket timeout ({domain})")),
     }
 }
 
@@ -1364,9 +2173,9 @@ async fn probe_local_listener(host: &str, port: u16) -> bool {
     } else {
         host
     };
-    let addr = format!("{connect_host}:{port}");
+    let addr = (connect_host, port);
     matches!(
-        tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(&addr)).await,
+        tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(addr)).await,
         Ok(Ok(_))
     )
 }
@@ -1426,6 +2235,149 @@ mod tests {
         let mut out = rnd;
         out[56..64].copy_from_slice(&plain[56..64]);
         out
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Telegram endpoints"]
+    async fn live_telegram_roundtrip() {
+        crate::init_crypto_provider();
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let rt = TgProxyRuntime::new();
+        let secret = [0x33; 16];
+        let settings = TgProxySettings {
+            enabled: true, host: "127.0.0.1".into(), port,
+            secret: hex::encode(secret), fallback_cfproxy: false, custom_cf_domains: vec![], tele2drive_bridge: false,
+        };
+        let addr = rt.start(&settings).await.unwrap();
+        let mut failures = vec![];
+        for dc in 1..=5 {
+            let client = async {
+                let mut stream = TcpStream::connect(addr).await?;
+                let hs = build_client_handshake(&secret, PROTO_TAG_SECURE, dc);
+                stream.write_all(&hs).await?;
+                let info = try_handshake(&hs, &secret).unwrap();
+                let mut ctx = CryptoCtx::new(&info.dec_prekey_and_iv, &secret, &[0; 64]);
+                let mut nonce = [0;16];
+                rand::thread_rng().fill_bytes(&mut nonce);
+                // Public req_pq_multi. No account, login, or session data.
+                let mut frame = 40u32.to_le_bytes().to_vec();
+                frame.extend([0; 8]);
+                frame.extend((now_unix_secs() << 32).to_le_bytes());
+                frame.extend(20u32.to_le_bytes());
+                frame.extend(0xbe7e8ef1u32.to_le_bytes());
+                frame.extend(nonce);
+                ctx.clt_dec.apply_keystream(&mut frame);
+                stream.write_all(&frame).await?;
+                let mut reply = [0u8; 44];
+                stream.read_exact(&mut reply).await?;
+                ctx.clt_enc.apply_keystream(&mut reply);
+                Ok::<_,std::io::Error>(reply[24..28] == 0x05162463u32.to_le_bytes() && reply[28..44] == nonce)
+            };
+            let result = tokio::time::timeout(Duration::from_secs(9), client).await;
+            let status = rt.status(&settings);
+            eprintln!("DC{dc}: {result:?}, cumulative WS={} TCP={}", status.ws_connections, status.tcp_connections);
+            if !matches!(result, Ok(Ok(true))) { failures.push(dc); }
+        }
+        if std::env::var_os("ZHUB_TEST_STALL_WS").is_some() {
+            assert_eq!(rt.status(&settings).tcp_connections, 5);
+        }
+        rt.stop().await;
+        assert!(failures.is_empty(), "failed DCs {failures:?}");
+    }
+
+    #[tokio::test]
+    async fn stalled_primary_does_not_block_fallback() {
+        use futures_util::FutureExt;
+        let routes = vec![
+            std::future::pending::<Option<u8>>().boxed(),
+            std::future::ready(None).boxed(),
+            std::future::ready(Some(3)).boxed(),
+        ];
+        let result = tokio::time::timeout(Duration::from_millis(300), first_available(routes)).await;
+        assert_eq!(result.unwrap(), Some(3));
+        assert_eq!(first_available(vec![std::future::ready(None::<u8>)]).await, None);
+    }
+
+    #[test]
+    fn rejects_fake_websocket_success_before_selecting_a_route() {
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let ok = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+        assert!(valid_upgrade(ok, key));
+        for response in [
+            ok.replace("101", "1010"),
+            ok.replace("Upgrade: websocket", "Upgrade: h2c"),
+            ok.replace("keep-alive, Upgrade", "close"),
+            ok.replace("s3pPL", "xxxxx"),
+            "HTTP/1.1 101\r\n\r\n".into(),
+        ] {
+            assert!(!valid_upgrade(&response, key));
+        }
+    }
+
+    #[test]
+    fn proxy_settings_and_packet_boundaries() {
+        assert_eq!(validate_custom_cf_domains(vec![
+            "a.example, a.EXAMPLE; https://b.example/".into(),
+            "bad..example -bad.example bad-.example local 127.0.0.1:80".into()
+        ]), vec!["a.example", "b.example"]);
+        for host in ["", "host", "127.0.0.1:443"] { assert!(validate_bind_host(host).is_err()); }
+        for bad in ["", "dd", "not a secret"] { assert!(validate_and_normalize_secret(bad).is_err()); }
+        for n in [0, 1, 125, 126, 65535, 65536] {
+            let bytes = vec![45; n];
+            let overhead = if n < 126 { 2 } else if n < 65536 { 4 } else { 10 };
+            assert_eq!(encode_ws_frame(2, &bytes, false).len(), n + overhead);
+            assert_eq!(encode_ws_frame(2, &bytes, true).len(), n + overhead + 4);
+        }
+        for tag in [PROTO_TAG_INTERMEDIATE, PROTO_TAG_SECURE] {
+            let mut split = MsgSplitter::new(tag);
+            assert!(split.push(&(MAX_MTPROTO_PACKET_BYTES as u32).to_le_bytes()).is_err());
+        }
+        let mut split = MsgSplitter::new(PROTO_TAG_ABRIDGED);
+        assert!(split.push(&[127, 255, 255, 255]).is_err());
+    }
+
+    #[tokio::test]
+    async fn occupied_proxy_port_reports_failure_and_can_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let settings = TgProxySettings {
+            enabled: true, host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(),
+            secret: generate_secret_hex(), fallback_cfproxy: false, custom_cf_domains: vec![], tele2drive_bridge: false,
+        };
+        let rt = TgProxyRuntime::default();
+        assert!(rt.start(&settings).await.is_err());
+        assert!(rt.status(&settings).last_error.is_some() && !rt.is_running());
+        drop(listener);
+        rt.start(&settings).await.unwrap();
+        assert!(rt.status(&settings).last_error.is_none());
+        rt.stop().await;
+        rt.stop().await;
+        assert_eq!(probe_cf_fallback(&settings).await, (false, None, None));
+    }
+
+    #[test]
+    fn proxy_links_normalize_prefixed_secrets_and_ipv6() {
+        let raw = "aa".repeat(16);
+        let (tg, _) = build_proxy_links("::", 1443, &format!("dd{raw}"));
+        assert!(tg.ends_with(&format!("secret=dd{raw}")), "{tg}");
+        assert!(tg.contains("server=::1&"));
+    }
+
+    #[tokio::test]
+    async fn ipv6_listener_and_local_probe_match() {
+        let Ok(socket) = TcpListener::bind("[::1]:0").await else { return };
+        let port = socket.local_addr().unwrap().port();
+        assert!(probe_local_listener("::1", port).await);
+        drop(socket);
+        let rt = TgProxyRuntime::new();
+        let settings = TgProxySettings {
+            enabled: true, host: "::1".into(), port, secret: generate_secret_hex(),
+            fallback_cfproxy: false, custom_cf_domains: vec![], tele2drive_bridge: false,
+        };
+        let addr = rt.start(&settings).await.unwrap();
+        assert!(addr.is_ipv6());
+        rt.stop().await;
     }
 
     #[test]
@@ -1647,6 +2599,356 @@ mod tests {
         assert!(tme.starts_with("https://t.me/proxy?server=127.0.0.1&port=1443&secret=ddaaaa"));
     }
 
+    #[test]
+    fn ios_phone_link_uses_lan_and_preserves_dd_in_raw_secret() {
+        for address in ["172.29.209.1", "127.0.0.1", "0.0.0.0", "203.0.113.1"] {
+            assert!(!phone_address(address.parse().unwrap()));
+        }
+        assert!(phone_address("192.168.1.8".parse().unwrap()));
+        let secret = format!("dd{}", "1".repeat(30));
+        let (_, url) = build_proxy_links("192.168.1.8", 1443, &secret);
+        assert_eq!(url, format!("https://t.me/proxy?server=192.168.1.8&port=1443&secret=dd{secret}"));
+    }
+
+    #[test]
+    fn tele2drive_helper_lookup_never_falls_back_to_foreign_system_binary() {
+        let test_exe = Path::new(
+            "/home/user/zhub/target/debug/build/zhub-core/hash/out/zhub_core-test",
+        );
+        let candidates = helper_candidates(test_exe, "tg-ws-proxy");
+        assert!(candidates.contains(&PathBuf::from(
+            "/home/user/zhub/target/debug/tg-ws-proxy"
+        )));
+        assert!(!candidates.contains(&PathBuf::from("/usr/bin/tg-ws-proxy")));
+        assert!(!candidates.contains(&PathBuf::from("/usr/local/bin/tg-ws-proxy")));
+
+        let daemon_exe = Path::new("/usr/local/bin/zhub-daemon");
+        assert_eq!(
+            helper_candidates(daemon_exe, "tg-ws-proxy"),
+            vec![PathBuf::from("/usr/local/bin/tg-ws-proxy")]
+        );
+    }
+
+    #[test]
+    fn tele2drive_publish_writes_private_config_and_status_hides_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "a".repeat(32);
+        let status = publish_tele2drive_config(
+            dir.path(),
+            "0.0.0.0",
+            1443,
+            &format!("dd{secret}"),
+        )
+        .unwrap();
+
+        assert_eq!(status.state, "published");
+        assert!(Path::new(&status.config_path).ends_with("tg-ws-proxy/config.json"));
+        let config_path = dir.path().join("tg-ws-proxy/config.json");
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(config["host"], "127.0.0.1");
+        assert_eq!(config["port"], 1443);
+        assert_eq!(config["secret"], secret);
+        assert!(dir.path().join("tg-ws-proxy/.zhub-owned").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(!serde_json::to_string(&status).unwrap().contains(&secret));
+    }
+
+    #[test]
+    fn tele2drive_foreign_config_conflicts_without_overwrite() {
+        for name in ["TgWsProxy", "tg-ws-proxy"] {
+            let dir = tempfile::tempdir().unwrap();
+            let foreign_dir = dir.path().join(name);
+            std::fs::create_dir_all(&foreign_dir).unwrap();
+            let foreign = foreign_dir.join("config.json");
+            std::fs::write(
+                &foreign,
+                format!(
+                    "{{\"host\":\"127.0.0.1\",\"port\":1444,\"secret\":\"{}\"}}\n",
+                    "b".repeat(32)
+                ),
+            )
+            .unwrap();
+
+            let status =
+                publish_tele2drive_config(dir.path(), "127.0.0.1", 1443, &"a".repeat(32))
+                    .unwrap();
+
+            assert_eq!(status.state, "conflict");
+            assert!(std::fs::read_to_string(&foreign).unwrap().contains("1444"));
+            if name == "TgWsProxy" {
+                assert!(!dir.path().join("tg-ws-proxy/config.json").exists());
+            }
+        }
+    }
+
+    fn tele2drive_backups(dir: &Path) -> Vec<PathBuf> {
+        let mut backups: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|file_name| file_name.to_str())
+                    .map(|file_name| file_name.starts_with("config.json.zhub-backup"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        backups.sort();
+        backups
+    }
+
+    #[test]
+    fn tele2drive_replace_backs_up_foreign_config_and_publishes_owned() {
+        for name in ["TgWsProxy", "tg-ws-proxy"] {
+            let dir = tempfile::tempdir().unwrap();
+            let foreign_dir = dir.path().join(name);
+            std::fs::create_dir_all(&foreign_dir).unwrap();
+            let foreign = foreign_dir.join("config.json");
+            let foreign_content = format!(
+                "{{\"host\":\"127.0.0.1\",\"port\":1444,\"secret\":\"{}\"}}\n",
+                "b".repeat(32)
+            );
+            std::fs::write(&foreign, &foreign_content).unwrap();
+            let settings = TgProxySettings {
+                enabled: true,
+                host: "0.0.0.0".to_string(),
+                port: 1443,
+                secret: "a".repeat(32),
+                tele2drive_bridge: true,
+                ..Default::default()
+            };
+
+            let status =
+                replace_foreign_tele2drive_config(dir.path(), &settings, true).unwrap();
+
+            assert_eq!(status.state, "published");
+            assert!(status.listener_ok);
+            assert!(Path::new(&status.config_path).ends_with("tg-ws-proxy/config.json"));
+            assert!(!foreign.exists() || name == "tg-ws-proxy");
+            let backups = tele2drive_backups(&foreign_dir);
+            assert_eq!(backups.len(), 1);
+            assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), foreign_content);
+            assert!(status.detail.contains(&backups[0].display().to_string()));
+            assert!(!status.detail.contains(&"a".repeat(32)));
+            assert!(!status.detail.contains(&"b".repeat(32)));
+
+            let owned = dir.path().join("tg-ws-proxy/config.json");
+            let config: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&owned).unwrap()).unwrap();
+            assert_eq!(config["host"], "127.0.0.1");
+            assert_eq!(config["port"], 1443);
+            assert_eq!(config["secret"], "a".repeat(32));
+            assert!(dir.path().join("tg-ws-proxy/.zhub-owned").is_file());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&owned).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+                assert_eq!(
+                    std::fs::metadata(&backups[0]).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+
+            let mut disabled = settings.clone();
+            disabled.tele2drive_bridge = false;
+            let status = sync_tele2drive_config(dir.path(), &disabled, false).unwrap();
+            assert_eq!(status.state, "off");
+            assert!(!owned.exists());
+            assert!(backups[0].exists());
+        }
+    }
+
+    #[test]
+    fn tele2drive_replace_backs_up_both_foreign_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        let foreign_a_dir = dir.path().join("TgWsProxy");
+        let foreign_b_dir = dir.path().join("tg-ws-proxy");
+        std::fs::create_dir_all(&foreign_a_dir).unwrap();
+        std::fs::create_dir_all(&foreign_b_dir).unwrap();
+        let foreign_a = foreign_a_dir.join("config.json");
+        let foreign_b = foreign_b_dir.join("config.json");
+        let content_a = format!(
+            "{{\"host\":\"127.0.0.1\",\"port\":1444,\"secret\":\"{}\"}}\n",
+            "b".repeat(32)
+        );
+        let content_b = format!(
+            "{{\"host\":\"127.0.0.1\",\"port\":1445,\"secret\":\"{}\"}}\n",
+            "c".repeat(32)
+        );
+        std::fs::write(&foreign_a, &content_a).unwrap();
+        std::fs::write(&foreign_b, &content_b).unwrap();
+        let settings = TgProxySettings {
+            enabled: true,
+            host: "127.0.0.1".to_string(),
+            port: 1443,
+            secret: "a".repeat(32),
+            tele2drive_bridge: true,
+            ..Default::default()
+        };
+
+        let status = replace_foreign_tele2drive_config(dir.path(), &settings, true).unwrap();
+
+        assert_eq!(status.state, "published");
+        assert!(!foreign_a.exists());
+        let backups_a = tele2drive_backups(&foreign_a_dir);
+        let backups_b = tele2drive_backups(&foreign_b_dir);
+        assert_eq!(backups_a.len(), 1);
+        assert_eq!(backups_b.len(), 1);
+        assert_eq!(std::fs::read_to_string(&backups_a[0]).unwrap(), content_a);
+        assert_eq!(std::fs::read_to_string(&backups_b[0]).unwrap(), content_b);
+        assert!(status.detail.contains(&backups_a[0].display().to_string()));
+        assert!(status.detail.contains(&backups_b[0].display().to_string()));
+        for secret in ["a".repeat(32), "b".repeat(32), "c".repeat(32)] {
+            assert!(!status.detail.contains(&secret));
+        }
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&foreign_b).unwrap()).unwrap();
+        assert_eq!(config["port"], 1443);
+        assert_eq!(config["secret"], "a".repeat(32));
+        assert!(foreign_b_dir.join(".zhub-owned").is_file());
+    }
+
+    #[test]
+    fn tele2drive_replace_never_touches_foreign_config_when_not_ready() {
+        for case in ["disabled", "bridge_off", "invalid_port", "invalid_secret"] {
+            let dir = tempfile::tempdir().unwrap();
+            let foreign_dir = dir.path().join("TgWsProxy");
+            std::fs::create_dir_all(&foreign_dir).unwrap();
+            let foreign = foreign_dir.join("config.json");
+            let foreign_content = format!(
+                "{{\"host\":\"127.0.0.1\",\"port\":1444,\"secret\":\"{}\"}}\n",
+                "b".repeat(32)
+            );
+            std::fs::write(&foreign, &foreign_content).unwrap();
+            let mut settings = TgProxySettings {
+                enabled: true,
+                host: "127.0.0.1".to_string(),
+                port: 1443,
+                secret: "a".repeat(32),
+                tele2drive_bridge: true,
+                ..Default::default()
+            };
+            match case {
+                "disabled" => settings.enabled = false,
+                "bridge_off" => settings.tele2drive_bridge = false,
+                "invalid_port" => settings.port = 0,
+                "invalid_secret" => settings.secret = "not-a-secret".to_string(),
+                _ => unreachable!(),
+            }
+
+            let status =
+                replace_foreign_tele2drive_config(dir.path(), &settings, true).unwrap();
+
+            assert!(
+                matches!(status.state.as_str(), "conflict" | "error"),
+                "{case}: {status:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&foreign).unwrap(), foreign_content);
+            assert!(!dir.path().join("tg-ws-proxy/config.json").exists());
+            assert!(tele2drive_backups(&foreign_dir).is_empty());
+        }
+    }
+
+    #[test]
+    fn tele2drive_sync_updates_secret_and_removes_only_owned_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = TgProxySettings {
+            enabled: true,
+            host: "127.0.0.1".to_string(),
+            port: 1443,
+            secret: "a".repeat(32),
+            tele2drive_bridge: true,
+            ..Default::default()
+        };
+        let config_path = dir.path().join("tg-ws-proxy/config.json");
+        let marker_path = dir.path().join("tg-ws-proxy/.zhub-owned");
+
+        let status = sync_tele2drive_config(dir.path(), &settings, true).unwrap();
+        assert_eq!(status.state, "published");
+        assert!(status.listener_ok);
+
+        settings.secret = "c".repeat(32);
+        let status = sync_tele2drive_config(dir.path(), &settings, true).unwrap();
+        assert_eq!(status.state, "published");
+        assert!(std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains(&"c".repeat(32)));
+        assert!(!serde_json::to_string(&status)
+            .unwrap()
+            .contains(&settings.secret));
+
+        settings.enabled = false;
+        let status = sync_tele2drive_config(dir.path(), &settings, false).unwrap();
+        assert_eq!(status.state, "off");
+        assert!(!config_path.exists());
+        assert!(!marker_path.exists());
+
+        std::fs::write(&config_path, "foreign\n").unwrap();
+        settings.enabled = true;
+        settings.tele2drive_bridge = false;
+        let status = sync_tele2drive_config(dir.path(), &settings, true).unwrap();
+        assert_eq!(status.state, "conflict");
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), "foreign\n");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a built tg-ws-proxy helper"]
+    async fn packaged_helper_rebinds_and_preserves_a_busy_port() {
+        let rt = TgProxyRuntime::new();
+        rt.enable_helper_supervision();
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut settings = TgProxySettings {
+            enabled: true, host: "127.0.0.1".into(), port: first.local_addr().unwrap().port(),
+            secret: generate_secret_hex(), tele2drive_bridge: true, ..Default::default()
+        };
+        drop(first);
+        let original = rt.start(&settings).await.unwrap();
+        assert!(rt.helper_running());
+        settings.port = second.local_addr().unwrap().port();
+        assert!(rt.start(&settings).await.is_err());
+        assert_eq!(rt.bound_addr().await, Some(original));
+        assert!(TcpStream::connect(original).await.is_ok());
+        drop(second);
+        let updated = rt.start(&settings).await.unwrap();
+        assert!(rt.helper_running());
+        assert_eq!(updated.port(), settings.port);
+        assert!(TcpStream::connect(updated).await.is_ok());
+        rt.stop().await;
+        assert!(!rt.helper_running());
+        assert!(TcpListener::bind(updated).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn tele2drive_helper_binds_loopback_by_default() {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let rt = TgProxyRuntime::new();
+        let settings = TgProxySettings {
+            enabled: true,
+            host: "127.0.0.1".to_string(),
+            port,
+            secret: generate_secret_hex(),
+            tele2drive_bridge: true,
+            ..Default::default()
+        };
+        let bound = rt.start(&settings).await.expect("start tg proxy");
+        assert!(bound.ip().is_loopback());
+        rt.stop().await;
+    }
+
     #[tokio::test]
     async fn local_proxy_start_stop_and_loopback_status() {
         // Reserve an ephemeral free port, drop listener, then bind TgProxyRuntime on it
@@ -1662,6 +2964,7 @@ mod tests {
             secret: generate_secret_hex(),
             fallback_cfproxy: true,
             custom_cf_domains: Vec::new(),
+            tele2drive_bridge: true,
         };
 
         let bound = rt.start(&settings).await.expect("start local proxy");

@@ -2,14 +2,14 @@
 
 # Build ZHub
 
-For a ready-to-use download, see [release 1.0](https://github.com/othoryel/zhub/releases/tag/v1.0). To work on the code, install Git, stable Rust with Cargo and Node.js with npm. Run the remaining commands from the repository root.
+For a ready-to-use download, see [release 1.0](https://github.com/othoryel/zhub/releases). To work on the code, install Git, stable Rust with Cargo and Node.js with npm. Run the remaining commands from the repository root.
 
 ```bash
 git clone https://github.com/othoryel/zhub.git
 cd zhub
 ```
 
-For the 1.0 build with the 16 MiB subscription limit, use the [updated source ZIP](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-source.zip) or the `main` branch. The `v1.0` tag and GitHub’s automatic archives contain the original build with the 2 MiB limit.
+Use the ZHub 1.1 source archive distributed with this build.
 
 ## Windows x64
 

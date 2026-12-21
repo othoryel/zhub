@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Clock, Search, X } from 'lucide-react';
+import { Clock, Search, Undo2, X } from 'lucide-react';
 import { StabilityChart } from '../components/StabilityChart';
 import {
   formatHistoryDetail,
@@ -38,6 +38,8 @@ function formatClockTime(tsSec: number, lang: ResolvedLang): string {
 export function HistoryPage() {
   const state = useZhubStore((s) => s.state);
   const lang = useZhubStore((s) => s.lang);
+  const rollbackSiteFix = useZhubStore((s) => s.rollbackSiteFix);
+  const [rollingBack, setRollingBack] = useState<string | null>(null);
 
   const [filter, setFilter] = useState<HistoryFilter>('all');
   const [search, setSearch] = useState('');
@@ -59,7 +61,9 @@ export function HistoryPage() {
           eventLabel.toLowerCase().includes(q) ||
           detailText.toLowerCase().includes(q) ||
           entry.event.toLowerCase().includes(q) ||
-          entry.detail.toLowerCase().includes(q)
+          entry.detail.toLowerCase().includes(q) ||
+          (entry.domain ?? '').toLowerCase().includes(q) ||
+          (entry.route ?? '').toLowerCase().includes(q)
         );
       });
   }, [state, lang, filter, search]);
@@ -184,6 +188,12 @@ export function HistoryPage() {
                 </div>
 
                 <div className="flex items-center gap-2 text-[12px] font-mono tabular-nums shrink-0 pl-5 sm:pl-0">
+                  {entry.event === 'auto_fix' && entry.watch_id && state.site_fix_decisions.some((d) => d.watch_id === entry.watch_id) && (
+                    <button type="button" className="btn-secondary !min-h-[28px] !px-2.5 !text-[12px]" disabled={rollingBack === entry.watch_id} onClick={() => { const id = entry.watch_id!; setRollingBack(id); void rollbackSiteFix(id).finally(() => setRollingBack(null)); }}>
+                      <Undo2 className="w-3.5 h-3.5" strokeWidth={1.6} />
+                      <span>{rollingBack === entry.watch_id ? (lang === 'ru' ? 'Откатываю…' : 'Rolling back…') : (lang === 'ru' ? 'Откатить' : 'Roll back')}</span>
+                    </button>
+                  )}
                   <span className="text-[var(--text-tertiary)]">
                     {formatClockTime(entry.ts, lang)}
                   </span>

@@ -811,7 +811,7 @@ pub async fn download_flowseal_ipset(paths: &AppPaths) -> ZhubResult<u32> {
     paths.ensure_dirs()?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent("zhub/1.0")
+        .user_agent("zhub/1.1")
         .build()
         .map_err(|e| ZhubError::Network(format!("HTTP client error: {e}")))?;
 

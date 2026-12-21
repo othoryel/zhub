@@ -1,5 +1,7 @@
+pub mod classic;
 pub mod catalog;
 mod combined;
+mod live_routes;
 pub mod engine;
 pub mod error;
 pub mod game_fixes;
@@ -9,6 +11,7 @@ pub mod manager;
 mod direct_relay;
 pub mod platform;
 pub mod probe;
+pub mod tele2drive;
 pub mod tg_proxy;
 pub mod theme;
 pub mod types;

@@ -1,12 +1,10 @@
 [Русский](README.md) · **English**
 
-# ZapretHub 1.0
+# ZHub 1.1 · Windows + Linux
 
 ZapretHub (ZHub) runs Zapret 2 and a VPN on Windows and Arch Linux. Choose a route for each app, then start either service or both with one click.
 
-**Download  [Windows x64](https://github.com/othoryel/zhub/releases/download/v1.0/ZHub-1.0-Setup-x64.exe) · [Arch Linux](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-arch-linux.sh)**
-
-[Windows Portable (ZIP)](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-windows-x64-portable.zip) · [SHA-256](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt) · [1.0 source](https://github.com/othoryel/zhub/releases/download/v1.0/zhub-1.0-source.zip)
+Local build for Windows x64 and Linux x86_64. Use the included release files and the accompanying `SHA256SUMS.txt`.
 
 ![ZHub routes Firefox through the VPN, Discord through Zapret and Steam directly.](docs/zhub-banner.en.svg)
 
@@ -14,39 +12,38 @@ ZapretHub (ZHub) runs Zapret 2 and a VPN on Windows and Arch Linux. Choose a rou
 
 ## Install
 
-**Already on 1.0?** Download the updated build manually to import VPN subscriptions up to 16 MiB. The version number is still 1.0.
+Back up settings before updating. An update can interrupt active connections. If a combined VPN session fails, ZHub tries to restore Zapret alone. Traffic can then leave without VPN protection.
 
-**Windows 10/11 x64.** The installer is unsigned. [Verify its hash](#sha256) before running it.
+**Windows 10/11 x64.** [Verify the checksum](#sha256) and run the unsigned `ZHub-Setup-x64.exe`. Setup closes the installed copy. Launch, desktop shortcut and sign-in startup are independent finish options. For Portable, extract all four executables together and run `zhub.exe`.
 
-- **Installer (EXE)** adds ZHub to the Start menu and downloads WebView2 from Microsoft if needed. The optional desktop shortcut restores ZHub from the tray.
-- **Portable ZIP** runs without installation. Extract the entire archive and open `zhub.exe`.
-
-Run ZHub as administrator to start Zapret or the VPN.
-
-**Arch Linux x86_64.** Open a terminal in your downloads folder and run the script as your regular user.
+**Linux x86_64.** Extract `ZHub-Linux-x86_64.tar.gz`, enter the `ZHub` directory and run as a regular user.
 
 ```bash
-bash zhub-1.0-arch-linux.sh
+bash scripts/install-linux.sh
 ```
 
-The installer builds ZHub locally and asks for `sudo` to install dependencies and set up the service. Run `zhub` to open the app. Updating restarts the service and may briefly interrupt your connection.
+The archive includes the UI and all three binaries. The installer uses sudo to install dependencies and the systemd service. Desktop startup supports XDG, Hyprland/Ryoku, Sway, niri and systemd user sessions. Repository installs may prompt for authorization. If AmneziaWG requires an AUR build, review the terminal prompt and refresh versions afterwards.
+
+## Merged features
+
+Home shows the boot report and network recovery. Services includes a watchlist and Site Doctor for DNS, TCP, TLS and HTTP. Automatic fixes try Zapret before routing a specific domain through a compatible VPN. History supports search and rollback. Process rules precede domain and IP routes. Apply pending DNS and domain changes in Apps. VPN subscriptions show expiry, quota and refresh errors when available. Telegram uses a separate helper and a user profile config with mode 0600 on Linux. Keep proxy links and settings private.
 
 <a id="sha256"></a>
 <details>
 <summary>Verify a download with SHA-256</summary>
 
-Compare the hash of your download with the entry for that filename in [SHA256SUMS.txt](https://github.com/othoryel/zhub/releases/download/v1.0/SHA256SUMS.txt). If they differ, don't run the file.
+Compare the result with the matching entry in the supplied `SHA256SUMS.txt`.
 
 **Windows PowerShell**
 
 ```powershell
-Get-FileHash .\ZHub-1.0-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\ZHub-Setup-x64.exe -Algorithm SHA256
 ```
 
 **Arch Linux**
 
 ```bash
-sha256sum zhub-1.0-arch-linux.sh
+sha256sum ZHub-Linux-x86_64.tar.gz
 ```
 
 </details>
@@ -88,6 +85,8 @@ The dashboard shows session time and total tunnel traffic. These screenshots use
 
 Start TG WS Proxy on the **Telegram** page and click **Open in Telegram**. To use a phone on the same trusted network, choose **PC + phone on Wi-Fi**. Open the phone link in Telegram and leave the computer on. Keep the link private. It contains the proxy secret.
 
+On iPhone, open the `https://t.me/proxy?...` link in Telegram and confirm the connection. Allow Telegram to access the local network in iOS Settings. For manual setup, choose MTProto and enter the PC’s LAN IPv4 address, port and full secret including `dd`. Do not use `127.0.0.1` or the tunnel address `172.29.209.1`.
+
 </details>
 
 <details>
@@ -95,8 +94,8 @@ Start TG WS Proxy on the **Telegram** page and click **Open in Telegram**. To us
 
 Open **Settings → Backup → Create**, choose a password and download the `.zhub` file. You'll need both the file and the password to restore it. Restoring replaces your current settings and rules.
 
-The earlier Python app used a different version sequence. If you're running 2.0, [download ZHub 1.0 manually](https://github.com/othoryel/zhub/releases/tag/v1.0).
+The earlier Python app used a different version sequence. If you're running 2.0, [download ZHub 1.1 manually](https://github.com/othoryel/zhub/releases).
 
 </details>
 
-[Report a bug](https://github.com/othoryel/zhub/issues/new/choose) · [Release 1.0](https://github.com/othoryel/zhub/releases/tag/v1.0) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+[Report a bug](https://github.com/othoryel/zhub/issues/new/choose) · [Releases](https://github.com/othoryel/zhub/releases) · [Third-party notices](THIRD_PARTY_NOTICES.md)

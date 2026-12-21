@@ -103,6 +103,39 @@ export interface AppRouteRule {
   route: 'vpn' | 'direct' | string;
 }
 
+export interface DomainRouteRule {
+  domain_suffix: string;
+  route: 'zapret' | 'vpn' | 'direct' | string;
+  source: string;
+}
+
+export interface WatchEntry {
+  id: string;
+  label: string;
+  url: string;
+  catalog_id: string | null;
+  pinned_route: 'zapret' | 'vpn' | 'direct' | string | null;
+  excluded: boolean;
+}
+
+export interface SiteFixDecision {
+  watch_id: string;
+  domain: string;
+  route: string | null;
+  source: string;
+  reason: string;
+  status: string;
+  consecutive_failures: number;
+  decided_at: number | null;
+  last_checked_at: number | null;
+  next_recheck_at: number | null;
+  cooldown_until: number | null;
+  strategy_id: string | null;
+  profile_id: string | null;
+  manual_pin: boolean;
+  retry_count: number;
+}
+
 export interface InstalledApp {
   name: string;
   process: string;
@@ -117,6 +150,51 @@ export interface HistoryEntry {
   event: string;
   detail: string;
   ok: boolean;
+  watch_id?: string | null;
+  domain?: string | null;
+  route?: string | null;
+}
+
+export interface SubscriptionMeta {
+  subscription_id: string;
+  upload: number | null;
+  download: number | null;
+  total: number | null;
+  expire: number | null;
+  updated_at: number;
+  next_refresh_at: number | null;
+  retry_count: number;
+  last_error: string;
+}
+
+export interface SiteDoctorReport {
+  service_name?: string | null;
+  related?: ProbeResult[];
+  url: string;
+  domain: string;
+  verdict: string;
+  failure_stage: string;
+  suggested_route: string;
+  suggested_domains: string[];
+  items: DiagnosticItem[];
+  probe: ProbeResult | null;
+  control_ok: boolean;
+  checked_at: number;
+  detail: string;
+}
+
+export interface BootReport {
+  boot_id: string;
+  zapret_raised: boolean;
+  strategy: string;
+  tg_proxy_ok: boolean;
+  auto_fixes: number;
+  detail: string;
+  created_at: number;
+  mode: string;
+  monitored_ok: number;
+  monitored_total: number;
+  vpn_domains: string[];
 }
 
 export interface StabilitySample {
@@ -281,6 +359,11 @@ export interface SettingsPatch {
   notifications?: boolean;
   simple_mode?: boolean;
   autostart?: boolean;
+  zapret_on_boot?: boolean;
+  startup_vpn_profile?: string;
+  site_hosts?: Record<string, string[]>;
+  auto_fix_sites?: boolean;
+  watchlist?: WatchEntry[];
   start_minimized?: boolean;
   close_to_tray?: boolean;
   minimize_to_tray?: boolean;
@@ -424,6 +507,14 @@ export interface TgProxySettings {
   secret: string;
   fallback_cfproxy: boolean;
   custom_cf_domains: string[];
+  tele2drive_bridge: boolean;
+}
+
+export interface Tele2DriveStatus {
+  state: 'published' | 'conflict' | 'off' | 'error' | string;
+  config_path: string;
+  listener_ok: boolean;
+  detail: string;
 }
 
 export interface TgProxySettingsPatch {
@@ -433,10 +524,12 @@ export interface TgProxySettingsPatch {
   secret?: string;
   fallback_cfproxy?: boolean;
   custom_cf_domains?: string[];
+  tele2drive_bridge?: boolean;
 }
 
 export interface TgProxyStatus {
   running: boolean;
+  helper_running?: boolean;
   host: string;
   port: number;
   secret: string;
@@ -453,6 +546,7 @@ export interface TgProxyStatus {
   bytes_up: number;
   bytes_down: number;
   last_error: string | null;
+  tele2drive?: Tele2DriveStatus;
   settings: TgProxySettings;
 }
 
@@ -469,6 +563,13 @@ export interface TgProxyTestReport {
   cf_domain: string | null;
   local_listening: boolean;
   tested_at: number;
+}
+
+export interface AutostartReport {
+  environment: string;
+  xdg_entry: boolean;
+  session_entry: string | null;
+  detail: string;
 }
 
 export interface AppState {
@@ -488,7 +589,15 @@ export interface AppState {
   notifications: boolean;
   simple_mode: boolean;
   autostart: boolean;
+  zapret_on_boot: boolean;
+  startup_vpn_profile: string;
+  site_hosts: Record<string, string[]>;
+  auto_fix_sites: boolean;
+  boot_suppression?: { boot_id: string; manual_off: boolean } | null;
+  boot_report?: BootReport | null;
+  subscriptions?: Record<string, SubscriptionMeta>;
   start_minimized: boolean;
+  autostart_report: AutostartReport;
   close_to_tray: boolean;
   minimize_to_tray: boolean;
   next_check_at: number | null;
@@ -499,6 +608,8 @@ export interface AppState {
   favorite_services: string[];
   favorite_strategies: string[];
   custom_domains: string[];
+  watchlist: WatchEntry[];
+  site_fix_decisions: SiteFixDecision[];
   results: Record<string, ProbeResult[]>;
   ratings: Record<string, StrategyRating>;
   scan: ScanProgress;
@@ -507,6 +618,7 @@ export interface AppState {
   rules: AppRouteRule[];
   default_route: 'vpn' | 'direct' | string;
   combined_rules: AppRouteRule[];
+  domain_rules: DomainRouteRule[];
   combined_default_route: 'zapret' | 'vpn' | 'direct';
   last_mode?: string;
   combined_profile: string | null;

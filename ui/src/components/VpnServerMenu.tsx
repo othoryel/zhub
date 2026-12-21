@@ -1,3 +1,4 @@
+import { IpFlag } from '../components/IpFlag';
 import { useState } from 'react';
 import { Activity, Check, ChevronRight, Loader2 } from 'lucide-react';
 import { create } from 'zustand';
@@ -79,7 +80,7 @@ export function VpnServerMenu({ profiles, selected, choose }: {
             className="w-full flex items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-[var(--bg-hover)] aria-pressed:bg-[var(--accent-soft)]">
             <span className="min-w-0 flex-1">
               <span className="block truncate text-[13px] font-medium">{p.name}</span>
-              <span className="block truncate text-[12px] text-[var(--text-tertiary)]">{p.kind}{p.server && ' · ' + p.server}</span>
+              <span className="block truncate text-[12px] text-[var(--text-tertiary)]">{p.kind}{p.server && <> · {p.server}<IpFlag ip={p.server}/></>}</span>
             </span>
             {p.ping && <span title={p.ping.error || undefined}
               className={'text-xs tabular-nums shrink-0 ' + (p.ping.ok ? 'text-[var(--status-ok)]' : 'text-[var(--status-err)]')}>

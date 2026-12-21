@@ -1,0 +1,118 @@
+.net-empty-title {
+  font-size: 15px;
+  color: var(--text-primary);
+  font-weight: 600;
+  margin-bottom: -6px;
+}
+.net-catalog-decision {
+  grid-column: 1/-1;
+  order: 10;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 0 0 64px;
+  border-top: 1px solid var(--border-subtle);
+}
+.net-custom-domains {
+  background: var(--bg-card);
+  border: 1px solid var(--border-card);
+  border-radius: 12px;
+  padding: 14px 16px;
+  container-type: inline-size;
+}
+.domain-tools,
+.related-title,
+.related-part {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.domain-tools {
+  flex-wrap: wrap;
+
+}
+.domain-tools input {
+  flex: 1;
+  min-width: 140px;
+}
+.service-details {
+  grid-column: 1 / -1;
+  order: 9;
+  padding: 12px 0 0 64px;
+  border-top: 1px solid var(--border-subtle);
+}
+@media (max-width: 720px) {
+  .service-details { padding-left: 0; }
+}
+.net-tabs .watch-info { margin-left: -18px; display: flex; align-items:center; }
+.net-tabs .watch-info button { min-height: 28px; color: var(--accent); }
+.net-tabs .watch-info button:hover { background:var(--bg-hover); }
+@media (max-width: 550px) {
+  .net-tabs .watch-info { margin-left: -8px; }
+}
+.related-checks {
+  display: grid;
+  gap: 8px;
+  container-type: inline-size;
+  margin: 4px 0;
+}
+.related-title {
+  justify-content: space-between;
+  font-size: 12.5px;
+}
+.related-title strong,
+.related-part strong {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+.related-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+.related-part {
+  justify-content: space-between;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+}
+.related-part > div {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.related-part > div:last-child {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.related-part > div > span:last-child {
+  font-size: 11.5px;
+}
+.related-part[data-tone='ok'] .part-state,
+.related-title [data-tone='ok'] {
+  color: var(--status-ok);
+}
+.related-part[data-tone='err'] .part-state,
+.net-custom-domains [role='alert'] {
+  color: var(--status-err);
+}
+.related-part[data-tone='warn'] .part-state,
+.related-title [data-tone='warn'] {
+  color: var(--status-warn);
+}
+@container (max-width:670px) {
+  .related-grid {
+    grid-template-columns: 1fr;
+  }
+}
+@container (max-width:450px) {
+  .domain-tools input {
+    flex-basis: 100%;
+  }
+}

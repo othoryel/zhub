@@ -24,6 +24,19 @@ pub struct FailoverOutcome {
     pub aborted_control_down: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AutoFixTrialOutcome {
+    pub kept_strategy: Option<String>,
+    pub restored_strategy: Option<String>,
+    pub fixed_targets: Vec<String>,
+    pub unresolved_targets: Vec<String>,
+    pub regressed: bool,
+    pub ratings: HashMap<String, StrategyRating>,
+    pub results: HashMap<String, Vec<ProbeResult>>,
+    pub tested_count: usize,
+    pub aborted_control_down: bool,
+}
+
 #[async_trait::async_trait]
 trait FailoverProber: Send + Sync {
     async fn check_control(&self) -> ProbeResult;
@@ -947,6 +960,196 @@ where
     .await
 }
 
+
+fn auto_fix_health_rank(checks: Option<&Vec<ProbeResult>>) -> i32 {
+    match checks {
+        None => 0,
+        Some(checks) => match service_health(checks) {
+            ServiceHealth::Failed | ServiceHealth::Pending => 0,
+            ServiceHealth::Degraded => 1,
+            ServiceHealth::Healthy => 2,
+        },
+    }
+}
+
+async fn restore_previous_strategy<A: StrategyApplier>(
+    applier: &A,
+    previous_strategy: &str,
+    last_applied_strategy: Option<&str>,
+) -> ZhubResult<Option<String>> {
+    if previous_strategy.is_empty() {
+        return Ok(None);
+    }
+    if last_applied_strategy != Some(previous_strategy) {
+        applier.apply_strategy(previous_strategy).await?;
+    }
+    Ok(Some(previous_strategy.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_auto_fix_trial_with_prober<P, A, F>(
+    prober: &P,
+    applier: &A,
+    previous_strategy: &str,
+    baseline_results: &HashMap<String, Vec<ProbeResult>>,
+    strategies: &[StrategyItem],
+    services: &[ServiceCatalogItem],
+    target_ids: &[String],
+    monitored_ids: &[String],
+    favorites: &[String],
+    favorite_services: &[String],
+    existing_ratings: &HashMap<String, StrategyRating>,
+    quick: bool,
+    cancel: CancellationToken,
+    on_progress: F,
+) -> ZhubResult<AutoFixTrialOutcome>
+where
+    P: FailoverProber,
+    A: StrategyApplier,
+    F: Fn(ScanProgress) + Send + Sync,
+{
+    let outcome = match run_failover_with_prober(
+        prober,
+        applier,
+        strategies,
+        services,
+        favorites,
+        favorite_services,
+        existing_ratings,
+        quick,
+        cancel,
+        on_progress,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if !previous_strategy.is_empty() {
+                let _ = applier.apply_strategy(previous_strategy).await;
+            }
+            return Err(err);
+        }
+    };
+
+    if outcome.aborted_control_down {
+        return Ok(AutoFixTrialOutcome {
+            unresolved_targets: target_ids.to_vec(),
+            ratings: outcome.ratings,
+            results: outcome.results,
+            tested_count: outcome.tested_count,
+            aborted_control_down: true,
+            ..Default::default()
+        });
+    }
+
+    let Some(winner) = outcome.chosen_strategy.clone() else {
+        let restored = restore_previous_strategy(
+            applier,
+            previous_strategy,
+            outcome.last_applied_strategy.as_deref(),
+        )
+        .await?;
+        return Ok(AutoFixTrialOutcome {
+            restored_strategy: restored,
+            unresolved_targets: target_ids.to_vec(),
+            ratings: outcome.ratings,
+            results: outcome.results,
+            tested_count: outcome.tested_count,
+            ..Default::default()
+        });
+    };
+
+    let fixed_targets: Vec<String> = target_ids
+        .iter()
+        .filter(|id| auto_fix_health_rank(outcome.results.get(*id)) > 0)
+        .cloned()
+        .collect();
+    let regressed = monitored_ids.iter().any(|id| {
+        auto_fix_health_rank(outcome.results.get(id))
+            < auto_fix_health_rank(baseline_results.get(id))
+    });
+
+    if fixed_targets.is_empty() || regressed {
+        let restored = restore_previous_strategy(
+            applier,
+            previous_strategy,
+            outcome.last_applied_strategy.as_deref(),
+        )
+        .await?;
+        return Ok(AutoFixTrialOutcome {
+            restored_strategy: restored,
+            unresolved_targets: target_ids.to_vec(),
+            regressed,
+            ratings: outcome.ratings,
+            results: outcome.results,
+            tested_count: outcome.tested_count,
+            ..Default::default()
+        });
+    }
+
+    if outcome.last_applied_strategy.as_deref() != Some(winner.as_str()) {
+        if let Err(err) = applier.apply_strategy(&winner).await {
+            let _ = restore_previous_strategy(applier, previous_strategy, None).await;
+            return Err(err);
+        }
+    }
+
+    let unresolved_targets: Vec<String> = target_ids
+        .iter()
+        .filter(|id| !fixed_targets.contains(id))
+        .cloned()
+        .collect();
+    Ok(AutoFixTrialOutcome {
+        kept_strategy: Some(winner),
+        fixed_targets,
+        unresolved_targets,
+        ratings: outcome.ratings,
+        results: outcome.results,
+        tested_count: outcome.tested_count,
+        ..Default::default()
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_auto_fix_trial<A, F>(
+    applier: &A,
+    previous_strategy: &str,
+    baseline_results: &HashMap<String, Vec<ProbeResult>>,
+    strategies: &[StrategyItem],
+    services: &[ServiceCatalogItem],
+    target_ids: &[String],
+    monitored_ids: &[String],
+    favorites: &[String],
+    favorite_services: &[String],
+    existing_ratings: &HashMap<String, StrategyRating>,
+    quick: bool,
+    cancel: CancellationToken,
+    on_progress: F,
+) -> ZhubResult<AutoFixTrialOutcome>
+where
+    A: StrategyApplier,
+    F: Fn(ScanProgress) + Send + Sync,
+{
+    let prober = LiveProber::new(applier.scan_proxy());
+    run_auto_fix_trial_with_prober(
+        &prober,
+        applier,
+        previous_strategy,
+        baseline_results,
+        strategies,
+        services,
+        target_ids,
+        monitored_ids,
+        favorites,
+        favorite_services,
+        existing_ratings,
+        quick,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1179,6 +1382,146 @@ mod tests {
         r_slow.insert("youtube".into(), vec![make_probe("youtube", true, 400)]);
         r_slow.insert("discord".into(), vec![make_probe("discord", true, 500)]);
         assert!(score_results(&r_fast, &favs).score > score_results(&r_slow, &favs).score);
+    }
+
+    #[tokio::test]
+    async fn auto_fix_trial_keeps_winner_when_target_fixed_without_regression() {
+        let applier = MockApplier::new();
+        let matrix = HashMap::from([
+            ("s1".into(), HashMap::from([("target".into(), (false, 500)), ("youtube".into(), (true, 100))])),
+            ("s2".into(), HashMap::from([("target".into(), (true, 100)), ("youtube".into(), (true, 100))])),
+        ]);
+        let prober = MockProber::new(true, &applier, matrix, None);
+        let baseline = HashMap::from([
+            ("target".into(), vec![make_probe("target", false, 500)]),
+            ("youtube".into(), vec![make_probe("youtube", true, 100)]),
+        ]);
+        let outcome = run_auto_fix_trial_with_prober(
+            &prober,
+            &applier,
+            "s1",
+            &baseline,
+            &[make_strategy("s1"), make_strategy("s2")],
+            &[make_service("target"), make_service("youtube")],
+            &["target".to_string()],
+            &["youtube".to_string()],
+            &[],
+            &[],
+            &HashMap::new(),
+            false,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.kept_strategy.as_deref(), Some("s2"));
+        assert_eq!(outcome.fixed_targets, vec!["target".to_string()]);
+        assert!(outcome.unresolved_targets.is_empty());
+        assert!(!outcome.regressed);
+        assert_eq!(applier.applied.lock().unwrap().last().map(String::as_str), Some("s2"));
+    }
+
+    #[tokio::test]
+    async fn auto_fix_trial_restores_previous_strategy_on_monitored_regression() {
+        let applier = MockApplier::new();
+        let matrix = HashMap::from([
+            ("s1".into(), HashMap::from([
+                ("target".into(), (false, 500)),
+                ("youtube".into(), (true, 500)),
+                ("discord".into(), (true, 500)),
+                ("steam".into(), (true, 500)),
+            ])),
+            ("s2".into(), HashMap::from([
+                ("target".into(), (true, 50)),
+                ("youtube".into(), (false, 500)),
+                ("discord".into(), (true, 50)),
+                ("steam".into(), (true, 50)),
+            ])),
+        ]);
+        let prober = MockProber::new(true, &applier, matrix, None);
+        let baseline = HashMap::from([
+            ("target".into(), vec![make_probe("target", false, 500)]),
+            ("youtube".into(), vec![make_probe("youtube", true, 500)]),
+            ("discord".into(), vec![make_probe("discord", true, 500)]),
+            ("steam".into(), vec![make_probe("steam", true, 500)]),
+        ]);
+        let outcome = run_auto_fix_trial_with_prober(
+            &prober,
+            &applier,
+            "s1",
+            &baseline,
+            &[make_strategy("s1"), make_strategy("s2")],
+            &[
+                make_service("target"),
+                make_service("youtube"),
+                make_service("discord"),
+                make_service("steam"),
+            ],
+            &["target".to_string()],
+            &["youtube".to_string(), "discord".to_string(), "steam".to_string()],
+            &[],
+            &[],
+            &HashMap::new(),
+            false,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.kept_strategy, None);
+        assert_eq!(outcome.restored_strategy.as_deref(), Some("s1"));
+        assert!(outcome.regressed);
+        assert_eq!(applier.applied.lock().unwrap().last().map(String::as_str), Some("s1"));
+    }
+
+    #[tokio::test]
+    async fn auto_fix_trial_conflicting_domains_keep_best_total_health() {
+        let applier = MockApplier::new();
+        let matrix = HashMap::from([
+            ("s1".into(), HashMap::from([
+                ("a".into(), (false, 500)),
+                ("b".into(), (false, 500)),
+                ("youtube".into(), (true, 500)),
+            ])),
+            ("s2".into(), HashMap::from([
+                ("a".into(), (true, 50)),
+                ("b".into(), (false, 500)),
+                ("youtube".into(), (true, 50)),
+            ])),
+            ("s3".into(), HashMap::from([
+                ("a".into(), (false, 500)),
+                ("b".into(), (true, 500)),
+                ("youtube".into(), (true, 500)),
+            ])),
+        ]);
+        let prober = MockProber::new(true, &applier, matrix, None);
+        let baseline = HashMap::from([
+            ("a".into(), vec![make_probe("a", false, 500)]),
+            ("b".into(), vec![make_probe("b", false, 500)]),
+            ("youtube".into(), vec![make_probe("youtube", true, 500)]),
+        ]);
+        let outcome = run_auto_fix_trial_with_prober(
+            &prober,
+            &applier,
+            "s1",
+            &baseline,
+            &[make_strategy("s1"), make_strategy("s2"), make_strategy("s3")],
+            &[make_service("a"), make_service("b"), make_service("youtube")],
+            &["a".to_string(), "b".to_string()],
+            &["youtube".to_string()],
+            &[],
+            &[],
+            &HashMap::new(),
+            false,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.kept_strategy.as_deref(), Some("s2"));
+        assert_eq!(outcome.fixed_targets, vec!["a".to_string()]);
+        assert_eq!(outcome.unresolved_targets, vec!["b".to_string()]);
+        assert!(!outcome.regressed);
     }
 
     #[tokio::test]

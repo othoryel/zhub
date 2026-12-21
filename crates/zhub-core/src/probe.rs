@@ -1,4 +1,4 @@
-use crate::types::{CustomEndpointProbeResult, ProbeResult, ServiceCatalogItem};
+use crate::types::{CustomEndpointProbeResult, ProbeResult, ServiceCatalogItem, SiteFailure};
 use futures_util::future::join_all;
 use rand::RngCore;
 use rustls::pki_types::ServerName;
@@ -12,7 +12,7 @@ use tokio::sync::Semaphore;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
-const USER_AGENT: &str = "zhub/1.0";
+const USER_AGENT: &str = "zhub/1.1";
 const MAX_BODY_SNIPPET_BYTES: usize = 8 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const DEFAULT_PROBE_TIMEOUT_MS: u64 = 5_000;
@@ -309,6 +309,145 @@ fn classify_http_response(
         Some(loc) => format!("HTTP {status} -> {loc}"),
         None => format!("HTTP {status}"),
     };
+}
+
+pub const SITE_FAILURE_THRESHOLD: usize = 2;
+
+pub(crate) fn probe_is_plain_http_error(result: &ProbeResult) -> bool {
+    result.failure_stage != "isp_redirect"
+        && matches!(result.status, Some(403 | 404 | 500..=599))
+}
+
+pub(crate) fn probe_is_block_failure(result: &ProbeResult) -> bool {
+    if result.ok || probe_is_plain_http_error(result) {
+        return false;
+    }
+    if matches!(
+        result.failure_stage.as_str(),
+        "dns" | "tcp" | "tls" | "timeout" | "isp_redirect" | "connect"
+    ) {
+        return true;
+    }
+    let detail = format!("{} {}", result.error, result.detail).to_ascii_lowercase();
+    [
+        "connection reset",
+        "connection refused",
+        "connection aborted",
+        "timed out",
+        "timeout",
+        "dns",
+        "tls",
+        "certificate",
+        "network unreachable",
+        "host unreachable",
+        "isp redirect",
+        "isp block",
+    ]
+    .iter()
+    .any(|marker| detail.contains(marker))
+}
+
+/// Classifies consecutive probe rounds for one watched site.
+///
+/// A single block-sign failure is only `Degraded`: the scheduler rechecks it
+/// quickly and repair starts only after `SITE_FAILURE_THRESHOLD` consecutive
+/// block-sign failures while the control probe is alive. A plain HTTP
+/// 403/404/5xx proves that something answered, so by itself it is
+/// `Inconclusive`, never a reason to trial strategies or reroute the site.
+pub fn classify_site_failure(results: &[ProbeResult], control: &ProbeResult) -> SiteFailure {
+    if results.is_empty() {
+        return SiteFailure::Inconclusive;
+    }
+
+    let has_reachable = results
+        .iter()
+        .any(|result| result.ok && !probe_is_plain_http_error(result));
+    if has_reachable {
+        let degraded = results.iter().any(|result| {
+            !result.ok
+                || probe_is_plain_http_error(result)
+                || crate::engine::is_probe_degraded(result)
+        });
+        return if degraded {
+            SiteFailure::Degraded
+        } else {
+            SiteFailure::Healthy
+        };
+    }
+
+    if !control.ok {
+        return SiteFailure::NetworkDown;
+    }
+
+    if results.iter().all(probe_is_plain_http_error) {
+        return SiteFailure::Inconclusive;
+    }
+
+    let trailing_block_failures = results
+        .iter()
+        .rev()
+        .take_while(|result| probe_is_block_failure(result))
+        .count();
+    if trailing_block_failures >= SITE_FAILURE_THRESHOLD {
+        SiteFailure::Broken
+    } else if trailing_block_failures == 1 {
+        SiteFailure::Degraded
+    } else {
+        SiteFailure::Inconclusive
+    }
+}
+
+/// Classifies one probe round while carrying the consecutive-failure count
+/// from previous rounds. This is the scheduler-facing form of
+/// `classify_site_failure`: a catalog service may have several checks in one
+/// round, but that round still counts as only one failure.
+pub fn classify_site_round(
+    results: &[ProbeResult],
+    control: &ProbeResult,
+    previous_consecutive_failures: u32,
+) -> (SiteFailure, u32) {
+    if results.is_empty() {
+        return (SiteFailure::Inconclusive, 0);
+    }
+
+    let has_reachable = results
+        .iter()
+        .any(|result| result.ok && !probe_is_plain_http_error(result));
+    if has_reachable {
+        let degraded = results.iter().any(|result| {
+            !result.ok
+                || probe_is_plain_http_error(result)
+                || crate::engine::is_probe_degraded(result)
+        });
+        return (
+            if degraded {
+                SiteFailure::Degraded
+            } else {
+                SiteFailure::Healthy
+            },
+            0,
+        );
+    }
+
+    if results.iter().all(probe_is_plain_http_error) {
+        return (SiteFailure::Inconclusive, 0);
+    }
+
+    if !control.ok {
+        return (SiteFailure::NetworkDown, previous_consecutive_failures);
+    }
+
+    if results.iter().any(probe_is_block_failure) {
+        let failures = previous_consecutive_failures.saturating_add(1);
+        let classification = if failures >= SITE_FAILURE_THRESHOLD as u32 {
+            SiteFailure::Broken
+        } else {
+            SiteFailure::Degraded
+        };
+        return (classification, failures);
+    }
+
+    (SiteFailure::Inconclusive, 0)
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -984,6 +1123,148 @@ async fn probe_url_via_proxy(
     classify_http_response(&mut result, status, location.as_deref(), &body, url);
     result.ms = elapsed_ms(started);
     result
+}
+
+// Read only subresources declared on a public HTTPS page. No crawling links,
+// executing JS, passing cookies, following third-party redirects or guessing hosts.
+fn page_resources(html:&str, page:&Url, known:&[String])->Vec<Url>{
+    static TAGS:OnceLock<regex::Regex>=OnceLock::new();
+    static ATTR:OnceLock<regex::Regex>=OnceLock::new();
+    let tags=TAGS.get_or_init(||regex::Regex::new(r"(?is)<(script|img|link|source|video)\b[^>]{1,2048}>").unwrap());
+    let attr=ATTR.get_or_init(||regex::Regex::new(r#"(?i)\s(src|href|rel)\s*=\s*["']([^"']+)["']"#).unwrap());
+    let mut seen:std::collections::HashSet<String>=known.iter().filter_map(|s|Url::parse(s).ok()?.host_str().map(str::to_string)).collect();
+    seen.insert(page.host_str().unwrap_or_default().into());
+    let mut urls=Vec::new();
+    for tag in tags.captures_iter(html) {
+        let link=tag[1].eq_ignore_ascii_case("link");
+        let mut allowed=!link;
+        let mut src=None;
+        for a in attr.captures_iter(tag.get(0).unwrap().as_str()){
+            let value=a.get(2).unwrap().as_str();
+            match a[1].to_ascii_lowercase().as_str(){
+                "rel" if link => allowed=matches!(value.to_ascii_lowercase().as_str(),"preload"|"modulepreload"|"stylesheet"|"icon"|"preconnect"|"dns-prefetch"),
+                "src" if !link =>src=Some(value),
+                "href" if link =>src=Some(value),
+                _=>{}
+            }
+        }
+        let Some(mut url)=src.filter(|_|allowed).and_then(|v|page.join(v).ok()) else {continue};
+        if !valid_resource(&url){continue}
+        let host=url.host_str().unwrap();
+        if crate::catalog::is_tracker(host) || !seen.insert(host.into()){continue}
+        url.set_query(None);url.set_fragment(None);
+        urls.push(url);
+        if urls.len()==6{break}
+    }
+    urls
+}
+fn valid_resource(url:&Url)->bool{
+    url.scheme()=="https" && url.port().is_none() && url.username().is_empty() && url.password().is_none() &&
+    url.domain().is_some_and(|h|h.contains('.') && ![".local",".lan",".internal",".localhost",".onion",".home.arpa"].iter().any(|suffix|h.ends_with(suffix)))
+}
+
+async fn public_request(url:&Url, head:bool)->Option<reqwest::Response>{
+    if !valid_resource(url){return None}
+    let host=url.domain()?;
+    let addresses:Vec<_>=tokio::net::lookup_host((host,443)).await.ok()?.filter(|addr|{
+        let ip=addr.ip().to_canonical();
+        !is_non_public_ip(ip)&& !ip.is_multicast() && match ip {
+            IpAddr::V4(v)=>v.octets()[0]!=0&&v.octets()[0]<224,
+            IpAddr::V6(v)=>v.segments()[0] & 0xe000 == 0x2000
+        }
+    }).take(8).collect();
+    if addresses.is_empty(){return None}
+    let client=reqwest::Client::builder().http1_only().no_proxy().resolve_to_addrs(host,&addresses)
+        .redirect(reqwest::redirect::Policy::none()).user_agent("Mozilla/5.0 (compatible; ZHub/1.1)")
+        .timeout(Duration::from_secs(4)).build().ok()?;
+    let req=if head{client.head(url.clone())}else{client.get(url.clone())};
+    let result=req.header("Accept-Encoding","identity").send().await;
+    #[cfg(test)]
+    eprintln!("page host {} -> {:?}",host,result.as_ref().map(|r|r.status()));
+    result.ok()
+}
+async fn load_public_page(mut page:Url)->Option<(Url,String,Option<ProbeResult>)>{
+    let started=Instant::now();
+    let original=page.domain()?.to_string();
+    page.set_path("/");page.set_query(None);page.set_fragment(None);
+    for _ in 0..3{
+        let mut res=public_request(&page,false).await?;
+        if res.status().is_redirection(){
+            let next=page.join(res.headers().get("location")?.to_str().ok()?).ok()?;
+            if next.domain()?.trim_start_matches("www.")!=page.domain()?.trim_start_matches("www."){return None}
+            page=next;continue
+        }
+        let redirected=(page.domain()?!=original).then(||ProbeResult{
+           service_id:"redirect_target".into(),url:format!("https://{}/",page.domain().unwrap()),
+           ok:res.status().is_success(),status:Some(res.status().as_u16()),ms:started.elapsed().as_millis() as u32,..Default::default()
+        });
+        if !res.status().is_success()|| !res.headers().get("content-type")?.to_str().ok()?.starts_with("text/html"){return Some((page,String::new(),redirected))}
+        let mut bytes=Vec::new();
+        const LIMIT:usize=384*1024;
+        while let Some(chunk)=res.chunk().await.ok()?{
+            bytes.extend_from_slice(&chunk[..chunk.len().min(LIMIT-bytes.len())]);
+            if bytes.len()==LIMIT{break}
+        }
+        return Some((page,String::from_utf8_lossy(&bytes).into_owned(),redirected))
+    }
+    None
+}
+
+pub(crate) async fn check_page_resources(raw:&str,known:&[String],proxy:Option<&str>)->Vec<ProbeResult>{
+    // Never bypass an active proxy for supplementary requests.
+    if proxy.is_some(){return Vec::new()}
+    let Ok(page)=Url::parse(raw) else{return Vec::new()};
+    if !valid_resource(&page){return Vec::new()}
+    ensure_crypto_provider();
+    let Ok(Some((page,html,redirected)))=tokio::time::timeout(Duration::from_secs(4),load_public_page(page)).await else{return Vec::new()};
+    let mut results:Vec<_>=redirected.into_iter().filter(|r|!known.contains(&r.url)).collect();
+    results.extend(join_all(page_resources(&html,&page,known).into_iter().map(|url|async move{
+        let now=Instant::now();
+        let response=tokio::time::timeout(Duration::from_secs(3),public_request(&url,true)).await;
+        let status=response.ok().flatten().map(|r|r.status().as_u16());
+        ProbeResult{service_id:"page_resource".into(),url:format!("https://{}/",url.domain().unwrap()),status,
+            ok:status.is_some_and(|s|s<400),ms:now.elapsed().as_millis() as u32,..Default::default()}
+    })).await);
+    results
+}
+
+#[cfg(test)]
+mod page_tests{
+    use super::*;
+    #[test]
+    fn trackers_do_not_consume_resource_slots() {
+        let html = r#"<script src="https://www.googletagmanager.com/x"></script>
+            <img src="https://mc.yandex.ru/pixel"><script src="https://notgoogletagmanager.com/app.js"></script>"#;
+        let urls = page_resources(html, &Url::parse("https://example.org/").unwrap(), &[]);
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].host_str(), Some("notgoogletagmanager.com"));
+    }
+
+    #[test]
+    fn only_checks_explicit_secure_page_resources(){
+        let html=r#"<script src='//static.example.org/a.js?v=1'></script><img src="https://static.example.org/b">
+        <link rel="preconnect" href="https://api.example.org"><a href='https://other.example.org'>link</a>
+        <script src="https://127.0.0.1/x"></script><img src="https://private.local/y">
+        <link rel="canonical" href="https://other.example.org"><img src="https://bad.example.org:1234/x">"#;
+        let urls=page_resources(html,&Url::parse("https://example.org/").unwrap(),&[]);
+        assert_eq!(urls.len(),2);
+        assert_eq!(urls[0].as_str(),"https://static.example.org/a.js");
+        assert_eq!(urls[1].domain(),Some("api.example.org"));
+    }
+    #[tokio::test]
+    #[ignore="public website"]
+    async fn live_page_without_catalog(){
+        let results=check_page_resources("https://www.wikipedia.org/",&[],None).await;
+        for r in &results{println!("{} {:?}",r.url,r.status);}
+        assert!(results.iter().any(|r|r.service_id=="page_resource"));
+    }
+    #[tokio::test]
+    #[ignore="public website"]
+    async fn live_epic_page(){
+        let results=check_page_resources("https://epicgames.com/",&[],None).await;
+        for r in &results{println!("{} {:?}",r.url,r.status);}
+        assert!(!results.is_empty());
+    }
 }
 
 pub async fn probe_url(
@@ -2072,6 +2353,123 @@ pub async fn probe_custom_endpoint(
 
 #[cfg(test)]
 mod tests {
+    fn site_failure_probe(
+        ok: bool,
+        status: Option<u16>,
+        ms: u32,
+        failure_stage: &str,
+    ) -> ProbeResult {
+        ProbeResult {
+            service_id: "site".to_string(),
+            url: "https://example.com/".to_string(),
+            ok,
+            status,
+            ms,
+            failure_stage: failure_stage.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn site_failure_control(ok: bool) -> ProbeResult {
+        ProbeResult {
+            service_id: "control".to_string(),
+            url: "https://control.example/".to_string(),
+            ok,
+            status: ok.then_some(204),
+            ms: 40,
+            failure_stage: if ok { String::new() } else { "timeout".to_string() },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn site_failure_healthy_and_slow_only() {
+        let control = site_failure_control(true);
+        assert_eq!(
+            classify_site_failure(&[site_failure_probe(true, Some(200), 120, "")], &control),
+            SiteFailure::Healthy
+        );
+        assert_eq!(
+            classify_site_failure(&[site_failure_probe(true, Some(200), 3_000, "")], &control),
+            SiteFailure::Degraded
+        );
+    }
+
+    #[test]
+    fn site_failure_isp_redirect_needs_consecutive_failures() {
+        let control = site_failure_control(true);
+        let redirect = site_failure_probe(false, Some(302), 300, "isp_redirect");
+        assert_eq!(
+            classify_site_failure(std::slice::from_ref(&redirect), &control),
+            SiteFailure::Degraded
+        );
+        assert_eq!(
+            classify_site_failure(&[redirect.clone(), redirect], &control),
+            SiteFailure::Broken
+        );
+    }
+
+    #[test]
+    fn site_failure_tls_reset_needs_consecutive_failures() {
+        let control = site_failure_control(true);
+        let mut reset = site_failure_probe(false, None, 450, "tls");
+        reset.error = "connection reset during TLS handshake".to_string();
+        assert_eq!(
+            classify_site_failure(std::slice::from_ref(&reset), &control),
+            SiteFailure::Degraded
+        );
+        assert_eq!(
+            classify_site_failure(&[reset.clone(), reset], &control),
+            SiteFailure::Broken
+        );
+    }
+
+    #[test]
+    fn site_failure_control_down_is_network_down() {
+        let failed = site_failure_probe(false, None, 5_000, "timeout");
+        assert_eq!(
+            classify_site_failure(&[failed.clone(), failed], &site_failure_control(false)),
+            SiteFailure::NetworkDown
+        );
+    }
+
+    #[test]
+    fn site_failure_round_counts_consecutive_block_failures() {
+        let control = site_failure_control(true);
+        let reset = site_failure_probe(false, None, 450, "tls");
+        assert_eq!(
+            classify_site_round(std::slice::from_ref(&reset), &control, 0),
+            (SiteFailure::Degraded, 1)
+        );
+        assert_eq!(
+            classify_site_round(std::slice::from_ref(&reset), &control, 1),
+            (SiteFailure::Broken, 2)
+        );
+
+        let plain = site_failure_probe(true, Some(404), 180, "");
+        assert_eq!(
+            classify_site_round(&[plain], &control, 2),
+            (SiteFailure::Inconclusive, 0)
+        );
+        assert_eq!(
+            classify_site_round(&[reset], &site_failure_control(false), 1),
+            (SiteFailure::NetworkDown, 1)
+        );
+    }
+
+    #[test]
+    fn site_failure_plain_http_errors_are_inconclusive() {
+        let control = site_failure_control(true);
+        for status in [403, 404, 500, 503] {
+            let plain = site_failure_probe(true, Some(status), 180, "");
+            assert_eq!(
+                classify_site_failure(&[plain.clone(), plain], &control),
+                SiteFailure::Inconclusive,
+                "plain HTTP {status} must not trigger repair"
+            );
+        }
+    }
+
     use super::*;
     use tokio::net::TcpListener;
 

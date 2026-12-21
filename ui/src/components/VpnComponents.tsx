@@ -3,6 +3,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { Download, ExternalLink, Loader2, RefreshCw, Shield } from 'lucide-react';
 import { openExternalUrl } from '../api';
 import { useZhubStore } from '../store';
+import type { AppState } from '../types';
 import { Hint } from './Hint';
 
 type Version = { found: boolean; current?: string; latest?: string; update: boolean };
@@ -12,6 +13,7 @@ export function VpnComponents() {
   const state = useZhubStore((s) => s.state);
   const ru = useZhubStore((s) => s.lang) === 'ru';
   const toast = useZhubStore((s) => s.showToast);
+  const installingSingbox = useZhubStore((s) => s.installingSingbox);
   const installSingbox = useZhubStore((s) => s.installSingbox);
   const [versions, setVersions] = useState<Versions>({});
   const progress = useZhubStore((s) => s.downloadProgress);
@@ -36,11 +38,11 @@ export function VpnComponents() {
       present: state?.capabilities.amneziawg_found,
       note: linux
         ? ru
-          ? 'Для профилей AmneziaWG. Установка в терминале через paru или yay из AUR.'
-          : 'AmneziaWG profiles. Install from AUR with paru or yay.'
+          ? 'Для профилей AmneziaWG. Фоновая установка из репозитория. Сборку AUR нужно подтвердить в терминале.'
+          : 'AmneziaWG profiles. Background repository install. Review AUR builds in a terminal.'
         : ru
-          ? 'Для профилей AmneziaWG. Откроется установщик из GitHub после проверки SHA-256.'
-          : 'AmneziaWG profiles. Opens the verified GitHub installer.',
+          ? 'Для профилей AmneziaWG. Установка в фоне после проверки SHA-256.'
+          : 'AmneziaWG profiles. Installs in the background after SHA-256 verification.',
     },
     {
       id: 'openvpn',
@@ -49,11 +51,11 @@ export function VpnComponents() {
       present: state?.capabilities.openvpn_found,
       note: linux
         ? ru
-          ? 'Для файлов .ovpn. Установка через pacman в терминале.'
-          : '.ovpn files. Install with pacman in a terminal.'
+          ? 'Для файлов .ovpn. Фоновая установка через системный менеджер пакетов.'
+          : '.ovpn files. Background installation using the system package manager.'
         : ru
-          ? 'Для файлов .ovpn. Установка официального клиента через WinGet. Версия пакета может отличаться от релиза GitHub.'
-          : '.ovpn files. Install with WinGet. Package version may differ from GitHub.',
+          ? 'Для файлов .ovpn. Фоновая установка через WinGet. Версия пакета может отличаться от релиза GitHub.'
+          : '.ovpn files. Background install via WinGet. Package version may differ from GitHub.',
     },
   ];
   async function check(online: boolean) {
@@ -79,13 +81,15 @@ export function VpnComponents() {
     setBusy(id);
     try {
       if (id === 'check') {
+        if (isTauri() && linux) useZhubStore.getState().applyState(await invoke<AppState>('refresh_vpn_components'));
         await check(true);
         return;
       }
       if (id === 'singbox') await installSingbox();
       else if (isTauri()) {
-        await invoke('install_vpn_component', { id });
-        if (linux)
+        const next = await invoke<AppState | null>('install_vpn_component', { id });
+        if (next) useZhubStore.getState().applyState(next);
+        if (linux && !next)
           toast(
             ru
               ? 'Завершите установку в терминале и проверьте версии.'
@@ -175,7 +179,7 @@ export function VpnComponents() {
                 <button
                   className="btn-secondary !text-[12.5px]"
                   title={active ? (ru ? 'Сначала отключите соединение' : 'Disconnect first') : note}
-                  disabled={!!busy || !!active}
+                  disabled={!!busy || !!active || installingSingbox}
                   onClick={() => void act(id)}
                 >
                   {busy === id ? (

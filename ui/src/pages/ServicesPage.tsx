@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  ChevronDown,
   Check,
   Clock,
   Globe,
@@ -8,17 +9,22 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Server,
   Sliders,
   Star,
   Trash2,
+  Eye,
+  Undo2,
+  Wrench,
   X,
 } from 'lucide-react';
-import { api } from '../api';
+import { customHost } from '../utils/siteChecks';
+import { Hint } from '../components/Hint';
+import { addSite, siteRoot, CustomDomains, ServiceDetails, type DomainSaved } from './CustomDomains';
+import { AddressCheck, watchEntryDomain } from './AddressCheck';
 import { Select, type SelectOption } from '../components/Select';
 import { formatCountdown, formatInterval, t, type ResolvedLang } from '../i18n';
 import { useZhubStore } from '../store';
-import type { CustomEndpointProbeResult } from '../types';
+import type { SiteFixDecision, WatchEntry } from '../types';
 import {
   isRedirectProbe,
   probeHostname,
@@ -117,78 +123,243 @@ function ToggleSwitch({
   );
 }
 
-function endpointProbeCopy(lang: ResolvedLang) {
-  switch (lang) {
-    case 'ru':
-      return {
-        title: 'Проверка домена или IP с портом',
-        desc: 'Проверяет любой буквенный адрес (домен) или цифровой IPv4/IPv6 с портом: DNS, TCP, TLS/HTTP и UDP.',
-        placeholder: 'youtube.com:443, 1.1.1.1:443 или 146.66.155.12:27015',
-        portPlaceholder: 'Порт (443)',
-        checkBtn: 'Проверить',
-        checking: 'Проверяю…',
-        kindIp: 'IP-адрес',
-        kindDomain: 'Домен',
-        resolvedIp: 'IP',
-        reachable: 'Доступен',
-        unreachable: 'Недоступен',
-        addDomainBtn: 'В свои домены',
-        domainAdded: 'Домен добавлен',
-        recent: 'Недавние',
-      };
-    default:
-      return {
-        title: 'Check domain or IP with port',
-        desc: 'Tests any hostname or numeric IPv4/IPv6 with a port across DNS, TCP, TLS/HTTP, and UDP.',
-        placeholder: 'youtube.com:443, 1.1.1.1:443, or 146.66.155.12:27015',
-        portPlaceholder: 'Port (443)',
-        checkBtn: 'Check',
-        checking: 'Checking…',
-        kindIp: 'Numeric IP',
-        kindDomain: 'Domain',
-        resolvedIp: 'IP',
-        reachable: 'Reachable',
-        unreachable: 'Unreachable',
-        addDomainBtn: 'Add to my domains',
-        domainAdded: 'Domain added',
-        recent: 'Recent',
-      };
-  }
+function NetworkTools({onSaved}: {onSaved: DomainSaved}) {
+  const ru = useZhubStore(s => s.lang) === 'ru';
+  const count = useZhubStore(s => s.state?.watchlist?.length ?? 0);
+  const autoFix = useZhubStore(s=>s.state?.auto_fix_sites !== false);
+  const scheduled = useZhubStore(s=>s.state?.auto_check);
+  const minutes = useZhubStore(s=>s.state?.check_interval_minutes ?? 15);
+  const interval = formatInterval(ru ? 'ru' : 'en', minutes);
+  const steps = ru ? [
+    'Добавьте сайт по адресу или выберите сервис из каталога. ZHub запомнит его и покажет рядом с названием, открывается ли он.',
+    !autoFix
+      ? 'Чтобы ZHub следил за этим списком, включите «Автофикс сайтов» в настройках и «Автопроверку в фоне» выше.'
+      : scheduled
+        ? `В режиме «Автовыбор» ZHub проверяет сайты в фоне. Сейчас интервал — ${interval}. Чтобы не ждать, нажмите «Проверить все».`
+        : 'Проверки по расписанию выключены. Включите «Автопроверку в фоне» выше или нажмите «Проверить все».',
+    'При сбое ZHub может сменить общую стратегию Zapret. Если это не поможет и есть совместимый VPN-профиль, ZHub проверит сайт через VPN.',
+    'В меню рядом с сайтом можно закрепить маршрут через Zapret, VPN или напрямую. «Пауза» отключает наблюдение за сайтом без удаления из списка.',
+  ] : [
+    'Enter a site address or choose a catalog service. ZHub saves it in this list and shows the latest check result beside its name.',
+    !autoFix
+      ? 'To monitor this list, enable “Site auto-fix” in Settings and “Automatic check” above.'
+      : scheduled
+        ? `ZHub checks sites set to Automatic at the selected interval (currently ${interval}). Select “Check all” to check now.`
+        : 'Scheduled checks are off. Enable “Automatic check” above or select “Check all” to check now.',
+    'In Automatic mode, ZHub can change the shared Zapret strategy if a site fails. If that fails, it tries routing the domain through a compatible VPN profile.',
+    'Use the menu beside a site to pin Zapret, VPN or a direct connection. Pause stops monitoring the site without removing it from the list.',
+  ];
+  const [watch, setWatch] = useState(false);
+  return (
+    <section className="surface-card net-tools" data-snow-surface="true">
+      <div className="net-tabs" role="group" aria-label={ru ? 'Проверка адресов' : 'Address tools'}>
+        <button type="button" aria-pressed={!watch} onClick={() => setWatch(false)}>
+          <Search size={16}/>{ru ? 'Разовая проверка' : 'Quick check'}
+        </button>
+        <button type="button" aria-pressed={watch} onClick={() => setWatch(true)}>
+          <Eye size={16}/>{ru ? 'Наблюдение' : 'Monitoring'}<span>{count}</span>
+        </button>
+        {watch && <div className="watch-info">
+          <Hint text={ru ? 'Как работает наблюдение' : 'How monitoring works'} steps={steps}/>
+        </div>}
+      </div>
+      <div hidden={watch}><AddressCheck onSaved={onSaved} onWatch={() => setWatch(true)}/></div>
+      <div hidden={!watch}><WatchlistSection active={watch} onSaved={onSaved}/></div>
+    </section>
+  );
 }
 
-const ENDPOINT_EXAMPLES = [
-  'youtube.com:443',
-  '1.1.1.1:443',
-  '8.8.8.8:53',
-  'stun.discord.gg:3478',
-] as const;
+function useSiteControls() {
+  const mode = useZhubStore((s) => s.state?.mode);
+  const lang = useZhubStore((s) => s.lang);
+  const fixSiteNow = useZhubStore((s) => s.fixSiteNow);
+  const rollbackSiteFix = useZhubStore((s) => s.rollbackSiteFix);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const ru = lang === 'ru';
+  const copy = ru ? {
+    catalog: 'Выбрать сервис', add: 'Добавить', empty: 'Нет сайтов под наблюдением',
+    auto: 'Автовыбор', direct: 'Напрямую', excluded: 'Пауза', fix: 'Исправить',
+    accept: 'Включить Zapret + VPN', rollback: 'Откатить', route: 'Маршрут', recheck: 'Перепроверка',
+    cooldown: 'Пауза до', invalid: 'Нужен корректный домен или http(s)-адрес', duplicate: 'Этот домен уже в списке',
+    noDecision: 'Ожидает проверки',
+    status: { watching: 'Наблюдение', healthy: 'Работает', degraded: 'Нестабильно', broken: 'Недоступен', network_down: 'Сеть недоступна', inconclusive: 'Неясно', fixed: 'Исправлено', offered: 'Можно включить Zapret + VPN', cooldown: 'Автоисправление на паузе', needs_profile: 'Нужен VPN-профиль' } as Record<string, string>,
+  } : {
+    catalog: 'Select service', add: 'Add', empty: 'No sites monitored',
+    auto: 'Automatic', direct: 'Direct', excluded: 'Paused', fix: 'Fix now',
+    accept: 'Enable combined', rollback: 'Roll back', route: 'Route', recheck: 'Recheck',
+    cooldown: 'Cooldown until', invalid: 'Enter a valid domain or http(s) address', duplicate: 'This domain is already watched',
+    noDecision: 'Not checked by automation yet',
+    status: { watching: 'Watching', healthy: 'Healthy', degraded: 'Degraded', broken: 'Broken', network_down: 'Network down', inconclusive: 'Inconclusive', fixed: 'Fixed', offered: 'Combined offered', cooldown: 'Cooldown after failure or rollback', needs_profile: 'VPN profile needed' } as Record<string, string>,
+  };
+  const runFix = async (id: string) => { setBusyId(id); try { await fixSiteNow(id); } finally { setBusyId(null); } };
+  const runRollback = async (id: string) => { setBusyId(id); try { await rollbackSiteFix(id); } finally { setBusyId(null); } };
+  const when = (ts: number | null) => ts ? new Date(ts * 1000).toLocaleString(ru ? 'ru-RU' : 'en-GB', {day:'numeric', month:'short',hour:'2-digit', minute:'2-digit'}) : '';
+  const statusColor = (d?: SiteFixDecision) => !d ? 'var(--text-tertiary)' : ['fixed', 'healthy'].includes(d.status) ? 'var(--status-ok)' : ['broken', 'network_down', 'needs_profile'].includes(d.status) ? 'var(--status-err)' : ['degraded', 'offered', 'cooldown'].includes(d.status) ? 'var(--status-warn)' : 'var(--text-tertiary)';
+  const decisionLine = (d?: SiteFixDecision) => (
+    <div className='min-w-0 space-y-0.5'>
+      <div className='flex flex-wrap items-center gap-x-2 text-[12px]'>
+        <span className='inline-flex items-center gap-1.5 font-medium' style={{ color: statusColor(d) }}>
+          <span className='w-1.5 h-1.5 rounded-full shrink-0' style={{ backgroundColor: statusColor(d) }} />
+          {d ? copy.status[d.status] ?? d.status : copy.noDecision}
+        </span>
+        {d?.route ? <span className='font-mono text-[11.5px] text-[var(--text-tertiary)]'>{d.route === 'vpn' ? 'VPN' : d.route === 'zapret' ? 'Zapret' : d.route === 'direct' ? copy.direct : d.route}</span> : null}
+      </div>
+      {d?.manual_pin && d.reason === 'Auto-fix rolled back by user' && (
+        <span className="net-hint">{ru ? 'Вы отменили последнее исправление' : 'You rolled back the last fix'}</span>
+      )}
+      {d && (d.cooldown_until || d.next_recheck_at) ? <div className="net-hint">
+        {d.cooldown_until && d.cooldown_until * 1000 > Date.now() ? `${copy.cooldown} ${when(d.cooldown_until)}` :
+          d.next_recheck_at && d.next_recheck_at * 1000 > Date.now() ? `${copy.recheck} · ${when(d.next_recheck_at)}` : null}
+      </div> : null}
+    </div>
+  );
+  const actions = (id: string, d: SiteFixDecision | undefined, disabled: boolean) => (
+    <div className='flex flex-wrap items-center gap-2 shrink-0'>
+      {!disabled && d?.status !== 'healthy' && d?.status !== 'fixed' && <button type='button' disabled={busyId !== null || mode === 'off'} title={mode === 'off' ? (ru ? 'Включите защиту на главной' : 'Enable protection on Home') : undefined} onClick={() => void runFix(id)} className='btn-secondary !min-h-[34px] !px-3'>
+        {busyId === id ? <Loader2 className='w-4 h-4 animate-spin' strokeWidth={1.6} /> : <Wrench className='w-4 h-4' strokeWidth={1.6} />}
+        <span>{d?.status === 'offered' ? copy.accept : copy.fix}</span>
+      </button>}
+      {!disabled && d && !d.manual_pin && ['fixed', 'degraded', 'offered', 'needs_profile', 'cooldown'].includes(d.status) ? (
+        <button type='button' disabled={busyId !== null} onClick={() => void runRollback(d.watch_id)} className='btn-ghost !min-h-[34px] !px-2.5'>
+          <Undo2 className='w-4 h-4' strokeWidth={1.6} /><span>{copy.rollback}</span>
+        </button>
+      ) : null}
+    </div>
+  );
+  return { copy, actions, busyId, decisionLine };
+}
+
+function WatchlistSection({active,onSaved}: {active:boolean; onSaved:DomainSaved}) {
+  const [address, setAddress] = useState('');
+  const [error, setError] = useState('');
+  const state = useZhubStore((s) => s.state);
+  const lang = useZhubStore((s) => s.lang);
+  const saveWatchlist = useZhubStore((s) => s.saveWatchlist);
+  const [catalogId, setCatalogId] = useState('');
+  const [saving, setSaving] = useState(false);
+  const {copy, actions, busyId, decisionLine} = useSiteControls();
+  if (!state) return null;
+  const ru = lang === 'ru';
+  const entries = state.watchlist ?? [];
+  const decisions = state.site_fix_decisions ?? [];
+  const decisionFor = (entry: WatchEntry) => decisions.find((d) => d.watch_id === entry.id || (entry.catalog_id && d.watch_id === `catalog:${entry.catalog_id}`) || d.domain === watchEntryDomain(entry, state.catalog));
+  const save = async (next: WatchEntry[]) => { setSaving(true); try { return await saveWatchlist(next); } finally { setSaving(false); } };
+  const updateEntry = (id: string, patch: Partial<WatchEntry>) => void save(entries.map((e) => e.id === id ? { ...e, ...patch } : e));
+  const addCatalog = async () => {
+    const item = state.catalog.find((c) => c.id === catalogId);
+    if (!item) return;
+    const check = item.checks.find((c) => /^https?:\/\//i.test(c));
+    const ok = await save([...entries, { id: `catalog:${item.id}`, label: item.name, url: check ?? `https://${item.domains[0]}/`, catalog_id: item.id, pinned_route: null, excluded: false }]);
+    if (ok) {
+      setCatalogId('');
+      onSaved(item.domains[0], null);
+    }
+  };
+  const submitSite = async () => {
+    if (saving) return;
+    const host = customHost(address);
+    if (!host) return setError(ru ? 'Введите домен или ссылку на сайт.' : 'Enter a domain or website URL.');
+    setSaving(true);
+    try {
+      const entry = await addSite(host, true);
+      if (!entry) return setError(ru ? 'Не удалось добавить сайт.' : 'Could not add site.');
+      setAddress('');
+      setError('');
+      onSaved(siteRoot(host), null);
+    } finally { setSaving(false); }
+  };
+  const catalogOptions: SelectOption[] = state.catalog.filter((c) => !entries.some((e) => e.catalog_id === c.id)).map((c) => ({ value: c.id, label: c.name, description: c.domains[0] }));
+  return (
+    <section>
+      <div className="net-pane">
+        {!entries.length && <strong className="net-empty-title">{copy.empty}</strong>}
+        {active && <form className="net-catalog" onSubmit={e=>{e.preventDefault(); void submitSite();}}>
+          <label className="net-address"><Globe size={16}/><input value={address}
+            aria-label={ru?'Сайт для наблюдения':'Site to watch'} placeholder={ru?'Домен или ссылка на сайт':'Domain or website URL'}
+            onChange={e=>{setAddress(e.target.value); setError('');}}/></label>
+          <button type="submit" className="btn-primary" disabled={saving || !address.trim()}><Plus size={15}/>{ru ? 'Добавить сайт' : 'Add website'}</button>
+        </form>}
+        {error && <span role="alert" className="text-[var(--status-err)]">{error}</span>}
+        <div className="net-catalog">
+          <div className="min-w-0 flex-1">
+            <Select value={catalogId} onChange={setCatalogId} options={catalogOptions} placeholder={copy.catalog} ariaLabel={copy.catalog} />
+          </div>
+          <button type="button" disabled={!catalogId || saving} className="btn-secondary" onClick={() => void addCatalog()}>{copy.add}</button>
+        </div>
+      </div>
+      {entries.length ? (
+        <div className='divide-y divide-[var(--border-subtle)] border-t border-[var(--border-subtle)]'>
+          {entries.map((entry) => {
+            const d = decisionFor(entry);
+            return (
+              <div key={entry.id} className='net-watch-row'>
+                <div className='min-w-0'>
+                  <div className='text-[13px] font-medium text-[var(--text-primary)] truncate'>{entry.label}</div>
+                  {entry.label !== watchEntryDomain(entry, state.catalog) && <div className='text-[12px] text-[var(--text-tertiary)] truncate'>{watchEntryDomain(entry, state.catalog)}</div>}
+                </div>
+                <div className='flex-1 min-w-0'>
+                  {entry.excluded ? <span className="net-hint">{ru ? 'Наблюдение на паузе' : 'Monitoring paused'}</span>
+                    : entry.pinned_route ? <span className="net-hint">{ru ? 'Маршрут закреплён' : 'Pinned route'}</span>
+                    : decisionLine(d)}
+                </div>
+                <div className='flex flex-wrap items-center gap-3 shrink-0'>
+                  <div className="w-[168px]">
+                    <Select
+                      value={entry.excluded ? 'paused' : entry.pinned_route ?? ''}
+                      disabled={saving || busyId !== null}
+                      onChange={(route) => updateEntry(entry.id, {
+                        excluded: route === 'paused',
+                        pinned_route: route === 'paused' ? entry.pinned_route : route || null,
+                      })}
+                      ariaLabel={`${copy.route} ${entry.label}`}
+                      options={[
+                        { value: '', label: copy.auto },
+                        { value: 'zapret', label: 'Zapret' },
+                        { value: 'vpn', label: 'VPN' },
+                        { value: 'direct', label: copy.direct },
+                        { value: 'paused', label: copy.excluded },
+                      ]}
+                    />
+                  </div>
+                  {actions(entry.id, d, entry.excluded || Boolean(entry.pinned_route))}
+                  <button type='button' disabled={saving} onClick={() => void save(entries.filter((e) => e.id !== entry.id))} aria-label={`${t(lang, 'common.delete')} ${entry.label}`} className='w-8 h-8 rounded-[7px] flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--status-err)] hover:bg-[var(--bg-active)] transition-colors shrink-0'>
+                    <Trash2 className='w-[15px] h-[15px]' strokeWidth={1.6} />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+    </section>
+  );
+}
 
 export function ServicesPage() {
   const state = useZhubStore((s) => s.state);
   const lang = useZhubStore((s) => s.lang);
   const updateSettings = useZhubStore((s) => s.updateSettings);
   const runCheck = useZhubStore((s) => s.runCheck);
-  const showToast = useZhubStore((s) => s.showToast);
+  const { decisionLine, actions } = useSiteControls();
+  const [expanded, setExpanded] = useState('');
 
   const [search, setSearch] = useState('');
+  const [addedHost, setAddedHost] = useState('');
+  const reveal = (host: string) => {
+    setSearch('');
+    setFilterTab('all');
+    setAddedHost(host);
+    setDomainsOpen(false);
+    const item = useZhubStore.getState().state?.catalog.find(c=>c.domains.includes(host));
+    setExpanded(item?.id ?? '');
+  };
   const [filterTab, setFilterTab] = useState<FilterTab>('all');
   const [checkingAll, setCheckingAll] = useState(false);
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [customOpen, setCustomOpen] = useState(false);
   const [customMinutes, setCustomMinutes] = useState('');
-  const [newDomain, setNewDomain] = useState('');
-  const [domainsOpen, setDomainsOpen] = useState(() =>
-    Boolean(useZhubStore.getState().state?.custom_domains.length),
-  );
+  const [domainsOpen, setDomainsOpen] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
-
-  // Custom domain / numeric IP:port endpoint probe
-  const [endpointInput, setEndpointInput] = useState('');
-  const [endpointPortInput, setEndpointPortInput] = useState('');
-  const [probingEndpoint, setProbingEndpoint] = useState(false);
-  const [endpointResult, setEndpointResult] = useState<CustomEndpointProbeResult | null>(null);
-  const [endpointError, setEndpointError] = useState<string | null>(null);
-  const [recentEndpoints, setRecentEndpoints] = useState<CustomEndpointProbeResult[]>([]);
 
   const windowPaused = useZhubStore((s) => s.windowPaused);
   useEffect(() => {
@@ -260,12 +431,14 @@ export function ServicesPage() {
         );
       })
       .sort((a, b) => {
+        const first = Number(b.domains.includes(addedHost)) - Number(a.domains.includes(addedHost));
+        if (first) return first;
         const fa = favSet.has(a.id) ? 0 : 1;
         const fb = favSet.has(b.id) ? 0 : 1;
         if (fa !== fb) return fa - fb;
         return a.name.localeCompare(b.name);
       });
-  }, [state, search, filterTab]);
+  }, [state, search, filterTab, addedHost]);
 
   if (!state) return null;
 
@@ -273,40 +446,6 @@ export function ServicesPage() {
   const monSet = new Set(state.monitored_services);
   const tabs = filterLabels(lang);
   const cols = columnLabels(lang);
-  const epCopy = endpointProbeCopy(lang);
-
-  const runEndpointProbe = async (rawAddr?: string, rawPort?: string) => {
-    const addr = (rawAddr ?? endpointInput).trim();
-    if (!addr || probingEndpoint) return;
-    const portStr = (rawPort ?? endpointPortInput).trim();
-    let parsedPort: number | null = null;
-    if (portStr) {
-      const n = Number(portStr);
-      if (!Number.isInteger(n) || n < 1 || n > 65535) {
-        setEndpointError('Порт должен быть числом от 1 до 65535');
-        return;
-      }
-      parsedPort = n;
-    }
-
-    setProbingEndpoint(true);
-    setEndpointError(null);
-    try {
-      const res = await api.probeCustomEndpoint(addr, parsedPort);
-      setEndpointResult(res);
-      setRecentEndpoints((prev) => {
-        const key = `${res.host}:${res.port}`;
-        return [res, ...prev.filter((item) => `${item.host}:${item.port}` !== key)].slice(0, 5);
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setEndpointError(msg);
-      setEndpointResult(null);
-    } finally {
-      setProbingEndpoint(false);
-    }
-  };
-
   const toggleFavorite = (id: string) => {
     const next = favSet.has(id)
       ? state.favorite_services.filter((x) => x !== id)
@@ -346,26 +485,6 @@ export function ServicesPage() {
     } finally {
       setCheckingId(null);
     }
-  };
-
-  const handleAddDomain = () => {
-    const clean = newDomain
-      .trim()
-      .toLowerCase()
-      .replace(/^https?:\/\//, '')
-      .replace(/\/.*$/, '');
-    if (!clean || state.custom_domains.includes(clean)) {
-      setNewDomain('');
-      return;
-    }
-    setNewDomain('');
-    void updateSettings({ custom_domains: [...state.custom_domains, clean] });
-  };
-
-  const handleRemoveDomain = (domain: string) => {
-    void updateSettings({
-      custom_domains: state.custom_domains.filter((d) => d !== domain),
-    });
   };
 
   void nowTick;
@@ -564,224 +683,7 @@ export function ServicesPage() {
         </div>
       </section>
 
-      {/* Custom Domain / Numeric IP:Port Endpoint Checker */}
-      <section data-snow-surface="true" className="surface-card overflow-hidden">
-        <div className="px-4 py-3.5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="space-y-0.5">
-              <div className="flex items-center gap-2 text-[13.5px] font-medium text-[var(--text-primary)]">
-                <Server className="w-4 h-4 text-[var(--accent)] shrink-0" strokeWidth={1.6} />
-                <span>{epCopy.title}</span>
-              </div>
-              <p className="text-[12px] text-[var(--text-tertiary)] leading-snug">{epCopy.desc}</p>
-            </div>
-          </div>
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void runEndpointProbe();
-            }}
-            className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
-          >
-            <input
-              type="text"
-              spellCheck={false}
-              autoComplete="off"
-              value={endpointInput}
-              onChange={(e) => setEndpointInput(e.target.value)}
-              placeholder={epCopy.placeholder}
-              aria-label={epCopy.title}
-              className="input-field font-mono text-[12.5px] flex-1 min-w-0"
-            />
-            <input
-              type="number"
-              min={1}
-              max={65535}
-              spellCheck={false}
-              value={endpointPortInput}
-              onChange={(e) => setEndpointPortInput(e.target.value)}
-              placeholder={epCopy.portPlaceholder}
-              aria-label={epCopy.portPlaceholder}
-              className="input-field font-mono tabular-nums text-[12.5px] sm:!w-[124px] shrink-0"
-            />
-            <button
-              type="submit"
-              disabled={!endpointInput.trim() || probingEndpoint}
-              className="btn-primary shrink-0 sm:min-w-[118px]"
-            >
-              {probingEndpoint ? (
-                <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.6} />
-              ) : (
-                <Activity className="w-4 h-4" strokeWidth={1.6} />
-              )}
-              <span>{probingEndpoint ? epCopy.checking : epCopy.checkBtn}</span>
-            </button>
-          </form>
-
-          {/* 1-click sample targets */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {ENDPOINT_EXAMPLES.map((sample) => (
-              <button
-                key={sample}
-                type="button"
-                disabled={probingEndpoint}
-                onClick={() => {
-                  setEndpointInput(sample);
-                  setEndpointPortInput('');
-                  void runEndpointProbe(sample, '');
-                }}
-                className="px-2 py-0.5 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-input)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] font-mono text-[11.5px] text-[var(--text-secondary)] transition-colors"
-              >
-                {sample}
-              </button>
-            ))}
-          </div>
-
-          {endpointError && (
-            <div className="px-3 py-2 rounded-[8px] border border-[var(--status-err)]/30 bg-[var(--status-err-soft)] text-[12.5px] text-[var(--status-err)]">
-              {endpointError}
-            </div>
-          )}
-
-          {endpointResult && (
-            <div className="rounded-[9px] border border-[var(--border-subtle)] bg-[var(--bg-input)]/60 p-3.5 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2 min-w-0">
-                  <span
-                    className="w-2 h-2 rounded-full shrink-0"
-                    style={{
-                      backgroundColor: endpointResult.ok ? 'var(--status-ok)' : 'var(--status-err)',
-                    }}
-                  />
-                  <span className="font-mono text-[13px] font-medium text-[var(--text-primary)] break-all">
-                    {endpointResult.host}:{endpointResult.port}
-                  </span>
-                  <span className="tag-mono !text-[11px]">
-                    {endpointResult.target_kind === 'ip' ? epCopy.kindIp : epCopy.kindDomain}
-                  </span>
-                  <span
-                    className="text-[12px] font-medium"
-                    style={{
-                      color: endpointResult.ok ? 'var(--status-ok)' : 'var(--status-err)',
-                    }}
-                  >
-                    {endpointResult.ok ? epCopy.reachable : epCopy.unreachable}
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  {endpointResult.target_kind === 'domain' &&
-                    !state.custom_domains.includes(endpointResult.host) && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void updateSettings({
-                            custom_domains: [...state.custom_domains, endpointResult.host],
-                          });
-                          showToast(`${epCopy.domainAdded}: ${endpointResult.host}`, 'ok');
-                        }}
-                        className="btn-secondary !min-h-[28px] !px-2.5 !text-[11.5px]"
-                      >
-                        <Plus className="w-3.5 h-3.5" strokeWidth={1.6} />
-                        <span>{epCopy.addDomainBtn}</span>
-                      </button>
-                    )}
-                  <span className="font-mono text-[12.5px] tabular-nums text-[var(--text-secondary)]">
-                    {endpointResult.total_ms} {t(lang, 'common.ms')}
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 text-[12px] font-mono tabular-nums">
-                {endpointResult.resolved_ips.length > 0 && (
-                  <span className="px-2 py-0.5 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)]">
-                    {epCopy.resolvedIp}: {endpointResult.resolved_ips.slice(0, 2).join(', ')}
-                    {endpointResult.dns_ms !== null && endpointResult.target_kind === 'domain'
-                      ? ` (${endpointResult.dns_ms} ${t(lang, 'common.ms')})`
-                      : ''}
-                  </span>
-                )}
-
-                <span
-                  className="px-2 py-0.5 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-card)]"
-                  style={{
-                    color: endpointResult.tcp_ok ? 'var(--status-ok)' : 'var(--status-err)',
-                  }}
-                >
-                  TCP {endpointResult.tcp_ok ? 'OK' : 'Fail'}
-                  {endpointResult.tcp_ms !== null ? ` · ${endpointResult.tcp_ms} ${t(lang, 'common.ms')}` : ''}
-                </span>
-
-                {endpointResult.tls_ok !== null && (
-                  <span
-                    className="px-2 py-0.5 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-card)]"
-                    style={{
-                      color: endpointResult.tls_ok ? 'var(--status-ok)' : 'var(--status-err)',
-                    }}
-                  >
-                    TLS {endpointResult.tls_ok ? 'OK' : 'Fail'}
-                    {endpointResult.tls_ms !== null ? ` · ${endpointResult.tls_ms} ${t(lang, 'common.ms')}` : ''}
-                  </span>
-                )}
-
-                {endpointResult.http_status !== null && (
-                  <span className="px-2 py-0.5 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-primary)]">
-                    HTTP {endpointResult.http_status}
-                  </span>
-                )}
-
-                {endpointResult.udp_ok !== null && (
-                  <span
-                    className="px-2 py-0.5 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-card)]"
-                    style={{
-                      color: endpointResult.udp_ok ? 'var(--status-ok)' : 'var(--status-warn)',
-                    }}
-                  >
-                    UDP {endpointResult.udp_ok ? 'OK' : 'Fail'}
-                    {endpointResult.udp_ms !== null ? ` · ${endpointResult.udp_ms} ${t(lang, 'common.ms')}` : ''}
-                  </span>
-                )}
-              </div>
-
-              <div className="text-[12px] text-[var(--text-secondary)]">
-                {endpointResult.summary}
-              </div>
-            </div>
-          )}
-
-          {recentEndpoints.length > 1 && (
-            <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11.5px]">
-              <span className="text-[var(--text-muted)]">{epCopy.recent}:</span>
-              {recentEndpoints.map((item) => {
-                const label = `${item.host}:${item.port}`;
-                return (
-                  <button
-                    key={label}
-                    type="button"
-                    disabled={probingEndpoint}
-                    onClick={() => {
-                      setEndpointInput(label);
-                      setEndpointPortInput('');
-                      void runEndpointProbe(label, '');
-                    }}
-                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-input)] hover:border-[var(--border-strong)] font-mono text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
-                  >
-                    <span
-                      className="w-1.5 h-1.5 rounded-full shrink-0"
-                      style={{
-                        backgroundColor: item.ok ? 'var(--status-ok)' : 'var(--status-err)',
-                      }}
-                    />
-                    <span>{label}</span>
-                    <span className="text-[var(--text-muted)]">{item.total_ms}ms</span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </section>
+      <NetworkTools onSaved={reveal} />
 
       {/* Filter + Search + Custom Domains Strip */}
       <div className="space-y-3">
@@ -889,57 +791,7 @@ export function ServicesPage() {
         </p>
 
         {/* Inline Expandable Custom Domains Bar */}
-        {domainsOpen && (
-          <section
-            data-snow-surface="true"
-            className="surface-card px-4 py-3 flex flex-col gap-3"
-          >
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                type="text"
-                spellCheck={false}
-                value={newDomain}
-                onChange={(e) => setNewDomain(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleAddDomain();
-                }}
-                placeholder={t(lang, 'services.addDomainPlaceholder')}
-                aria-label={t(lang, 'services.customDomains')}
-                className="input-field font-mono !w-full sm:!w-[280px]"
-              />
-              <button
-                type="button"
-                disabled={!newDomain.trim()}
-                onClick={handleAddDomain}
-                className="btn-secondary !min-h-[38px] shrink-0"
-              >
-                <Plus className="w-[15px] h-[15px]" strokeWidth={1.6} />
-                <span>{t(lang, 'common.add')}</span>
-              </button>
-            </div>
-
-            {state.custom_domains.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[var(--border-subtle)]">
-                {state.custom_domains.map((domain) => (
-                  <span
-                    key={domain}
-                    className="inline-flex items-center gap-1.5 pl-2.5 pr-1 py-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-input)] font-mono text-[12px] text-[var(--text-primary)]"
-                  >
-                    <span>{domain}</span>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveDomain(domain)}
-                      aria-label={`${t(lang, 'common.delete')} ${domain}`}
-                      className="p-0.5 rounded-[4px] text-[var(--text-muted)] hover:text-[var(--status-err)] hover:bg-[var(--bg-hover)] transition-colors"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-          </section>
-        )}
+        {domainsOpen && <CustomDomains onAdded={reveal} />}
       </div>
 
       {/* Unified Hairline-Divided Services Operational Table */}
@@ -961,6 +813,8 @@ export function ServicesPage() {
         ) : (
           <div className="divide-y divide-[var(--border-subtle)]">
             {filteredCatalog.map((item) => {
+              const decision = (state.site_fix_decisions ?? []).find(d => d.watch_id === 'catalog:' + item.id);
+              const inWatchlist = (state.watchlist ?? []).some(entry => entry.catalog_id === item.id);
               const probes = state.results[item.id] ?? [];
               const summary = summarizeServiceProbes(probes);
               const rep = summary.representative;
@@ -1054,21 +908,18 @@ export function ServicesPage() {
                     />
                   </button>
 
-                  {/* Service Name & Domain Summary */}
-                  <div className="min-w-0">
+                  <button type="button" className="min-w-0 text-left group"
+                    aria-expanded={expanded === item.id}
+                    aria-controls={expanded === item.id ? 'details-' + item.id : undefined}
+                    aria-label={lang==='ru' ? 'Подробности '+item.name : 'Details for '+item.name}
+                    onClick={()=>setExpanded(old=>old===item.id?'':item.id)}>
                     <div className="flex items-center gap-2 min-w-0">
-                      <span className="text-[13.5px] font-medium text-[var(--text-primary)] truncate">
-                        {item.name}
-                      </span>
-                      <span className="font-mono text-[11px] tabular-nums text-[var(--text-tertiary)] shrink-0">
-                        {cols.domainsCount(item.domains.length)}
-                      </span>
+                      <span className="text-[13.5px] font-medium text-[var(--text-primary)] truncate group-hover:text-[var(--accent)]">{item.name}</span>
+                      <span className="font-mono text-[11px] tabular-nums text-[var(--text-tertiary)] shrink-0">{cols.domainsCount(item.domains.length)}</span>
+                      <ChevronDown size={14} className={'shrink-0 transition-transform '+(expanded===item.id?'rotate-180 text-[var(--accent)]':'')}/>
                     </div>
-                    <div className="text-[12px] font-mono text-[var(--text-tertiary)] truncate">
-                      {item.domains.slice(0, 2).join(' · ')}
-                      {item.domains.length > 2 ? ` +${item.domains.length - 2}` : ''}
-                    </div>
-                  </div>
+                    <div className="text-[12px] font-mono text-[var(--text-tertiary)] truncate">{item.domains[0]}</div>
+                  </button>
 
                   {/* Status + Phased Telemetry Breakdown */}
                   <div className="col-span-5 pl-[64px] md:col-span-1 md:pl-0 order-last md:order-none min-w-0 space-y-0.5">
@@ -1182,6 +1033,13 @@ export function ServicesPage() {
                       strokeWidth={1.6}
                     />
                   </button>
+                  {expanded===item.id && <ServiceDetails item={item} probes={probes}/>}
+                  {decision && !inWatchlist && !['healthy','watching'].includes(decision.status) && (
+                    <div className="net-catalog-decision">
+                      {decisionLine(decision)}
+                      {actions(decision.watch_id, decision, false)}
+                    </div>
+                  )}
                 </div>
               );
             })}

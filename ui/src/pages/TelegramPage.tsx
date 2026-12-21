@@ -1,3 +1,4 @@
+import { Tele2DrivePanel } from './Tele2DrivePanel';
 import { Hint } from '../components/Hint';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -50,7 +51,7 @@ function telegramGuideCopy(lang: ResolvedLang) {
         howLocalWorks:
           'Принимает подключения только с этого компьютера (127.0.0.1). Телефон по Wi-Fi подключиться не сможет. Удобно для публичных сетей вроде кафе или отеля.',
         phoneCardTitle: 'Для телефона в том же Wi-Fi',
-        phoneCardHint: 'Скопируйте ссылку в «Избранное» Telegram или введите IP и порт вручную на телефоне.',
+        phoneCardHint: 'Откройте ссылку из «Избранного» в Telegram на iPhone или Android. На iPhone разрешите доступ к локальной сети. Для ручной настройки MTProto нужны адрес, порт и секрет.',
         pcServerLabel: 'Сервер',
         pcLinkLabel: 'Ссылка для этого ПК (127.0.0.1)',
         phoneLinkLabel: 'Ссылка для телефона (Wi-Fi)',
@@ -83,7 +84,7 @@ function telegramGuideCopy(lang: ResolvedLang) {
         howLocalWorks:
           'Accepts connections from this PC only (127.0.0.1). Best on untrusted or public Wi-Fi.',
         phoneCardTitle: 'For a phone on the same Wi-Fi',
-        phoneCardHint: 'Copy the link to Telegram Saved Messages or enter the LAN IP and port manually.',
+        phoneCardHint: 'Open the link from Telegram Saved Messages on iPhone or Android. Allow Local Network access on iPhone. Manual MTProto setup requires the address, port and secret.',
         pcServerLabel: 'Server',
         pcLinkLabel: 'Link for this PC (127.0.0.1)',
         phoneLinkLabel: 'Phone link (Wi-Fi)',
@@ -187,7 +188,7 @@ export function TelegramPage() {
   const [saving, setSaving] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [showSecret, setShowSecret] = useState(true);
+  const [showSecret, setShowSecret] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const guideCopy = useMemo(() => telegramGuideCopy(lang), [lang]);
@@ -225,8 +226,7 @@ export function TelegramPage() {
   const connectHost = isLanMode ? '127.0.0.1' : tg.host;
   const lanIp = tg.lan_ip ?? null;
   const lanProxyLink = tg.lan_tme_link || tg.lan_tg_link || null;
-  const ddSecret = tg.secret.startsWith('dd') ? tg.secret : `dd${tg.secret}`;
-
+  const ddSecret = tg.secret.length === 34 && tg.secret.startsWith('dd') ? tg.secret : `dd${tg.secret}`;
   const parsedPort = Number(portDraft.trim());
   const portValid = Number.isInteger(parsedPort) && parsedPort >= 1024 && parsedPort <= 65535;
   const normalizedDomains = cfDomainsDraft
@@ -251,7 +251,10 @@ export function TelegramPage() {
 
   const handleCopy = async (key: string, value: string) => {
     const ok = await copyToClipboard(value);
-    if (!ok) return;
+    if (!ok) {
+      showToast(lang === 'ru' ? 'Не удалось скопировать' : 'Could not copy to clipboard', 'error');
+      return;
+    }
     setCopiedKey(key);
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1800);
@@ -614,6 +617,13 @@ export function TelegramPage() {
           </div>
         )}
       </section>
+
+      <Tele2DrivePanel
+        tg={tg}
+        linux={state.platform === 'linux'}
+        copied={copiedKey === 'drive-link'}
+        onCopy={() => void handleCopy('drive-link', tg.tme_link)}
+      />
 
       {/* Quick 3-Step Setup & Manual Copy Card */}
       <section data-snow-surface="true" className="surface-card overflow-hidden">

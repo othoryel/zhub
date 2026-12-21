@@ -68,6 +68,7 @@ echo "[zhub] Удаляю установленные файлы..."
 rm -f \
   /usr/local/bin/zhub \
   /usr/local/bin/zhub-daemon \
+  /usr/local/bin/tg-ws-proxy \
   /etc/systemd/system/zhub-daemon.service \
   /etc/systemd/system/zhub-daemon.socket \
   /etc/sysusers.d/zhub.conf \

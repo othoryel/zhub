@@ -68,6 +68,46 @@ function formatSentenceLabel(raw: string): string {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase();
 }
 
+export function StartupOptions() {
+  const state = useZhubStore(s=>s.state);
+  const ru = useZhubStore(s=>s.lang) === 'ru';
+  const update = useZhubStore(s=>s.updateSettings);
+  if (!state) return null;
+  const vpn = state.startup_vpn_profile || '';
+  const zapret = state.zapret_on_boot ?? true;
+  const profiles = state.profiles.filter(p => !zapret || acceptsCombined(p.kind));
+  const selected = profiles.find(p=>p.id === vpn);
+  const canCombine = !vpn || state.profiles.some(p=>p.id === vpn && acceptsCombined(p.kind));
+  const preferred = profiles.find(p=>p.id === state.active_profile) ?? profiles[0];
+  const mode = zapret ? (vpn ? 'Zapret + VPN' : 'Zapret') : vpn ? 'VPN' : (ru?'Выключен':'Off');
+  return <div className="space-y-3">
+    <div className="flex items-center gap-2">
+      <Shield size={16} className="text-[var(--accent)]"/>
+      <h2 className="text-[14px] font-medium">{ru?'Автозапуск':'Startup'}</h2>
+      <span className="tag-mono">{mode}</span>
+    </div>
+    <div className="flex flex-wrap gap-x-6 gap-y-3 text-[13px]">
+      <div className="flex items-center gap-2">
+        <CompactSwitch checked={zapret} disabled={!zapret && !canCombine} ariaLabel={ru?'Автозапуск Zapret':'Start Zapret automatically'} onChange={next=>void update({zapret_on_boot:next})}/> Zapret
+      </div>
+      <div className="flex items-center gap-2">
+        <CompactSwitch checked={!!vpn} disabled={!vpn && !preferred} ariaLabel={ru?'Автозапуск VPN':'Start VPN automatically'} onChange={next=>void update({startup_vpn_profile:next ? preferred.id : ''})}/> VPN
+      </div>
+    </div>
+    {!!vpn && <div className="max-w-sm"><Select value={selected?.id ?? ''} options={profiles.map(p=>({value:p.id,label:p.name,description:p.kind}))}
+      placeholder={ru?'Выберите профиль VPN':'Choose a VPN profile'} ariaLabel={ru?'Профиль для автозапуска':'Startup profile'}
+      onChange={id=>void update({startup_vpn_profile:id})}/></div>}
+    <div className="text-[12px] text-[var(--text-secondary)]">
+      {state.platform==='windows' ? (ru?'При запуске ZHub.':'When ZHub opens.') : (ru?'При запуске службы ZHub.':'When the ZHub service starts.')}
+      {' '}{ru?'Включите оба переключателя для совместного запуска.':'Enable both switches to start together.'}
+      {((vpn && !selected) || !profiles.length || !canCombine) &&
+        <p className="text-[var(--status-warn)]">{!state.profiles.length ? (ru?'Для VPN добавьте профиль.':'Add a VPN profile first.') :
+          vpn && !selected ? (ru?'Выберите доступный профиль VPN.':'Choose an available VPN profile.') :
+          t(ru?'ru':'en','combined.profileHelp')}</p>}
+    </div>
+  </div>;
+}
+
 function CompactSwitch({
   checked,
   onChange,
@@ -122,6 +162,8 @@ export function HomePage() {
   const setMode = useZhubStore((s) => s.setMode);
   const connectVpn = useZhubStore((s) => s.connectVpn);
   const showToast = useZhubStore((s) => s.showToast);
+  const recoverNetwork = useZhubStore((s) => s.recoverNetwork);
+  const [recoverConfirm, setRecoverConfirm] = useState(false);
   const updateSettings = useZhubStore((s) => s.updateSettings);
   const runCheck = useZhubStore((s) => s.runCheck);
   const runFailover = useZhubStore((s) => s.runFailover);
@@ -325,17 +367,6 @@ export function HomePage() {
     }
     if (target !== 'off' && state.platform === 'windows' && !state.capabilities.is_admin) {
       showToast(t(lang, 'combined.admin'), 'error');
-      return;
-    }
-    const needsTun =
-      target === 'combined' ||
-      (target === 'zapret' &&
-        (state.combined_default_route === 'direct' ||
-          state.combined_rules.some((r) => r.route === 'direct'))) ||
-      (target === 'vpn' && state.profiles.some((p) => p.id === server && acceptsCombined(p.kind)));
-    if (needsTun && !state.capabilities.singbox_found) {
-      showToast(t(lang, 'combined.missing'), 'info');
-      setPage('settings');
       return;
     }
     setSwitchingMode(true);
@@ -849,6 +880,44 @@ export function HomePage() {
             <ArrowUpRight className="w-4 h-4" strokeWidth={1.6} />
           </button>
         </div>
+      </section>
+
+      <section data-snow-surface="true" className="surface-card px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 space-y-1">
+          <StartupOptions/>
+          {state.mode!=='off' && <p className="text-[12px] text-[var(--status-ok)]">{lang==='ru'?'Сейчас работает':'Running now'} · {state.mode==='combined'?'Zapret + VPN':state.mode==='vpn'?'VPN':'Zapret'}</p>}
+          {state.mode==='off' && (state.zapret_on_boot || state.startup_vpn_profile) &&
+            <button type="button" className="btn-secondary" disabled={switchingMode || (!!state.startup_vpn_profile && !state.profiles.some(p=>p.id===state.startup_vpn_profile && (!state.zapret_on_boot || acceptsCombined(p.kind))))}
+              onClick={()=>void start(state.startup_vpn_profile ? state.zapret_on_boot ? 'combined' : 'vpn' : 'zapret',state.startup_vpn_profile || undefined)}>
+              {lang==='ru'?'Включить сейчас':'Start now'}
+            </button>}
+          {state.platform==='windows' && !state.autostart && <button className="text-[12px] text-[var(--accent)] block" onClick={()=>void updateSettings({autostart:true})}>{lang==='ru'?'Запускать ZHub при входе в Windows':'Start ZHub at Windows sign-in'}</button>}
+          <div className="pt-2 text-[12.5px] text-[var(--text-secondary)]">
+            {state.boot_report ? <>
+             <p>{lang==='ru'?'При загрузке':'At startup'} · {new Date(state.boot_report.created_at*1000).toLocaleString(lang==='ru'?'ru-RU':'en-GB')}</p>
+             <p>{state.boot_report.detail === 'Zapret + VPN started' ? (lang==='ru'?'Запустились Zapret и VPN.':'Zapret and VPN started.') :
+              state.boot_report.detail === 'VPN started' ? (lang==='ru'?'VPN запустился.':'VPN started.') :
+              state.boot_report.detail === 'VPN startup failed' ? (lang==='ru'?'VPN не запустился. Проверьте профиль и журнал.':'VPN failed to start. Check the profile and log.') :
+              state.boot_report.detail === 'Startup suppressed by manual off' ? (lang==='ru'?'Автозапуск приостановлен после ручного отключения.':'Startup paused after a manual stop.') :
+              state.boot_report.zapret_raised ? (lang==='ru'?'Zapret запустился успешно.':'Zapret started successfully.') :
+              state.boot_report.detail.includes('manual off') ? (lang==='ru'?'Zapret выключили вручную, поэтому он не запустился автоматически.':'Zapret was manually stopped for this boot. You can start it now.') :
+              state.boot_report.detail.includes('disabled') ? (lang==='ru'?'На момент загрузки автозапуск был выключен.':'Automatic startup was disabled at boot.') :
+              (lang==='ru'?'Zapret не запустился. Проверьте установку и стратегию.':'Zapret did not start. Check installation and strategy.')}</p>
+             <details className="mt-2"><summary className="cursor-pointer">{lang==='ru'?'Подробнее о загрузке':'Startup details'}</summary>
+              {state.boot_report.zapret_raised && <p>{state.boot_report.strategy}</p>}
+              <p>{lang==='ru'?'Сервисы':'Services'} · {state.boot_report.monitored_ok}/{state.boot_report.monitored_total} · {lang==='ru'?'Исправлений':'Fixes'} {state.boot_report.auto_fixes}</p>
+              {state.boot_report.vpn_domains.length>0&&<p>VPN · {state.boot_report.vpn_domains.join(', ')}</p>}
+             </details>
+            </> : (lang==='ru'?'Отчёт появится автоматически после загрузки.':'The report appears automatically after startup.')}
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => { if (!recoverConfirm) { setRecoverConfirm(true); return; } setRecoverConfirm(false); void recoverNetwork(); }}
+          className={recoverConfirm ? 'btn-secondary !text-[var(--status-err)] shrink-0' : 'btn-secondary shrink-0'}
+        >
+          {recoverConfirm ? (lang === 'ru' ? 'Точно остановить всё?' : 'Really stop everything?') : (lang === 'ru' ? 'Восстановить сеть' : 'Recover network')}
+        </button>
       </section>
 
       {/* Lower Telemetry Grid: Monitored Services & Recent Events */}

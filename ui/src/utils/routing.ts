@@ -6,6 +6,24 @@ export function acceptsCombined(kind: string): boolean {
   return !['openvpn', 'amneziawg'].includes(kind.toLowerCase());
 }
 
+export function missingComponent(kind: string, caps: AppState['capabilities']): string | null {
+  switch (kind.trim().toLowerCase()) {
+    case 'openvpn': return caps.openvpn_found ? null : 'OpenVPN';
+    case 'amneziawg': return caps.amneziawg_found ? null : 'AmneziaWG';
+    default: return caps.singbox_found ? null : 'sing-box';
+  }
+}
+
+export function missingSingbox(state: AppState | null, mode: string, id?: string): boolean {
+  if (!state || state.capabilities.singbox_found) return false;
+  if (mode === 'combined') return true;
+  if (mode === 'zapret') {
+    return state.combined_default_route === 'direct' || state.combined_rules.some((r) => r.route === 'direct')
+      || (state.domain_rules ?? []).some((r) => r.route === 'direct');
+  }
+  return mode === 'vpn' && state.profiles.some((p) => p.id === id && acceptsCombined(p.kind));
+}
+
 export function processKey(value: string, linux: boolean, combined = false): string {
   const clean = value.trim();
   if (linux) return combined || clean.startsWith('/') ? clean : clean.replace(/\.exe$/i, '');
@@ -33,4 +51,35 @@ export function acceptState(current: AppState | null, next: AppState, sourceEven
     return sourceEvent;
   }
   return next.revision >= current.revision;
+}
+
+
+export function normalizeDomainRule(raw: string): string | null {
+  let value = raw.trim();
+  if (value.startsWith('*.')) value = value.slice(2);
+  while (value.endsWith('.')) value = value.slice(0, -1);
+  if (!value) return null;
+  if (value.startsWith('[') && value.endsWith(']')) {
+    try { return new URL(`http://${value}/`).hostname.slice(1, -1).toLowerCase(); }
+    catch { return null; }
+  }
+  if ((value.match(/:/g) ?? []).length >= 2) {
+    try { return new URL(`http://[${value}]/`).hostname.slice(1, -1).toLowerCase(); }
+    catch { return null; }
+  }
+  if (/^[0-9.]+$/.test(value)) {
+    const parts = value.split('.');
+    if (parts.length !== 4 || parts.some((x) => !/^(0|[1-9][0-9]*)$/.test(x) || Number(x) > 255)) return null;
+    return parts.map((x) => String(Number(x))).join('.');
+  }
+  if (!/^[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+$/u.test(value)) return null;
+  if (value.split('.').some((label) => label.startsWith('-') || label.endsWith('-'))) return null;
+  let host: string;
+  try { host = new URL(`http://${value}/`).hostname.toLowerCase(); } catch { return null; }
+  if (host.length > 253 || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$/.test(host)) return null;
+  return host;
+}
+
+export function validDomain(raw: string): boolean {
+  return normalizeDomainRule(raw) !== null;
 }

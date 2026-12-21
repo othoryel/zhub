@@ -5,7 +5,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::sync::{broadcast, Mutex, Semaphore};
 use zhub_core::platform::AppPaths;
 use zhub_core::{
-    AppEvent, AppManager, AppRouteRule, GameSettingsPatch, SaveZapretConfigRequest, SettingsPatch,
+    AppEvent, AppManager, AppRouteRule, DomainRouteRule, GameSettingsPatch, SaveZapretConfigRequest, SettingsPatch, WatchEntry,
     TgProxySettingsPatch, UiPrefsPatch, ZapretConfig, ZHUB_VERSION,
 };
 
@@ -210,6 +210,11 @@ async fn dispatch_rpc(manager: &Arc<AppManager>, req: RpcRequest) -> RpcResponse
             RpcResponse::from_result(id, manager.diagnose_installation().await)
         }
         "diagnose_network" => RpcResponse::from_result(id, manager.diagnose_network().await),
+        "diagnose_site" => match param_str(&params, "url") {
+            Some(url) => RpcResponse::from_result(id, manager.diagnose_site(url).await),
+            None => RpcResponse::err(id, "missing required string parameter 'url'"),
+        },
+        "recover_network" => RpcResponse::from_result(id, manager.recover_network().await),
         "update_game_settings" => {
             let patch_val = extract_wrapped_or_flat(&params, "patch");
             match serde_json::from_value::<GameSettingsPatch>(patch_val) {
@@ -322,6 +327,55 @@ async fn dispatch_rpc(manager: &Arc<AppManager>, req: RpcRequest) -> RpcResponse
                 (_, None) => RpcResponse::err(id, "missing required string parameter 'default_route'"),
             }
         }
+        "save_domain_rules" => {
+            let rules_res = params
+                .get("domain_rules")
+                .cloned()
+                .ok_or_else(|| "missing required parameter 'domain_rules'".to_string())
+                .and_then(|v| {
+                    serde_json::from_value::<Vec<DomainRouteRule>>(v)
+                        .map_err(|e| format!("invalid 'domain_rules' parameter: {e}"))
+                });
+            match rules_res {
+                Ok(rules) => RpcResponse::from_result(id, manager.save_domain_rules(rules).await),
+                Err(e) => RpcResponse::err(id, e),
+            }
+        }
+        "save_watchlist" => {
+            let entries_res = params
+                .get("watchlist")
+                .cloned()
+                .ok_or_else(|| "missing required parameter 'watchlist'".to_string())
+                .and_then(|v| {
+                    serde_json::from_value::<Vec<WatchEntry>>(v)
+                        .map_err(|e| format!("invalid 'watchlist' parameter: {e}"))
+                });
+            match entries_res {
+                Ok(entries) => {
+                    let remove = match params.get("remove_domains").filter(|v| !v.is_null()) {
+                        Some(value) => match serde_json::from_value::<Vec<String>>(value.clone()) {
+                            Ok(domains) => domains,
+                            Err(e) => return RpcResponse::err(id, format!("invalid remove_domains: {e}")),
+                        },
+                        None => Vec::new(),
+                    };
+                    RpcResponse::from_result(id, manager.save_watchlist_and_remove(entries, remove).await)
+                }
+                Err(e) => RpcResponse::err(id, e),
+            }
+        }
+        "fix_site_now" => match param_str(&params, "watch_id") {
+            Some(watch_id) => {
+                RpcResponse::from_result(id, manager.fix_site_now(&watch_id).await)
+            }
+            None => RpcResponse::err(id, "missing required string parameter 'watch_id'"),
+        },
+        "rollback_site_fix" => match param_str(&params, "watch_id") {
+            Some(watch_id) => {
+                RpcResponse::from_result(id, manager.rollback_site_fix(&watch_id).await)
+            }
+            None => RpcResponse::err(id, "missing required string parameter 'watch_id'"),
+        },
         "import_vpn_profiles" => match param_str(&params, "text") {
             Some(text) => {
                 let name = param_str(&params, "name");
@@ -350,6 +404,7 @@ async fn dispatch_rpc(manager: &Arc<AppManager>, req: RpcRequest) -> RpcResponse
             Some(gk) => RpcResponse::from_result(id, manager.delete_vpn_group(gk).await),
             None => RpcResponse::err(id, "missing required string parameter 'group_key'"),
         },
+        "refresh_vpn_components" => RpcResponse::from_result(id, Ok::<_, String>(manager.refresh_vpn_components())),
         "install_singbox" => RpcResponse::from_result(id, manager.install_singbox().await),
         "connect_combined" => match param_str(&params, "id") {
             Some(profile) => RpcResponse::from_result(id, manager.connect_combined(profile).await),
@@ -358,6 +413,10 @@ async fn dispatch_rpc(manager: &Arc<AppManager>, req: RpcRequest) -> RpcResponse
         "connect_vpn" => match param_str(&params, "id") {
             Some(vpn_id) => RpcResponse::from_result(id, manager.connect_vpn(vpn_id).await),
             None => RpcResponse::err(id, "missing required string parameter 'id'"),
+        },
+        "ping_vpn_batch" => match params.get("ids").and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok()) {
+            Some(ids) => RpcResponse::from_result(id, manager.ping_vpn_batch(ids).await),
+            None => RpcResponse::err(id, "missing profile IDs"),
         },
         "ping_vpn" => match param_str(&params, "id") {
             Some(vpn_id) => RpcResponse::from_result(id, manager.ping_vpn(vpn_id).await),
@@ -1199,8 +1258,8 @@ async fn main() {
 
     // Ensure any running Zapret process, VPN, TG WS Proxy, and firewall rules are cleaned up before exit.
     manager.stop_tg_proxy().await;
-    if let Err(err) = manager.set_mode("off".to_string()).await {
-        tracing::warn!("cleanup set_mode('off') returned: {err}");
+    if let Err(err) = manager.stop_for_shutdown().await {
+        tracing::warn!("cleanup stop_for_shutdown returned: {err}");
     }
     zhub_core::linux_fw::cleanup_stale_firewall();
     tracing::info!("zhub-daemon exited cleanly");

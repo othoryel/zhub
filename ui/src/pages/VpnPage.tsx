@@ -1,9 +1,12 @@
+import { IpFlag } from '../components/IpFlag';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   Check,
   ChevronDown,
+  CalendarDays,
+  Clock3,
   Copy,
   Download,
   FileUp,
@@ -15,8 +18,10 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { trafficInfo } from '../utils/networkView';
+import './NetworkTools.css';
 import { Hint } from '../components/Hint';
-import { acceptsCombined } from '../utils/routing';
+import { acceptsCombined, missingComponent } from '../utils/routing';
 import { VpnComponents } from '../components/VpnComponents';
 import { api } from '../api';
 import { t, type ResolvedLang } from '../i18n';
@@ -101,6 +106,27 @@ function formatProtocolBadge(kind: string): string {
     default:
       return k ? k.toUpperCase() : 'VPN';
   }
+}
+
+function formatBytes(bytes: number, ru: boolean): string {
+  const scale = Math.max(0, Math.min(4, Math.floor(Math.log(Math.max(1, bytes)) / Math.log(1024))));
+  const units = ru ? ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'] : ['B', 'KB', 'MB', 'GB', 'TB'];
+  return (bytes / (1024 ** scale)).toLocaleString(ru ? 'ru-RU' : 'en-US', {maximumFractionDigits: 1}) + ' ' + units[scale];
+}
+
+function subDate(ts: number, ru: boolean, time = false): string {
+  const d = new Date(ts * 1000);
+  return new Intl.DateTimeFormat(ru ? 'ru-RU' : 'en-GB', {
+    day: 'numeric', month: 'short',
+    year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
+    ...(time ? {hour: '2-digit', minute: '2-digit'} : {}),
+  }).format(d);
+}
+
+function serverCount(n: number, ru: boolean) {
+  if (!ru) return n + (n === 1 ? ' server' : ' servers');
+  const unit = new Intl.PluralRules('ru').select(n);
+  return n + ' ' + (unit === 'one' ? 'сервер' : unit === 'few' ? 'сервера' : 'серверов');
 }
 
 function vpnCopy(lang: ResolvedLang, isLinux: boolean) {
@@ -232,6 +258,7 @@ export function VpnPage() {
   const copy = vpnCopy(lang, isLinux);
   const profiles = state?.profiles ?? [];
 
+  const pingOrder = useRef<string[]>([]);
   const groups = useMemo<ProfileGroup[]>(() => {
     const map = new Map<string, ProfileGroup>();
     for (const prof of profiles) {
@@ -276,8 +303,10 @@ export function VpnPage() {
 
     const result = Array.from(map.values());
     if (sortMode === 'ping') {
+      const frozen = new Map(pingOrder.current.map((id,i)=>[id,i]));
       for (const group of result) {
         group.profiles = [...group.profiles].sort((a, b) => {
+          if (group.key === pingingGroupKey) return (frozen.get(a.id) ?? Infinity) - (frozen.get(b.id) ?? Infinity);
           const aOk = Boolean(a.ping?.ok && a.ping.ms !== null);
           const bOk = Boolean(b.ping?.ok && b.ping.ms !== null);
           if (aOk && bOk) {
@@ -290,7 +319,7 @@ export function VpnPage() {
       }
     }
     return result;
-  }, [profiles, sortMode, copy.manualGroup, copy.subFallback]);
+  }, [profiles, sortMode, pingingGroupKey, copy.manualGroup, copy.subFallback]);
 
   if (!state) return null;
 
@@ -373,32 +402,17 @@ export function VpnPage() {
 
   const handlePingGroup = async (group: ProfileGroup) => {
     if (pingingGroupKey) return;
+    pingOrder.current = group.profiles.map(p => p.id);
     setPingingGroupKey(group.key);
     try {
       const ids = group.profiles.map((p) => p.id);
-      const batchSize = 4;
-      for (let i = 0; i < ids.length; i += batchSize) {
-        const batch = ids.slice(i, i + batchSize);
-        setPingingIds((prev) => {
-          const next = { ...prev };
-          for (const id of batch) next[id] = true;
-          return next;
-        });
-        await Promise.allSettled(
-          batch.map(async (id) => {
-            try {
-              await pingVpn(id);
-            } finally {
-              setPingingIds((prev) => {
-                const next = { ...prev };
-                delete next[id];
-                return next;
-              });
-            }
-          }),
-        );
+      for (let i = 0; i < ids.length; i += 32) {
+        const batch = ids.slice(i, i + 32);
+        setPingingIds(Object.fromEntries(batch.map(id => [id, true])));
+        await pingVpn(batch);
       }
     } finally {
+      setPingingIds({});
       setPingingGroupKey(null);
     }
   };
@@ -498,6 +512,19 @@ export function VpnPage() {
           {lang==='ru'?'Компоненты VPN':'VPN components'}
         </button>
       </div>
+      {Array.from(new Set(state.profiles.map(p => missingComponent(p.kind, state.capabilities))))
+        .filter(Boolean).map(name => (
+          <div key={name} role="status" className="surface-card flex items-center justify-between gap-3 bg-[var(--status-warn-soft)] px-4 py-3 text-[var(--status-warn)]">
+            <span className="text-[13px]">
+              {lang === 'ru'
+                ? `Для подключения некоторых профилей требуется ${name}. Установите его в разделе «Компоненты VPN».`
+                : `Install ${name} under VPN components to connect the affected profiles.`}
+            </span>
+            {!componentsOpen && <button type="button" className="btn-secondary" onClick={() => setComponentsOpen(true)}>
+              {lang === 'ru' ? 'Показать компоненты' : 'Show components'}
+            </button>}
+          </div>
+        ))}
       {componentsOpen && <VpnComponents/>}
 
       {needsLinuxDaemon && (
@@ -722,6 +749,12 @@ export function VpnPage() {
               (state.mode === 'vpn' || state.mode === 'combined') &&
               Boolean(state.active_profile) &&
               group.profiles.some((p) => p.id === state.active_profile);
+            const subMeta = group.subscriptionId ? state.subscriptions?.[group.subscriptionId] : undefined;
+            const traffic = trafficInfo(subMeta);
+            const ru = lang === 'ru';
+            const expiry = subMeta?.expire || null;
+            const expired = expiry != null && expiry * 1000 <= Date.now();
+            const refresh = subMeta?.next_refresh_at || null;
             const isRefreshing =
               Boolean(group.subscriptionId) && refreshingSubId === group.subscriptionId;
             const isPingingGroup = pingingGroupKey === group.key;
@@ -732,65 +765,47 @@ export function VpnPage() {
               <section
                 key={group.key}
                 data-snow-surface="true"
-                className="surface-card overflow-hidden"
+                className="surface-card overflow-hidden vpn-group"
               >
-                {/* Accordion Header */}
-                <div
-                  role="button"
-                  tabIndex={0}
-                  aria-expanded={!isCollapsed}
-                  onClick={() => toggleGroup(group.key)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      toggleGroup(group.key);
-                    }
-                  }}
-                  className="px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 cursor-pointer select-none hover:bg-[var(--bg-hover)] transition-colors focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)]"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                    <ChevronDown
-                      className={`w-4 h-4 text-[var(--text-secondary)] shrink-0 transition-transform duration-150 ${
-                        isCollapsed ? '-rotate-90' : 'rotate-0'
-                      }`}
-                      strokeWidth={1.6}
-                    />
-
-                    {hasConnected && (
-                      <span
-                        className="w-2 h-2 rounded-full shrink-0 animate-pulse"
-                        style={{ backgroundColor: 'var(--status-ok)' }}
-                      />
-                    )}
-
-                    <span className="text-[13.5px] font-medium text-[var(--text-primary)] truncate">
-                      {group.title}
-                    </span>
-
-                    <span className="tag-mono tabular-nums shrink-0">
-                      {group.profiles.length} {copy.serversUnit}
-                    </span>
-
-                    {group.isSubscription && group.sourceHost && (
-                      <span className="tag-mono truncate max-w-[200px] hidden sm:inline-flex">
-                        {group.sourceHost}
+                <div className="vpn-heading">
+                  <button type="button" className="vpn-summary" aria-expanded={!isCollapsed}
+                    onClick={() => toggleGroup(group.key)}>
+                    <ChevronDown size={16} className={isCollapsed ? '-rotate-90' : ''} />
+                    <span className="vpn-identity">
+                      <span className="vpn-title">
+                        {hasConnected && <span className="net-dot" style={{background:'var(--status-ok)'}} />}
+                        <strong title={group.title}>{group.title}</strong>
                       </span>
-                    )}
-                  </div>
-
-                  {/* Right-aligned group actions */}
-                  <div
-                    className="flex items-center gap-1.5 shrink-0"
-                    onClick={(e) => e.stopPropagation()}
-                    onKeyDown={(e) => e.stopPropagation()}
-                  >
+                      <span className="vpn-meta">
+                        <span className="vpn-count">{serverCount(group.profiles.length, ru)}</span>
+                        {group.sourceHost && <span className="vpn-source" title={group.sourceHost}>{group.sourceHost}</span>}
+                      </span>
+                    </span>
+                    {group.isSubscription && <span className="vpn-calendar">
+                      {expiry && <span style={{color: expired ? 'var(--status-err)' : 'var(--text-secondary)'}}>
+                        <CalendarDays size={13} />{expired ? (ru ? 'Истекла ' : 'Expired ') : (ru ? 'До ' : 'Until ')}{subDate(expiry, ru)}
+                      </span>}
+                      {subMeta?.last_error ? (
+                        <span style={{color:'var(--status-err)'}} title={subMeta.last_error}><AlertTriangle size={13} />
+                          {ru ? 'Сбой обновления' : 'Refresh failed'}
+                        </span>
+                      ) : refresh && <span title={new Date(refresh * 1000).toLocaleString(ru ? 'ru-RU' : 'en-US')}>
+                        <Clock3 size={13} />{ru ? 'Обновление ' : 'Refresh '}{subDate(refresh, ru, true)}
+                      </span>}
+                    </span>}
+                    {traffic && <span className="vpn-quota" title={serverCount(group.profiles.length, ru) + ' · ' + (ru ? 'Лимит ' : 'Limit ') + formatBytes(subMeta!.total!, ru)}>
+                      <span>{ru ? 'Осталось ' : ''}<b>{formatBytes(traffic.remaining, ru)}</b>{ru ? '' : ' left'}</span>
+                      <span className="vpn-bar"><span style={{width: traffic.percent + '%', background: traffic.percent <= 10 ? 'var(--status-warn)' : 'var(--accent)'}} /></span>
+                    </span>}
+                  </button>
+                  <div className="vpn-actions">
                     {group.isSubscription && group.subscriptionId && (
                       <button
                         type="button"
                         disabled={Boolean(refreshingSubId)}
                         onClick={() => void handleRefreshSubscription(group.subscriptionId!)}
                         className="btn-secondary !min-h-[28px] !px-2.5 !text-[12px]"
-                        title={copy.refreshSub}
+                        title={copy.refreshSub} aria-label={copy.refreshSub}
                       >
                         <RefreshCw
                           className={`w-3.5 h-3.5 text-[var(--text-secondary)] ${
@@ -807,7 +822,7 @@ export function VpnPage() {
                       disabled={Boolean(pingingGroupKey)}
                       onClick={() => void handlePingGroup(group)}
                       className="btn-secondary !min-h-[28px] !px-2.5 !text-[12px]"
-                      title={copy.pingGroup}
+                      title={copy.pingGroup} aria-label={copy.pingGroup}
                     >
                       {isPingingGroup ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.6} />
@@ -842,6 +857,7 @@ export function VpnPage() {
                   </div>
                 </div>
 
+                {!isCollapsed && subMeta?.last_error && <div role="status" className="px-4 pb-3 text-xs text-[var(--status-err)] break-words">{subMeta.last_error}</div>}
                 {/* Collapsible Profile Rows */}
                 {!isCollapsed && (
                   <div className="border-t border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)]">
@@ -850,6 +866,7 @@ export function VpnPage() {
                         (state.mode === 'vpn' || state.mode === 'combined') && state.active_profile === prof.id;
                       const isPinging = Boolean(pingingIds[prof.id]);
                       const isConnecting = connectingId === prof.id;
+                      const missing = missingComponent(prof.kind, state.capabilities);
                       const unsupported = (state.mode === 'combined' || state.mode === 'zapret') && !acceptsCombined(prof.kind);
 
                       return (
@@ -882,8 +899,11 @@ export function VpnPage() {
                               </div>
                               <div className="text-[12px] font-mono text-[var(--text-tertiary)] tabular-nums truncate mt-0.5">
                                 {prof.server}
-                                {prof.port ? `:${prof.port}` : ''}
+                                {prof.port ? `:${prof.port}` : ''}<IpFlag ip={prof.server}/>
                               </div>
+                              {missing && <div className="text-[12px] text-[var(--status-warn)]">
+                                {lang === 'ru' ? 'Требуется' : 'Requires'} {missing}
+                              </div>}
                             </div>
                           </div>
 
@@ -909,7 +929,7 @@ export function VpnPage() {
 
                             <button
                               type="button"
-                              disabled={isPinging}
+                              disabled={isPinging || !!pingingGroupKey}
                               onClick={() => void handlePing(prof.id)}
                               className="btn-secondary !min-h-[32px] !px-2.5 !text-[12.5px] min-w-[78px] justify-center shrink-0"
                             >
@@ -926,8 +946,8 @@ export function VpnPage() {
 
                             <button
                               type="button"
-                              disabled={Boolean(connectingId) || unsupported}
-                              title={unsupported ? t(lang, 'combined.profileHelp') : undefined}
+                              disabled={Boolean(connectingId) || (!isConnected && (unsupported || !!missing))}
+                              title={unsupported ? t(lang, 'combined.profileHelp') : missing ?? undefined}
                               onClick={() => void handleToggleConnect(prof.id, isConnected)}
                               className={
                                 isConnected

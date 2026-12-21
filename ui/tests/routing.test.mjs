@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { acceptsCombined, processKey, splitRules, validProcess, acceptState } from '../src/utils/routing.ts';
+import { missingSingbox, acceptsCombined, processKey, splitRules, validProcess, acceptState, normalizeDomainRule, validDomain } from '../src/utils/routing.ts';
 
 test('combined mode requires a built-in sing-box profile', () => {
   for (const kind of ['openvpn', 'AmneziaWG']) assert.equal(acceptsCombined(kind), false);
@@ -40,4 +40,36 @@ test('revision order is scoped to the current manager, only trusted events chang
   assert.equal(acceptState(linux(3, false), linux(51, true), false), false);
   assert.equal(acceptState(linux(21, true), linux(20, true), true), false);
   assert.equal(acceptState(linux(3, true), linux(4, true), false), true);
+});
+
+test('a missing sing-box blocks only the modes that need it', () => {
+  const state = {
+    capabilities: { singbox_found: false },
+    profiles: ['openvpn', 'amneziawg', 'wireguard'].map(kind => ({ id: kind, kind })),
+    combined_rules: [], combined_default_route: 'zapret',
+  };
+  for (const id of ['openvpn', 'amneziawg']) assert.equal(missingSingbox(state, 'vpn', id), false);
+  assert.equal(missingSingbox(state, 'vpn', 'wireguard'), true);
+  assert.equal(missingSingbox(state, 'combined'), true);
+  assert.equal(missingSingbox(state, 'zapret'), false);
+  state.domain_rules = [{domain_suffix: 'example.org', route: 'direct'}];
+  assert.equal(missingSingbox(state, 'zapret'), true);
+  state.domain_rules = [];
+  state.combined_rules.push({ route: 'direct' });
+  assert.equal(missingSingbox(state, 'zapret'), true);
+  assert.equal(missingSingbox(state, 'off'), false);
+  state.capabilities.singbox_found = true;
+  assert.equal(missingSingbox(state, 'combined'), false);
+});
+
+test('domain rules normalize suffixes, punycode and IP literals', () => {
+  assert.equal(normalizeDomainRule(' *.Example.COM. '), 'example.com');
+  assert.equal(normalizeDomainRule('пример.рф'), 'xn--e1afmkfd.xn--p1ai');
+  assert.equal(normalizeDomainRule('[2001:DB8::1]'), '2001:db8::1');
+  assert.equal(normalizeDomainRule('192.0.2.10'), '192.0.2.10');
+  assert.equal(validDomain('*.example.com'), true);
+  for (const s of ['https://example.com', 'example.com/path', 'bad_host.example', 'example', '-bad.example', 'exa mple.com']) {
+    assert.equal(validDomain(s), false, s);
+    assert.equal(normalizeDomainRule(s), null, s);
+  }
 });

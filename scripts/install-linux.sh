@@ -305,7 +305,7 @@ do_privileged_install() {
   local bin_dir="${ZHUB_BIN_DIR:-}"
   local pm="${ZHUB_PKG_MANAGER:-unknown}"
   [[ "$EUID" -eq 0 ]] || die "Внутренняя фаза установки требует прав root."
-  [[ -n "$bin_dir" && -f "$bin_dir/zhub" && -f "$bin_dir/zhub-daemon" ]] || die "Не найдены собранные бинарники zhub и zhub-daemon в '$bin_dir'."
+  [[ -n "$bin_dir" && -f "$bin_dir/zhub" && -f "$bin_dir/zhub-daemon" && -f "$bin_dir/tg-ws-proxy" ]] || die "Не найдены собранные бинарники zhub, zhub-daemon и tg-ws-proxy в '$bin_dir'."
 
   log "Создаю группу zhub и настраиваю каталоги..."
   groupadd -f zhub
@@ -329,6 +329,7 @@ do_privileged_install() {
   log "Устанавливаю бинарники в /usr/local/bin..."
   install -Dm755 "$bin_dir/zhub" /usr/local/bin/zhub
   install -Dm755 "$bin_dir/zhub-daemon" /usr/local/bin/zhub-daemon
+  install -Dm755 "$bin_dir/tg-ws-proxy" /usr/local/bin/tg-ws-proxy
 
   log "Устанавливаю ярлык, иконку, Polkit и systemd-юниты..."
   install -Dm644 "$ROOT/assets/zhub.svg" /usr/share/icons/hicolor/scalable/apps/zhub.svg
@@ -392,7 +393,7 @@ do_privileged_install() {
   echo "============================================================"
   echo "  zhub успешно установлен!"
   echo "============================================================"
-  echo "  Бинарники: /usr/local/bin/zhub, /usr/local/bin/zhub-daemon"
+  echo "  Бинарники: /usr/local/bin/zhub, /usr/local/bin/zhub-daemon, /usr/local/bin/tg-ws-proxy"
   echo "  Конфиг:    /etc/zhub (владелец UID: ${TARGET_UID})"
   echo "  Данные:    /var/lib/zhub"
   echo "  Сокет:     /run/zhub/zhub.sock ($([[ "$sock_ready" -eq 1 ]] && echo 'работает' || echo 'не запущен'))"
@@ -440,10 +441,10 @@ fi
 
 NEED_RUST=1
 BIN_DIR=""
-if [[ -f "$ROOT/bin/zhub" && -f "$ROOT/bin/zhub-daemon" ]]; then
+if [[ -f "$ROOT/bin/zhub" && -f "$ROOT/bin/zhub-daemon" && -f "$ROOT/bin/tg-ws-proxy" ]]; then
   NEED_RUST=0
   BIN_DIR="$ROOT/bin"
-  log "Найдены готовые бинарники (bin/zhub, bin/zhub-daemon) — пропускаю сборку Rust."
+  log "Найдены готовые бинарники (bin/zhub, bin/zhub-daemon, bin/tg-ws-proxy) — пропускаю сборку Rust."
 fi
 
 if [[ "$SKIP_DEPS" -eq 0 ]]; then
@@ -484,14 +485,14 @@ if [[ "$NEED_RUST" -eq 1 ]]; then
     BUILD_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
   fi
 
-  log "Собираю Rust-бинарники (zhub и zhub-daemon) от имени пользователя ${TARGET_USER}..."
+  log "Собираю Rust-бинарники (zhub, zhub-daemon и tg-ws-proxy) от имени пользователя ${TARGET_USER}..."
   # Build separately because zhub-daemon has no `custom-protocol` Cargo feature.
   run_as_target_user env CARGO_TARGET_DIR="$BUILD_TARGET_DIR" cargo build --release --manifest-path "$ROOT/Cargo.toml" -p zhub-tauri --features custom-protocol
   run_as_target_user env CARGO_TARGET_DIR="$BUILD_TARGET_DIR" cargo build --release --manifest-path "$ROOT/Cargo.toml" -p zhub-daemon
   BIN_DIR="$BUILD_TARGET_DIR/release"
 fi
 
-[[ -f "$BIN_DIR/zhub" && -f "$BIN_DIR/zhub-daemon" ]] || die "Не удалось найти бинарники zhub и zhub-daemon в '$BIN_DIR'."
+[[ -f "$BIN_DIR/zhub" && -f "$BIN_DIR/zhub-daemon" && -f "$BIN_DIR/tg-ws-proxy" ]] || die "Не удалось найти бинарники zhub, zhub-daemon и tg-ws-proxy в '$BIN_DIR'."
 
 INTERNAL_ARGS=(--internal-install)
 if [[ "$NO_START" -eq 1 ]]; then
