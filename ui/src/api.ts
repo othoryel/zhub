@@ -210,7 +210,7 @@ function createDefaultZapretConfig(): ZapretConfig {
 function createInitialMockState(): AppState {
   const ts = nowSec();
   return {
-    version: '1.1.1',
+    version: '1.1',
     platform: MOCK_IS_LINUX ? 'linux' : 'windows',
     distro: MOCK_IS_LINUX ? 'arch' : null,
     distro_pretty: MOCK_IS_LINUX ? 'Arch Linux' : null,
@@ -506,8 +506,8 @@ function createInitialMockState(): AppState {
       lua_ready: true,
     },
     updates: {
-      zhub_current: '1.1.1',
-      zhub_latest: '1.1.1',
+      zhub_current: '1.1',
+      zhub_latest: '1.1',
       zhub_update_available: false,
       zhub_release_url: 'https://github.com/othoryel/zhub/releases',
       zhub_release_notes: '',
@@ -1475,10 +1475,10 @@ export const api = {
     if (isTauri()) return invoke<AppState>('check_updates');
     mockState.updates = {
       ...mockState.updates,
-      zhub_current: '1.1.1',
-      zhub_latest: '1.1.1',
+      zhub_current: '1.1',
+      zhub_latest: '1.1',
       zhub_update_available: false,
-      zhub_release_url: 'https://github.com/othoryel/zhub/releases/tag/v1.1.1',
+      zhub_release_url: 'https://github.com/othoryel/zhub/releases/tag/v1.1',
       zhub_release_notes: 'Improved DPI diagnostics, faster strategy scanner, UI polish.',
       zapret_installed: mockState.zapret_install.v1_version,
       zapret_latest: 'v72.14',

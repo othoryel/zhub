@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-pub const ZHUB_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const ZHUB_VERSION: &str = match env!("CARGO_PKG_VERSION").as_bytes() {
+    b"1.1.0" => "1.1",
+    _ => env!("CARGO_PKG_VERSION"),
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
