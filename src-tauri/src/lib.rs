@@ -25,12 +25,12 @@ use zhub_core::{
 };
 
 #[tauri::command]
-fn tele2drive_installed() -> bool {
-    zhub_core::tele2drive::installed()
+async fn tele2drive_installed() -> bool {
+    tokio::task::spawn_blocking(zhub_core::tele2drive::installed).await.unwrap_or(false)
 }
 
 #[tauri::command]
-async fn install_tele2drive(progress: tauri::ipc::Channel<u8>) -> Result<(), String> {
+async fn install_tele2drive(progress: tauri::ipc::Channel<u8>) -> Result<bool, String> {
     zhub_core::tele2drive::install(|percent| {
         let _ = progress.send(percent);
     }).await.map_err(String::from)
@@ -2189,6 +2189,8 @@ pub fn run() {
     let app = builder
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
+            #[cfg(target_os = "linux")]
+            zhub_core::tele2drive::watch_autostart();
             let manager = AppManager::new(AppPaths::discover());
             let daemon = LinuxDaemonClient::new();
             let shutdown_flag = Arc::new(AtomicBool::new(false));

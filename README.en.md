@@ -1,6 +1,6 @@
 [Русский](README.md) · **English**
 
-# ZHub 1.1 · Windows + Linux
+# ZHub 1.1.1 · Windows + Linux
 
 ZapretHub (ZHub) runs Zapret 2 and a VPN on Windows and Arch Linux. Choose a route for each app, then start either service or both with one click.
 
@@ -16,9 +16,9 @@ ZapretHub (ZHub) runs Zapret 2 and a VPN on Windows and Arch Linux. Choose a rou
 
 Back up settings before updating. An update can interrupt active connections. If a combined VPN session fails, ZHub tries to restore Zapret alone. Traffic can then leave without VPN protection.
 
-**Windows 10/11 x64.** [Verify the checksum](#sha256) and run the unsigned `ZHub-1.1-Setup-x64.exe`. Setup closes the installed copy. Launch, desktop shortcut and sign-in startup are independent finish options. For Portable, extract all four executables together and run `zhub.exe`.
+**Windows 10/11 x64.** [Verify the checksum](#sha256) and run the unsigned `ZHub-1.1.1-Setup-x64.exe`. Setup closes the installed copy. Launch, desktop shortcut and sign-in startup are independent finish options. For Portable, extract all four executables together and run `zhub.exe`.
 
-**Linux x86_64.** Extract `ZHub-1.1-Linux-x86_64.tar.gz`, enter the `ZHub` directory and run as a regular user.
+**Linux x86_64.** Extract `ZHub-1.1.1-Linux-x86_64.tar.gz`, enter the `ZHub` directory and run as a regular user.
 
 ```bash
 bash scripts/install-linux.sh
@@ -39,13 +39,13 @@ Compare the result with the matching entry in the supplied `SHA256SUMS.txt`.
 **Windows PowerShell**
 
 ```powershell
-Get-FileHash .\ZHub-1.1-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\ZHub-1.1.1-Setup-x64.exe -Algorithm SHA256
 ```
 
 **Arch Linux**
 
 ```bash
-sha256sum ZHub-1.1-Linux-x86_64.tar.gz
+sha256sum ZHub-1.1.1-Linux-x86_64.tar.gz
 ```
 
 </details>
@@ -96,7 +96,7 @@ On iPhone, open the `https://t.me/proxy?...` link in Telegram and confirm the co
 
 Open **Settings → Backup → Create**, choose a password and download the `.zhub` file. You'll need both the file and the password to restore it. Restoring replaces your current settings and rules.
 
-The earlier Python app used a different version sequence. If you're running 2.0, [download ZHub 1.1 manually](https://github.com/othoryel/zhub/releases).
+The earlier Python app used a different version sequence. If you're running 2.0, [download ZHub 1.1.1 manually](https://github.com/othoryel/zhub/releases).
 
 </details>
 

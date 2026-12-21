@@ -25,18 +25,20 @@ const preference = 'zhub.tele2drive.expanded';
 const useDriveInstall = create<{
   progress: number | null;
   finished: boolean;
+  current: boolean;
   errorCode: string;
   install: () => Promise<void>;
 }>((set, get) => ({
   progress: null,
   finished: false,
+  current: false,
   errorCode: '',
   async install() {
     if (get().progress !== null) return;
     set({ progress: 0, finished: false, errorCode: '' });
     try {
-      await api.installTele2drive((progress) => set({ progress }));
-      set({ finished: true });
+      const downloaded = await api.installTele2drive((progress) => set({ progress }));
+      set({ finished: true, current: !downloaded });
     } catch (e) {
       set({ errorCode: String(e) });
     } finally {
@@ -68,7 +70,7 @@ export function Tele2DrivePanel({
     }
   });
   const [busy, setBusy] = useState(false);
-  const { progress, finished, errorCode, install } = useDriveInstall();
+  const { progress, finished, current, errorCode, install } = useDriveInstall();
   const [installed, setInstalled] = useState(false);
 
   const [port, setPort] = useState(String(tg.settings.port));
@@ -121,6 +123,11 @@ export function Tele2DrivePanel({
       'Файл не прошёл проверку SHA-256. Установка остановлена.',
       'SHA-256 verification failed. Installation stopped.',
     ),
+    unknown_version: tr(
+      'TeleDrive найден, но определить версию не удалось. Проверьте обновления в самом TeleDrive.',
+      'Unable to determine the installed version. Check for updates in TeleDrive.',
+    ),
+    running: tr('TeleDrive уже запущен. Откройте его окно через значок в трее.', 'TeleDrive is already running. Open it from the system tray.'),
     appimage: tr(
       'Не удалось открыть AppImage. Проверьте FUSE или переустановите клиент.',
       'Unable to open the AppImage. Check FUSE or reinstall.',
@@ -203,9 +210,11 @@ export function Tele2DrivePanel({
               <button
                 className="btn-secondary"
                 type="button"
-                onClick={() =>
-                  void api.openTele2drive().catch(() => useDriveInstall.setState({ errorCode: 'appimage' }))
-                }
+                disabled={progress !== null}
+                onClick={() => {
+                  useDriveInstall.setState({ errorCode: '' });
+                  void api.openTele2drive().catch((e) => useDriveInstall.setState({ errorCode: String(e) }));
+                }}
               >
                 <Play size={14} />
                 {tr('Открыть', 'Open')}
@@ -221,7 +230,7 @@ export function Tele2DrivePanel({
               {progress !== null
                 ? progress === 100
                   ? tr('Установка…', 'Installing…')
-                  : progress + '%'
+                  : progress === 0 ? tr('Проверка…', 'Checking…') : progress + '%'
                 : installed
                   ? tr('Обновить', 'Update')
                   : tr('Установить', 'Install')}
@@ -242,8 +251,10 @@ export function Tele2DrivePanel({
           )}
           {finished && !error && (
             <p className="drive-message" role="status">
-              {linux
-                ? tr('AppImage сохранён. Нажмите «Открыть».', 'AppImage saved. Select Open.')
+              {current
+                ? tr('Установлена актуальная версия TeleDrive.', 'TeleDrive is up to date.')
+                : linux
+                ? tr('AppImage готов. Нажмите «Открыть».', 'AppImage ready. Select Open.')
                 : tr(
                     'Мастер закрыт. После установки запустите TeleDrive из меню «Пуск».',
                     'Setup closed. After installation, run TeleDrive from Start.',
