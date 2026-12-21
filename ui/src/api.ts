@@ -1,8 +1,8 @@
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import type {
-  AppRouteRule,
+  AppRouteRule, DomainRouteRule,
   AppState,
   CustomEndpointProbeResult,
   CustomServerProbeResult,
@@ -17,13 +17,16 @@ import type {
   SaveZapretConfigRequest,
   ScanProgress,
   SettingsPatch,
+  SiteDoctorReport,
   TgProxySettingsPatch,
   TgProxyStatus,
   TgProxyTestReport,
   UiPrefsPatch,
+  WatchEntry,
   ZapretConfig,
   ZapretConfigPayload,
 } from './types';
+import { normalizeDomainRule } from './utils/routing';
 
 export interface EventHandlers {
   onState: (s: AppState) => void;
@@ -97,11 +100,34 @@ function computeMockTheme(mode: string, accentSource: string, customAccent: stri
 
 let mockListeners: EventHandlers[] = [];
 let mockState: AppState = createInitialMockState();
+function syncMockSites() {
+  const s = mockState;
+  s.catalog = s.catalog.filter(item => item.source !== 'user-site');
+  const roots = s.custom_domains.map(h => h.replace(/^www\./, ''));
+  for (const entry of s.watchlist) {
+    if (entry.catalog_id?.startsWith('user-')) roots.push(entry.catalog_id.slice(5));
+  }
+  s.site_hosts = Object.fromEntries(Object.entries(s.site_hosts).filter(([host]) => roots.includes(host)));
+  for (const root of roots) {
+    if (s.catalog.some(item => item.domains.includes(root))) continue;
+    const vt = root === 'virustotal.com';
+    const name = vt ? 'VirusTotal' : root[0].toUpperCase() + root.split('.')[0].slice(1);
+    const domains = [...new Set([root, ...(vt ? ['www.' + root] : []), ...(s.site_hosts[root] ?? [])])];
+    s.catalog.push({id:'user-' + root, name, domains, checks:domains.map(h => 'https://' + h + '/'),
+      source:'user-site', default_monitor:false, supports_udp:false, supports_cdn:false});
+  }
+  const valid = (id: string) => !id.startsWith('user-') || s.catalog.some(item => item.id === id);
+  s.monitored_services = s.monitored_services.filter(valid);
+  s.favorite_services = s.favorite_services.filter(valid);
+  s.watchlist = s.watchlist.filter(e => !e.catalog_id || valid(e.catalog_id));
+}
+syncMockSites();
 let runningCombinedRules = '';
 
 function mockPolicyKey() {
   const rules = mockState.combined_rules.map(({ process, route }) => [process, route]);
-  return JSON.stringify([mockState.combined_default_route, rules.sort()]);
+  const domains = (mockState.domain_rules ?? []).map(({ domain_suffix, route }) => [domain_suffix, route]);
+  return JSON.stringify([mockState.combined_default_route, rules.sort(), domains.sort()]);
 }
 let mockZapretConfig: ZapretConfig = createDefaultZapretConfig();
 let mockExcludeDomains: string[] = ['localhost', 'gosuslugi.ru', 'sberbank.ru'];
@@ -184,7 +210,7 @@ function createDefaultZapretConfig(): ZapretConfig {
 function createInitialMockState(): AppState {
   const ts = nowSec();
   return {
-    version: '1.0',
+    version: '1.1',
     platform: MOCK_IS_LINUX ? 'linux' : 'windows',
     distro: MOCK_IS_LINUX ? 'arch' : null,
     distro_pretty: MOCK_IS_LINUX ? 'Arch Linux' : null,
@@ -194,7 +220,7 @@ function createInitialMockState(): AppState {
       vpn: true,
       is_admin: MOCK_IS_LINUX ? !MOCK_DAEMON_OFF : true,
       daemon_connected: MOCK_IS_LINUX ? !MOCK_DAEMON_OFF : true,
-      singbox_found: true,
+      singbox_found: MOCK_QUERY?.get('singbox') !== 'off',
       openvpn_found: MOCK_IS_LINUX,
       amneziawg_found: false,
       firewall_backend: MOCK_IS_LINUX ? 'nftables' : 'windivert',
@@ -209,9 +235,37 @@ function createInitialMockState(): AppState {
     notifications: true,
     simple_mode: false,
     autostart: false,
+    zapret_on_boot: true,
+    startup_vpn_profile: '',
+    site_hosts: {},
+    auto_fix_sites: true,
+    boot_suppression: null,
+    boot_report: {
+      boot_id: 'mock-boot',
+      zapret_raised: true,
+      strategy: 'Alt 6',
+      tg_proxy_ok: true,
+      auto_fixes: 1,
+      detail: 'Zapret raised on boot',
+      created_at: ts - 600,
+      mode: 'zapret',
+      monitored_ok: 4,
+      monitored_total: 5,
+      vpn_domains: ['telegram.org'],
+    },
+    subscriptions: {
+      sub_platina_01: { subscription_id: 'sub_platina_01', upload: 2_147_483_648, download: 18_253_611_008, total: 107_374_182_400, expire: ts + 23 * 86400, updated_at: ts - 3600, next_refresh_at: ts + 82800, retry_count: 0, last_error: '' },
+      sub_helper_02: { subscription_id: 'sub_helper_02', upload: 536_870_912, download: 4_294_967_296, total: null, expire: ts + 41 * 86400, updated_at: ts - 7200, next_refresh_at: ts + 79200, retry_count: 0, last_error: '' },
+    },
     start_minimized: false,
+    autostart_report: {
+      environment: MOCK_IS_LINUX ? 'hyprland-ryoku' : 'windows',
+      xdg_entry: false,
+      session_entry: null,
+      detail: 'Autostart is disabled',
+    },
     close_to_tray: true,
-    minimize_to_tray: true,
+    minimize_to_tray: false,
     next_check_at: ts + 15 * 60,
     checked_at: ts - 180,
     active_strategy: 'flowseal_v2_alt6',
@@ -220,6 +274,8 @@ function createInitialMockState(): AppState {
     favorite_services: ['youtube', 'discord'],
     favorite_strategies: ['flowseal_v2_alt6', 'general_alt6'],
     custom_domains: ['example.org'],
+    watchlist: [{ id: 'watch-youtube', label: 'YouTube', url: 'https://youtube.com/', catalog_id: 'youtube', pinned_route: null, excluded: false }],
+    site_fix_decisions: [],
     results: {
       youtube: [
         {
@@ -397,6 +453,7 @@ function createInitialMockState(): AppState {
     rules: [{ process: MOCK_IS_LINUX ? 'discord' : 'Discord.exe', route: 'direct' }],
     default_route: 'vpn',
     combined_rules: [],
+    domain_rules: [],
     combined_default_route: 'zapret',
     combined_profile: null,
     combined_pending: false,
@@ -449,8 +506,8 @@ function createInitialMockState(): AppState {
       lua_ready: true,
     },
     updates: {
-      zhub_current: '1.0',
-      zhub_latest: '1.0',
+      zhub_current: '1.1',
+      zhub_latest: '1.1',
       zhub_update_available: false,
       zhub_release_url: 'https://github.com/othoryel/zhub/releases',
       zhub_release_notes: '',
@@ -720,14 +777,38 @@ function generateMockHexSecret(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+function syncMockTele2Drive(tg: TgProxyStatus): void {
+  tg.helper_running = tg.running;
+  if (!tg.settings.enabled || !tg.settings.tele2drive_bridge) {
+    tg.tele2drive = {
+      state: 'off',
+      config_path: '~/.config/tg-ws-proxy/config.json',
+      listener_ok: false,
+      detail: tg.settings.enabled
+        ? 'Tele2Drive bridge is disabled'
+        : 'TG WS Proxy is disabled',
+    };
+    return;
+  }
+  tg.tele2drive = {
+    state: 'published',
+    config_path: '~/.config/tg-ws-proxy/config.json',
+    listener_ok: tg.running,
+    detail: tg.running
+      ? 'Tele2Drive config published and tg-ws-proxy is listening'
+      : 'Tele2Drive config published; tg-ws-proxy is not listening yet',
+  };
+}
+
 function createInitialMockTgProxy(): TgProxyStatus {
-  const host = '0.0.0.0';
+  const host = '127.0.0.1';
   const port = 1443;
   const secret = '0123456789abcdef0123456789abcdef';
   const links = buildMockTgLinks(host, port, secret);
   const lanLinks = buildMockTgLinks(MOCK_LAN_IP, port, secret);
   return {
     running: false,
+    helper_running: false,
     host,
     port,
     secret,
@@ -744,6 +825,12 @@ function createInitialMockTgProxy(): TgProxyStatus {
     bytes_up: 0,
     bytes_down: 0,
     last_error: null,
+    tele2drive: {
+      state: 'off',
+      config_path: '~/.config/tg-ws-proxy/config.json',
+      listener_ok: false,
+      detail: 'TG WS Proxy is disabled',
+    },
     settings: {
       enabled: false,
       host,
@@ -751,18 +838,33 @@ function createInitialMockTgProxy(): TgProxyStatus {
       secret,
       fallback_cfproxy: true,
       custom_cf_domains: [],
+      tele2drive_bridge: true,
     },
   };
+}
+
+
+function mockWatchDomain(entry: WatchEntry): string {
+  const item = entry.catalog_id ? mockState.catalog.find((c) => c.id === entry.catalog_id) : undefined;
+  if (item?.domains[0]) return item.domains[0];
+  try { return new URL(entry.url).hostname; } catch { return entry.url; }
+}
+function mockUpsertDecision(watchId: string, domain: string, patch: Partial<import('./types').SiteFixDecision>) {
+  const now = nowSec();
+  const old = mockState.site_fix_decisions.find((d) => d.watch_id === watchId);
+  const next = { route: null, source: 'auto_fix', reason: '', status: 'watching', consecutive_failures: 0, decided_at: now, last_checked_at: now, next_recheck_at: now + 21600, cooldown_until: null, strategy_id: null, profile_id: null, manual_pin: false, retry_count: 0, ...old, ...patch, watch_id: watchId, domain };
+  mockState.site_fix_decisions = [...mockState.site_fix_decisions.filter((d) => d.watch_id !== watchId), next];
+  return next;
 }
 
 function cloneState(): AppState {
   return JSON.parse(JSON.stringify(mockState)) as AppState;
 }
 
-function bumpAndEmit(event?: { name: string; detail: string; ok: boolean }): AppState {
+function bumpAndEmit(event?: { name: string; detail: string; ok: boolean; watch_id?: string | null; domain?: string | null; route?: string | null }): AppState {
   mockState.revision += 1;
   if (event) {
-    mockState.history.unshift({ ts: nowSec(), event: event.name, detail: event.detail, ok: event.ok });
+    mockState.history.unshift({ ts: nowSec(), event: event.name, detail: event.detail, ok: event.ok, watch_id: event.watch_id ?? null, domain: event.domain ?? null, route: event.route ?? null });
     mockState.history = mockState.history.slice(0, 100);
   }
   const snap = cloneState();
@@ -868,6 +970,21 @@ function normalizeMockGameCidr(raw: string): string {
 // ---------------------------------------------------------------------------
 
 export const api = {
+  async tele2driveInstalled(): Promise<boolean> {
+    return isTauri() ? invoke<boolean>('tele2drive_installed') : false;
+  },
+
+  async installTele2drive(onProgress: (percent: number) => void): Promise<void> {
+    if (!isTauri()) throw new Error('Desktop only');
+    const progress = new Channel<number>();
+    progress.onmessage = onProgress;
+    await invoke<void>('install_tele2drive', { progress });
+  },
+
+  async openTele2drive(): Promise<void> {
+    return invoke<void>('open_tele2drive');
+  },
+
   async tunnelOctets(): Promise<[number, number] | null> {
     if (isTauri()) return invoke<[number, number] | null>('tunnel_octets');
     const seconds = nowSec() - (mockState.tunnel_started_at ?? nowSec());
@@ -904,10 +1021,28 @@ export const api = {
     if (patch.auto_strategy !== undefined) mockState.auto_strategy = patch.auto_strategy;
     if (patch.notifications !== undefined) mockState.notifications = patch.notifications;
     if (patch.simple_mode !== undefined) mockState.simple_mode = patch.simple_mode;
+    if (patch.zapret_on_boot !== undefined) mockState.zapret_on_boot = patch.zapret_on_boot;
     const prevAutostart = mockState.autostart;
     const prevEngine = mockState.zapret_engine;
     if (patch.autostart !== undefined) mockState.autostart = patch.autostart;
     if (patch.start_minimized !== undefined) mockState.start_minimized = patch.start_minimized;
+    if (patch.autostart !== undefined || patch.start_minimized !== undefined) {
+      mockState.autostart_report = mockState.autostart
+        ? {
+            environment: MOCK_IS_LINUX ? 'hyprland-ryoku' : 'windows',
+            xdg_entry: MOCK_IS_LINUX,
+            session_entry: MOCK_IS_LINUX ? '/home/user/.config/hypr/user.lua' : null,
+            detail: MOCK_IS_LINUX
+              ? 'XDG autostart entry and Ryoku Hyprland session entry are present'
+              : 'Windows Run registry autostart is enabled',
+          }
+        : {
+            environment: MOCK_IS_LINUX ? 'hyprland-ryoku' : 'windows',
+            xdg_entry: false,
+            session_entry: null,
+            detail: 'Autostart is disabled',
+          };
+    }
     if (patch.close_to_tray !== undefined) mockState.close_to_tray = patch.close_to_tray;
     if (patch.minimize_to_tray !== undefined) mockState.minimize_to_tray = patch.minimize_to_tray;
     if (patch.zapret_engine !== undefined) {
@@ -940,7 +1075,12 @@ export const api = {
     if (patch.monitored_services !== undefined) mockState.monitored_services = [...patch.monitored_services];
     if (patch.favorite_services !== undefined) mockState.favorite_services = [...patch.favorite_services];
     if (patch.favorite_strategies !== undefined) mockState.favorite_strategies = [...patch.favorite_strategies];
+    if (patch.startup_vpn_profile !== undefined) mockState.startup_vpn_profile = patch.startup_vpn_profile;
+    if (patch.site_hosts) mockState.site_hosts = patch.site_hosts;
     if (patch.custom_domains !== undefined) mockState.custom_domains = [...patch.custom_domains];
+    if (patch.custom_domains || patch.site_hosts) syncMockSites();
+    if (patch.auto_fix_sites !== undefined) mockState.auto_fix_sites = patch.auto_fix_sites;
+    if (patch.watchlist !== undefined) mockState.watchlist = JSON.parse(JSON.stringify(patch.watchlist));
 
     if (patch.auto_check !== undefined || patch.check_interval_minutes !== undefined) {
       mockState.next_check_at = mockState.auto_check
@@ -1015,10 +1155,10 @@ export const api = {
     for (const id of targets) {
       const ok = Math.random() > 0.15;
       const ms = ok ? Math.round(45 + Math.random() * 140) : 4000;
-      mockState.results[id] = [
-        {
-          service_id: id,
-          url: `https://${mockState.catalog.find((c) => c.id === id)?.domains[0] ?? `${id}.com`}`,
+      const item = mockState.catalog.find(c => c.id === id);
+      const urls = item?.checks.length ? item.checks : ['https://' + (item?.domains[0] ?? id + '.com')];
+      mockState.results[id] = urls.map(url => ({
+          service_id: id, url,
           ok,
           status: ok ? 200 : null,
           ms,
@@ -1029,10 +1169,9 @@ export const api = {
           failure_stage: ok ? '' : 'tls',
           error: ok ? '' : 'TLS handshake timeout',
           detail: ok ? 'HTTP 200 OK' : 'Connection reset',
-          throughput_kbps: ok ? Math.round(15000 + Math.random() * 25000) : null,
-          udp_ok: ok ? true : null,
-        },
-      ];
+          throughput_kbps: ok && item?.supports_cdn ? Math.round(15000 + Math.random() * 25000) : null,
+          udp_ok: ok && item?.supports_udp ? true : null,
+      }));
     }
     mockState.checked_at = nowSec();
     if (mockState.auto_check) {
@@ -1336,10 +1475,10 @@ export const api = {
     if (isTauri()) return invoke<AppState>('check_updates');
     mockState.updates = {
       ...mockState.updates,
-      zhub_current: '1.0',
-      zhub_latest: '1.0',
+      zhub_current: '1.1',
+      zhub_latest: '1.1',
       zhub_update_available: false,
-      zhub_release_url: 'https://github.com/othoryel/zhub/releases/tag/v1.0',
+      zhub_release_url: 'https://github.com/othoryel/zhub/releases/tag/v1.1',
       zhub_release_notes: 'Improved DPI diagnostics, faster strategy scanner, UI polish.',
       zapret_installed: mockState.zapret_install.v1_version,
       zapret_latest: 'v72.14',
@@ -1468,6 +1607,49 @@ export const api = {
     };
   },
 
+  async diagnoseSite(url: string): Promise<SiteDoctorReport> {
+    if (isTauri()) return invoke<SiteDoctorReport>('diagnose_site', { url });
+    await sleep(250);
+    const parsed = new URL(/^https?:\/\//i.test(url.trim()) ? url.trim() : `https://${url.trim()}`);
+    const domain = parsed.hostname.toLowerCase();
+    const broken = /telegram|rutracker|blocked/.test(domain);
+    return {
+      url: parsed.toString(),
+      domain,
+      verdict: broken ? 'broken' : 'healthy',
+      failure_stage: broken ? 'tls' : '',
+      suggested_route: broken ? 'zapret_then_vpn' : 'none',
+      suggested_domains: [domain],
+      items: [
+        { id: 'dns', label: 'DNS', ok: true, detail: '18 ms', severity: 'ok' },
+        { id: 'tcp', label: 'TCP', ok: true, detail: '34 ms', severity: 'ok' },
+        { id: 'tls', label: 'TLS', ok: !broken, detail: broken ? 'TLS handshake timeout' : '48 ms', severity: broken ? 'error' : 'ok' },
+        { id: 'http', label: 'HTTP', ok: !broken, detail: broken ? 'No HTTP response' : 'HTTP 200', severity: broken ? 'info' : 'ok' },
+        { id: 'control', label: 'Control', ok: true, detail: '42 ms', severity: 'ok' },
+      ],
+      probe: {
+        service_id: 'site_doctor', url: parsed.toString(), ok: !broken, status: broken ? null : 200,
+        ms: broken ? 4000 : 142, dns_ms: 18, tcp_ms: 34, tls_ms: broken ? null : 48, ttfb_ms: broken ? null : 42,
+        failure_stage: broken ? 'tls' : '', error: broken ? 'TLS handshake timeout' : '',
+        detail: broken ? 'RST after ClientHello' : 'HTTP 200 OK', throughput_kbps: broken ? null : 28400, udp_ok: null,
+      },
+      control_ok: true,
+      checked_at: nowSec(),
+      detail: broken ? 'RST after ClientHello' : 'HTTP 200 OK',
+    };
+  },
+
+  async recoverNetwork(): Promise<AppState> {
+    if (isTauri()) return invoke<AppState>('recover_network');
+    mockState.mode = 'off';
+    mockState.zapret_active = false;
+    mockState.active_profile = null;
+    mockState.combined_pending = false;
+    mockState.tunnel_started_at = null;
+    mockState.boot_suppression = { boot_id: 'mock-boot', manual_off: true };
+    return bumpAndEmit({ name: 'recover', detail: 'Network recovery: stopped Zapret, VPN tunnel, routes and tunnel DNS, ZHub firewall rules; system DNS and routes restored', ok: true });
+  },
+
   async listInstalledApps(): Promise<InstalledApp[]> {
     if (isTauri()) return invoke<InstalledApp[]>('list_installed_apps');
     if (MOCK_IS_LINUX) {
@@ -1497,6 +1679,76 @@ export const api = {
     mockState.combined_default_route = default_route;
     mockState.combined_pending = mockState.mode !== 'off' && mockPolicyKey() !== runningCombinedRules;
     return bumpAndEmit({ name: 'rules', detail: 'Saved '+rules.length+' combined routing rules', ok: true });
+  },
+
+
+  async saveWatchlist(watchlist: WatchEntry[], remove_domains: string[] = []): Promise<AppState> {
+    if (isTauri()) return invoke<AppState>('save_watchlist', { watchlist, remove_domains });
+    const pinned = new Set(watchlist.filter((e) => e.excluded || e.pinned_route).map(mockWatchDomain));
+    let rules = mockState.domain_rules.filter((r) => r.source !== 'watchlist_pin' && !(r.source === 'auto_fix' && pinned.has(r.domain_suffix)));
+    for (const entry of watchlist) {
+      if (entry.excluded || !entry.pinned_route) continue;
+      const domain = mockWatchDomain(entry);
+      const existing = rules.find((r) => r.domain_suffix === domain);
+      if (existing && existing.route !== entry.pinned_route) throw new Error(`manual domain rule for ${domain} already routes via ${existing.route}`);
+      if (!existing) rules = [...rules, { domain_suffix: domain, route: entry.pinned_route, source: 'watchlist_pin' }];
+    }
+    mockState.custom_domains = mockState.custom_domains.filter(d=>!remove_domains.includes(d));
+    mockState.watchlist = JSON.parse(JSON.stringify(watchlist));
+    syncMockSites();
+    mockState.domain_rules = rules;
+    const ids = new Set(watchlist.map((e) => e.id));
+    mockState.site_fix_decisions = mockState.site_fix_decisions.filter((d) => ids.has(d.watch_id));
+    if (watchlist.some((e) => !e.excluded && e.pinned_route === 'vpn') && mockState.mode === 'zapret' && mockState.profiles[0]) {
+      mockState.mode = 'combined'; mockState.active_profile = mockState.combined_profile ?? mockState.profiles[0].id; mockState.combined_profile = mockState.active_profile; mockState.zapret_active = true;
+    }
+    mockState.combined_pending = false;
+    return bumpAndEmit({ name: 'watchlist', detail: `Saved ${watchlist.length} watchlist entries`, ok: true });
+  },
+
+  async fixSiteNow(watch_id: string): Promise<AppState> {
+    if (isTauri()) return invoke<AppState>('fix_site_now', { watch_id });
+    await sleep(300);
+    const entry = mockState.watchlist.find((e) => e.id === watch_id);
+    const old = mockState.site_fix_decisions.find((d) => d.watch_id === watch_id);
+    if (!entry && !old) throw new Error('unknown watchlist entry');
+    if (entry?.excluded || entry?.pinned_route || mockState.mode === 'off') return bumpAndEmit();
+    const domain = entry ? mockWatchDomain(entry) : old!.domain;
+    if (mockState.mode === 'vpn' && old?.status !== 'offered') {
+      mockUpsertDecision(watch_id, domain, { status: 'offered', route: 'vpn', reason: 'Combined mode offer: Zapret default with this domain via VPN' });
+    } else if (mockState.mode === 'vpn') {
+      mockState.mode = 'combined'; mockState.zapret_active = true;
+      mockState.domain_rules = [...mockState.domain_rules.filter((r) => r.domain_suffix !== domain), { domain_suffix: domain, route: 'vpn', source: 'auto_fix' }];
+      mockUpsertDecision(watch_id, domain, { status: 'fixed', route: 'vpn', profile_id: mockState.active_profile, manual_pin: false, cooldown_until: null, reason: 'Combined mode accepted; domain routed via VPN' });
+    } else {
+      mockUpsertDecision(watch_id, domain, { status: 'fixed', route: 'zapret', strategy_id: mockState.active_strategy, manual_pin: false, cooldown_until: null, reason: 'Fixed via Zapret strategy' });
+    }
+    return bumpAndEmit({ name: 'auto_fix', detail: `Fix-now ${domain}`, ok: true, watch_id, domain, route: mockState.site_fix_decisions.find((d) => d.watch_id === watch_id)?.route ?? null });
+  },
+
+  async rollbackSiteFix(watch_id: string): Promise<AppState> {
+    if (isTauri()) return invoke<AppState>('rollback_site_fix', { watch_id });
+    const old = mockState.site_fix_decisions.find((d) => d.watch_id === watch_id);
+    if (!old) throw new Error('unknown site-fix decision');
+    mockState.domain_rules = mockState.domain_rules.filter((r) => !(r.domain_suffix === old.domain && r.source === 'auto_fix'));
+    mockUpsertDecision(watch_id, old.domain, { status: 'cooldown', route: null, manual_pin: true, retry_count: 0, cooldown_until: nowSec() + 1800, next_recheck_at: nowSec() + 1800, reason: 'Auto-fix rolled back by user' });
+    return bumpAndEmit({ name: 'auto_fix', detail: `Auto-fix rolled back for ${old.domain}`, ok: true, watch_id, domain: old.domain, route: null });
+  },
+
+  async saveDomainRules(domain_rules: DomainRouteRule[]): Promise<AppState> {
+    if (isTauri()) return invoke<AppState>('save_domain_rules', { domain_rules });
+    const seen = new Set<string>();
+    const clean = domain_rules.map((r) => {
+      const domain_suffix = normalizeDomainRule(r.domain_suffix);
+      if (!domain_suffix || !['zapret', 'vpn', 'direct'].includes(r.route) || seen.has(domain_suffix)) {
+        throw new Error('Invalid or duplicate domain rule');
+      }
+      seen.add(domain_suffix);
+      return { ...r, domain_suffix, source: r.source?.trim() || 'manual' };
+    });
+    mockState.domain_rules = clean;
+    mockState.combined_pending = mockState.mode !== 'off' && mockPolicyKey() !== runningCombinedRules;
+    return bumpAndEmit({ name: 'rules', detail: 'Saved '+clean.length+' domain routing rules', ok: true });
   },
 
   async connectCombined(id: string): Promise<AppState> {
@@ -1795,6 +2047,15 @@ export const api = {
     runningCombinedRules = mockPolicyKey();
     mockState.zapret_active = false;
     return bumpAndEmit({ name: 'vpn', detail: `Connected VPN profile ${id}`, ok: true });
+  },
+
+  async pingVpnBatch(ids: string[]): Promise<AppState> {
+    if (isTauri()) return invoke<AppState>('ping_vpn_batch', { ids });
+    const wanted = new Set(ids);
+    for (const p of mockState.profiles) if (wanted.has(p.id)) {
+      p.ping = {ok:true, ms: Math.round(35+Math.random()*90), error:'', tested_at:nowSec()};
+    }
+    return bumpAndEmit();
   },
 
   async pingVpn(id: string): Promise<AppState> {
@@ -2161,6 +2422,7 @@ export const api = {
     } else {
       tg.active_connections = 0;
     }
+    syncMockTele2Drive(tg);
     return bumpAndEmit({
       name: 'tg_proxy',
       detail: enabled
@@ -2191,6 +2453,10 @@ export const api = {
       patch.custom_cf_domains !== undefined
         ? patch.custom_cf_domains.map((d) => d.trim()).filter(Boolean)
         : tg.settings.custom_cf_domains;
+    const nextTele2DriveBridge =
+      patch.tele2drive_bridge !== undefined
+        ? patch.tele2drive_bridge
+        : tg.settings.tele2drive_bridge;
 
     tg.settings = {
       enabled: nextEnabled,
@@ -2199,6 +2465,7 @@ export const api = {
       secret: nextSecret,
       fallback_cfproxy: nextCfFallback,
       custom_cf_domains: nextCfDomains,
+      tele2drive_bridge: nextTele2DriveBridge,
     };
     tg.host = nextHost;
     tg.port = nextPort;
@@ -2216,6 +2483,7 @@ export const api = {
     tg.lan_tg_link = lanLinks?.tg_link ?? null;
     tg.lan_tme_link = lanLinks?.tme_link ?? null;
     tg.last_error = null;
+    syncMockTele2Drive(tg);
     return bumpAndEmit({
       name: 'tg_proxy',
       detail: `Updated TG WS Proxy settings (${nextHost}:${nextPort})`,
@@ -2239,9 +2507,21 @@ export const api = {
     tg.lan_ip = MOCK_LAN_IP;
     tg.lan_tg_link = lanLinks?.tg_link ?? null;
     tg.lan_tme_link = lanLinks?.tme_link ?? null;
+    syncMockTele2Drive(tg);
     return bumpAndEmit({
       name: 'tg_proxy',
       detail: 'Regenerated TG WS Proxy secret',
+      ok: true,
+    });
+  },
+
+  async replaceTele2DriveConfig(): Promise<AppState> {
+    if (isTauri()) return invoke<AppState>('replace_tele2drive_config');
+    const tg = mockState.tg_proxy;
+    syncMockTele2Drive(tg);
+    return bumpAndEmit({
+      name: 'tg_proxy',
+      detail: 'Replaced foreign Tele2Drive config',
       ok: true,
     });
   },

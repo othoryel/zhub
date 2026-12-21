@@ -1,4 +1,6 @@
 mod daemon_client;
+#[cfg(windows)]
+mod windows_instance;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,11 +16,36 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewWindowBuilder, 
 use tokio::sync::broadcast;
 use zhub_core::platform::AppPaths;
 use zhub_core::{
-    AppEvent, AppManager, AppRouteRule, AppState, CustomEndpointProbeResult,
-    CustomServerProbeResult, DiagnosticReport, GameSettingsPatch, GameTestReport, ImportVpnResult,
+    AppEvent, AppManager, AppRouteRule, DomainRouteRule, AppState, CustomEndpointProbeResult,
+    CustomServerProbeResult, DiagnosticReport, GameSettingsPatch, GameTestReport,
+    ImportVpnResult,
     InstalledApp, NetworkReport, SaveZapretConfigRequest, SettingsPatch, TgProxySettingsPatch,
-    TgProxyTestReport, UiPrefsPatch, ZapretConfig, ZapretConfigPayload,
+    SiteDoctorReport, TgProxyTestReport, UiPrefsPatch, WatchEntry, ZapretConfig,
+    ZapretConfigPayload,
 };
+
+#[tauri::command]
+fn tele2drive_installed() -> bool {
+    zhub_core::tele2drive::installed()
+}
+
+#[tauri::command]
+async fn install_tele2drive(progress: tauri::ipc::Channel<u8>) -> Result<(), String> {
+    zhub_core::tele2drive::install(|percent| {
+        let _ = progress.send(percent);
+    }).await.map_err(String::from)
+}
+
+#[tauri::command]
+async fn open_tele2drive() -> Result<(), String> {
+    #[cfg(not(windows))]
+    {
+        tokio::task::spawn_blocking(zhub_core::tele2drive::open).await
+            .map_err(|_| "launch".to_owned())?.map_err(String::from)
+    }
+    #[cfg(windows)]
+    Err("platform".to_owned())
+}
 
 const MAIN_WINDOW_LABEL: &str = "main";
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -30,10 +57,21 @@ const TRAY_ID_TOGGLE_ZAPRET: &str = "toggle_zapret";
 const TRAY_ID_CHECK_SERVICES: &str = "check_services";
 const TRAY_ID_QUIT: &str = "quit";
 
-// Preserve wry's default disabled WebView2 features while disabling unused heavy
-// Chromium background components and bounding disk cache / renderer count.
 #[cfg(windows)]
-const WEBVIEW2_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,msEdgeLLM --disable-background-networking --disable-component-update --disable-sync --disable-default-apps --disk-cache-size=10485760 --renderer-process-limit=1";
+fn window_log(event: &str) {
+    use std::sync::OnceLock;
+    static EVENTS: OnceLock<Mutex<std::collections::VecDeque<String>>> = OnceLock::new();
+    let Ok(mut events) = EVENTS.get_or_init(Default::default).lock() else {
+        return;
+    };
+    if events.len() == 32 {
+        events.pop_front();
+    }
+    events.push_back(event.chars().take(512).collect());
+    let path = AppPaths::discover().data_dir.join("window-startup.log");
+    let text = events.make_contiguous().join("\n");
+    let _ = zhub_core::platform::atomic_write_bytes(&path, text.as_bytes(), false);
+}
 
 struct ShutdownFlag(Arc<AtomicBool>);
 
@@ -61,6 +99,8 @@ struct WindowLifecycleState {
     minimized: bool,
     bounds: Option<SavedWindowBounds>,
     last_toggle_at: Option<Instant>,
+    #[cfg(any(windows, test))]
+    fallback: bool,
 }
 
 impl Default for WindowLifecycleState {
@@ -70,11 +110,27 @@ impl Default for WindowLifecycleState {
             minimized: false,
             bounds: None,
             last_toggle_at: None,
+            #[cfg(any(windows, test))]
+            fallback: false,
         }
     }
 }
 
 struct WindowLifecycle(Arc<Mutex<WindowLifecycleState>>);
+
+#[cfg(any(windows, test))]
+impl WindowLifecycleState {
+    // Never reopen an intentional close or loop if the recovery window also fails.
+    fn recover_unexpected_loss(&mut self) -> bool {
+        if self.phase != MainWindowPhase::Alive {
+            return false;
+        }
+        self.phase = MainWindowPhase::Absent;
+        self.minimized = false;
+        self.bounds = None;
+        !std::mem::replace(&mut self.fallback, true)
+    }
+}
 
 fn window_bg_color(theme_mode: &str) -> Color {
     if theme_mode == "light" {
@@ -191,9 +247,27 @@ fn build_main_window(
         });
 
     #[cfg(windows)]
-    let builder = builder.additional_browser_args(WEBVIEW2_BROWSER_ARGS);
+    let builder = {
+        // A failed WebView must not flash an empty native window on every attempt.
+        let builder = builder.visible(false);
+        let fallback = app.state::<WindowLifecycle>().0.lock().unwrap().fallback;
+        if fallback {
+            window_log("creating recovery window");
+            builder
+                .data_directory(app.path().app_local_data_dir()?.join("recovery-webview"))
+                .additional_browser_args("--disable-gpu")
+        } else {
+            window_log("creating main window");
+            builder
+        }
+    };
 
-    builder.build()
+    let result = builder.build();
+    #[cfg(windows)]
+    if let Err(err) = &result {
+        window_log(&format!("window creation failed: {err}"));
+    }
+    result
 }
 
 #[cfg(any(windows, test))]
@@ -234,18 +308,42 @@ fn reveal_main_window(window: &tauri::WebviewWindow) {
     if window.is_minimized().unwrap_or(true) {
         let _ = window.unminimize();
     }
-    let _ = window.show();
+    if let Err(err) = window.show() {
+        tracing::error!("failed to show main window: {err}");
+        #[cfg(windows)]
+        window_log(&format!("show failed: {err}"));
+    }
     #[cfg(windows)]
     if let Err(err) = recover_window_position(window) {
         tracing::warn!("failed to check window position: {err}");
     }
+    #[cfg(windows)]
+    window_log("show requested");
     let _ = window.set_focus();
     let _ = window.emit(EVENT_WINDOW_PAUSED, false);
 }
 
 #[cfg(test)]
 mod restore_tests {
-    use super::title_bar_reachable;
+    use super::{title_bar_reachable, MainWindowPhase, WindowLifecycleState};
+
+    #[test]
+    fn only_unexpected_window_loss_recovers_once() {
+        let mut state = WindowLifecycleState::default();
+        for phase in [MainWindowPhase::Absent, MainWindowPhase::Creating,
+            MainWindowPhase::Destroying { reopen_requested: false },
+            MainWindowPhase::Destroying { reopen_requested: true }] {
+            state.phase = phase;
+            assert!(!state.recover_unexpected_loss());
+            assert_eq!(state.phase, phase);
+        }
+        state.phase = MainWindowPhase::Alive;
+        assert!(state.recover_unexpected_loss());
+        assert_eq!(state.phase, MainWindowPhase::Absent);
+        state.phase = MainWindowPhase::Alive;
+        assert!(!state.recover_unexpected_loss());
+        assert_eq!(state.phase, MainWindowPhase::Absent);
+    }
 
     #[test]
     fn keeps_visible_windows_on_secondary_monitors() {
@@ -301,7 +399,8 @@ fn request_open_main_window(app: AppHandle) {
     std::thread::spawn(move || {
         let theme_mode = app.state::<Arc<AppManager>>().window_prefs().2;
         let mut last_err = None;
-        for attempt in 0..4 {
+        let attempts = if cfg!(windows) { 2 } else { 4 };
+        for attempt in 0..attempts {
             match build_main_window(&app, bounds, &theme_mode) {
                 Ok(win) => {
                     if let Ok(mut lc) = lifecycle.lock() {
@@ -317,6 +416,14 @@ fn request_open_main_window(app: AppHandle) {
                         attempt + 1
                     );
                     last_err = Some(err);
+                    #[cfg(windows)]
+                    {
+                        let mut lc = lifecycle.lock().expect("window lifecycle lock");
+                        if lc.fallback {
+                            break;
+                        }
+                        lc.fallback = true;
+                    }
                     std::thread::sleep(Duration::from_millis(200));
                 }
             }
@@ -466,7 +573,7 @@ async fn stop_managed_services(manager: &Arc<AppManager>, daemon: &Arc<LinuxDaem
             }
         }
         if state.zapret_active || state.mode != "off" {
-            if let Err(err) = mgr.set_mode("off".to_string()).await {
+            if let Err(err) = mgr.stop_for_shutdown().await {
                 tracing::warn!("failed to stop active mode during shutdown: {err}");
             }
         }
@@ -557,7 +664,7 @@ fn setup_tray(
 
     let mut builder = TrayIconBuilder::with_id("zhub-tray")
         .menu(&menu)
-        .tooltip("ZHub 1.0")
+        .tooltip("ZHub 1.1")
         .show_menu_on_left_click(false)
         .on_menu_event(move |app_handle, event| {
             let id = event.id().as_ref().to_string();
@@ -684,8 +791,14 @@ async fn daemon_call_import_vpn(
     Ok(res)
 }
 
+fn sync_tele2drive_state(mgr: &AppManager, state: &mut AppState) {
+    state.tg_proxy.tele2drive =
+        mgr.sync_tele2drive_bridge_for(&state.tg_proxy.settings, state.tg_proxy.helper_running);
+}
+
 fn local_state_disconnected(mgr: &AppManager) -> AppState {
     let mut st = mgr.get_state();
+    sync_tele2drive_state(mgr, &mut st);
     st.capabilities.daemon_connected = false;
     st
 }
@@ -696,8 +809,38 @@ async fn vpn_component_versions(mgr: State<'_, Arc<AppManager>>, online: bool) -
 }
 
 #[tauri::command]
-async fn install_vpn_component(id: String) -> Result<(),String> {
-    zhub_core::components::install(&id).await
+#[cfg_attr(windows, allow(unused_variables))]
+async fn install_vpn_component(mgr: State<'_, Arc<AppManager>>, daemon: State<'_, Arc<LinuxDaemonClient>>, id: String) -> Result<Option<AppState>,String> {
+    #[cfg(windows)]
+    { mgr.install_vpn_component(&id).await.map(Some) }
+    #[cfg(not(windows))]
+    {
+        let current = if daemon.is_connected() {
+            daemon_call_state(&daemon, &mgr, "get_state", serde_json::json!({})).await?
+        } else { mgr.get_state() };
+        if current.profiles.iter().any(|p| Some(&p.id) == current.active_profile.as_ref() && p.kind == id) {
+            return Err("Disconnect the active VPN before updating its component".into());
+        }
+        if !zhub_core::components::install(&id).await? { return Ok(None); }
+        let state = refresh_vpn_components(mgr, daemon).await?;
+        if (id == "openvpn" && !state.capabilities.openvpn_found) ||
+            (id == "amneziawg" && !state.capabilities.amneziawg_found) {
+            return Err(format!("{id} executable missing after installation"));
+        }
+        Ok(Some(state))
+    }
+}
+
+#[tauri::command]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn refresh_vpn_components(
+    mgr: State<'_, Arc<AppManager>>, daemon: State<'_, Arc<LinuxDaemonClient>>,
+) -> Result<AppState, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon_call_state(&daemon, &mgr, "refresh_vpn_components", serde_json::json!({})).await;
+    }
+    Ok(mgr.refresh_vpn_components())
 }
 
 #[tauri::command]
@@ -1125,9 +1268,36 @@ async fn diagnose_installation(
 ) -> Result<DiagnosticReport, String> {
     #[cfg(unix)]
     if daemon.is_connected() {
-        return daemon
+        let mut report: DiagnosticReport = daemon
             .call("diagnose_installation", serde_json::json!({}))
-            .await;
+            .await?;
+        // The root daemon cannot see the user's desktop session, so the GUI
+        // replaces the autostart diagnostic with its local report.
+        let local = mgr.get_state();
+        let autostart_ok = !local.autostart
+            || (local.autostart_report.xdg_entry
+                && (local.autostart_report.session_entry.is_some()
+                    || matches!(
+                        local.autostart_report.environment.as_str(),
+                        "xdg" | "windows"
+                    )));
+        report.items.retain(|item| item.id != "autostart");
+        report.items.push(zhub_core::DiagnosticItem {
+            id: "autostart".to_string(),
+            label: "Autostart".to_string(),
+            ok: autostart_ok,
+            detail: match &local.autostart_report.session_entry {
+                Some(path) => format!("{} ({})", local.autostart_report.detail, path),
+                None => local.autostart_report.detail.clone(),
+            },
+            severity: if autostart_ok {
+                "info".to_string()
+            } else {
+                "warning".to_string()
+            },
+        });
+        report.ok = report.ok && autostart_ok;
+        return Ok(report);
     }
     mgr.diagnose_installation()
         .await
@@ -1145,6 +1315,37 @@ async fn diagnose_network(
         return daemon.call("diagnose_network", serde_json::json!({})).await;
     }
     mgr.diagnose_network().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn diagnose_site(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    url: String,
+) -> Result<SiteDoctorReport, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon
+            .call("diagnose_site", serde_json::json!({"url": url}))
+            .await;
+    }
+    mgr.diagnose_site(url).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn recover_network(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+) -> Result<AppState, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon_call_state(&daemon, &mgr, "recover_network", serde_json::json!({})).await;
+    }
+    let mut st = mgr.recover_network().await.map_err(|e| e.to_string())?;
+    st.capabilities.daemon_connected = false;
+    Ok(st)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1381,6 +1582,7 @@ async fn toggle_tg_proxy(
         .toggle_tg_proxy(enabled)
         .await
         .map_err(|e| e.to_string())?;
+    sync_tele2drive_state(&mgr, &mut st);
     st.capabilities.daemon_connected = false;
     Ok(st)
 }
@@ -1406,6 +1608,7 @@ async fn update_tg_proxy_settings(
         .update_tg_proxy_settings(patch)
         .await
         .map_err(|e| e.to_string())?;
+    sync_tele2drive_state(&mgr, &mut st);
     st.capabilities.daemon_connected = false;
     Ok(st)
 }
@@ -1430,6 +1633,36 @@ async fn regenerate_tg_proxy_secret(
         .regenerate_tg_proxy_secret()
         .await
         .map_err(|e| e.to_string())?;
+    sync_tele2drive_state(&mgr, &mut st);
+    st.capabilities.daemon_connected = false;
+    Ok(st)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn replace_tele2drive_config(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+) -> Result<AppState, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        let mut st =
+            daemon_call_state(&daemon, &mgr, "get_state", serde_json::json!({})).await?;
+        let tele2drive = mgr.replace_tele2drive_config_for(
+            &st.tg_proxy.settings,
+            st.tg_proxy.helper_running,
+        );
+        st.tg_proxy.tele2drive = tele2drive;
+        return Ok(st);
+    }
+    let mut st = mgr.get_state();
+    {
+        let tele2drive = mgr.replace_tele2drive_config_for(
+            &st.tg_proxy.settings,
+            st.tg_proxy.helper_running,
+        );
+        st.tg_proxy.tele2drive = tele2drive;
+    }
     st.capabilities.daemon_connected = false;
     Ok(st)
 }
@@ -1503,6 +1736,107 @@ async fn save_combined_rules(
     }
     let mut st = mgr
         .save_combined_rules(rules, default_route).await
+        .map_err(|e| e.to_string())?;
+    st.capabilities.daemon_connected = false;
+    Ok(st)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn save_domain_rules(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    domain_rules: Vec<DomainRouteRule>,
+) -> Result<AppState, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon_call_state(
+            &daemon,
+            &mgr,
+            "save_domain_rules",
+            serde_json::json!({"domain_rules": domain_rules}),
+        )
+        .await;
+    }
+    let mut st = mgr
+        .save_domain_rules(domain_rules).await
+        .map_err(|e| e.to_string())?;
+    st.capabilities.daemon_connected = false;
+    Ok(st)
+}
+
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn save_watchlist(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    watchlist: Vec<WatchEntry>,
+    remove_domains: Option<Vec<String>>,
+) -> Result<AppState, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon_call_state(
+            &daemon,
+            &mgr,
+            "save_watchlist",
+            serde_json::json!({"watchlist": watchlist, "remove_domains": remove_domains}),
+        )
+        .await;
+    }
+    let mut st = mgr
+        .save_watchlist_and_remove(watchlist, remove_domains.unwrap_or_default())
+        .await
+        .map_err(|e| e.to_string())?;
+    st.capabilities.daemon_connected = false;
+    Ok(st)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn fix_site_now(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    watch_id: String,
+) -> Result<AppState, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon_call_state(
+            &daemon,
+            &mgr,
+            "fix_site_now",
+            serde_json::json!({"watch_id": watch_id}),
+        )
+        .await;
+    }
+    let mut st = mgr
+        .fix_site_now(&watch_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    st.capabilities.daemon_connected = false;
+    Ok(st)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn rollback_site_fix(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    watch_id: String,
+) -> Result<AppState, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon_call_state(
+            &daemon,
+            &mgr,
+            "rollback_site_fix",
+            serde_json::json!({"watch_id": watch_id}),
+        )
+        .await;
+    }
+    let mut st = mgr
+        .rollback_site_fix(&watch_id)
+        .await
         .map_err(|e| e.to_string())?;
     st.capabilities.daemon_connected = false;
     Ok(st)
@@ -1701,6 +2035,22 @@ async fn ping_vpn(
 
 #[tauri::command(rename_all = "snake_case")]
 #[cfg_attr(windows, allow(unused_variables))]
+async fn ping_vpn_batch(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    ids: Vec<String>,
+) -> Result<AppState, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon_call_state(&daemon, &mgr, "ping_vpn_batch", serde_json::json!({"ids": ids})).await;
+    }
+    let mut st = mgr.ping_vpn_batch(ids).await.map_err(|e| e.to_string())?;
+    st.capabilities.daemon_connected = false;
+    Ok(st)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
 async fn delete_vpn(
     mgr: State<'_, Arc<AppManager>>,
     daemon: State<'_, Arc<LinuxDaemonClient>>,
@@ -1780,8 +2130,23 @@ pub fn run() {
         .with_env_filter(env_filter)
         .try_init();
 
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+    #[cfg(windows)]
+    let (_instance_guard, activation) = match windows_instance::claim() {
+        Ok(windows_instance::Launch::Primary(guard, event)) => (Some(guard), Some(event)),
+        Ok(windows_instance::Launch::Forwarded) => return,
+        Ok(windows_instance::Launch::Legacy) => (None, None),
+        Err(err) => {
+            window_log(&format!("instance check failed: {err}"));
+            return;
+        }
+    };
+    #[cfg(windows)]
+    let use_plugin = activation.is_none();
+    #[cfg(not(windows))]
+    let use_plugin = true;
+    let mut builder = tauri::Builder::default();
+    if use_plugin {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if args.iter().any(|arg| arg == "--minimized") {
                 return;
             }
@@ -1796,18 +2161,29 @@ pub fn run() {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             });
-        }))
+        }));
+    }
+    let app = builder
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
+        .setup(move |app| {
             let manager = AppManager::new(AppPaths::discover());
             let daemon = LinuxDaemonClient::new();
             let shutdown_flag = Arc::new(AtomicBool::new(false));
             let lifecycle = Arc::new(Mutex::new(WindowLifecycleState::default()));
+            #[cfg(windows)]
+            {
+                window_log("startup");
+                lifecycle.lock().unwrap().fallback = std::env::args_os().any(|a| a == "--safe-window");
+            }
 
             app.manage(manager.clone());
             app.manage(daemon.clone());
             app.manage(ShutdownFlag(shutdown_flag.clone()));
             app.manage(WindowLifecycle(lifecycle.clone()));
+            #[cfg(windows)]
+            if let Some(event) = activation {
+                windows_instance::listen(event, app.handle().clone());
+            }
 
             // On Linux, probe zhub-daemon immediately so the first get_state sees
             // live daemon state and we avoid starting a duplicate local scheduler/TG proxy.
@@ -1866,13 +2242,17 @@ pub fn run() {
                             lc.phase = MainWindowPhase::Alive;
                             lc.minimized = false;
                         }
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                        reveal_main_window(&win);
                     }
                     Err(err) => {
                         tracing::error!("failed to create initial main window: {err}");
-                        if let Ok(mut lc) = lifecycle.lock() {
-                            lc.phase = MainWindowPhase::Absent;
+                        let mut lc = lifecycle.lock().expect("window lifecycle lock");
+                        lc.phase = MainWindowPhase::Absent;
+                        #[cfg(windows)]
+                        if !lc.fallback {
+                            lc.fallback = true;
+                            drop(lc);
+                            request_open_main_window(app.handle().clone());
                         }
                     }
                 }
@@ -1945,6 +2325,8 @@ pub fn run() {
                     }
                 }
                 WindowEvent::CloseRequested { api, .. } => {
+                    #[cfg(windows)]
+                    window_log("close requested");
                     let flag = app_handle.state::<ShutdownFlag>().0.clone();
                     if flag.load(Ordering::SeqCst) {
                         return;
@@ -1976,27 +2358,30 @@ pub fn run() {
                     }
                 }
                 WindowEvent::Destroyed => {
+                    #[cfg(windows)]
+                    window_log("window destroyed");
                     let app_handle = app_handle.clone();
                     let flag = app_handle.state::<ShutdownFlag>().0.clone();
                     tauri::async_runtime::spawn(async move {
                         // Wait past the current event-loop turn so tauri-runtime-wry drops
                         // InnerWebView cleanly.
                         tokio::time::sleep(Duration::from_millis(350)).await;
+                        #[cfg(windows)]
+                        let missing = app_handle.get_webview_window(MAIN_WINDOW_LABEL).is_none();
                         let reopen = {
                             let mut lc = lifecycle.lock().expect("window lifecycle lock");
-                            if !matches!(lc.phase, MainWindowPhase::Destroying { .. }) {
-                                // A newer window may already exist after a rapid relaunch.
-                                return;
-                            }
-                            let want_reopen = matches!(
-                                lc.phase,
-                                MainWindowPhase::Destroying {
-                                    reopen_requested: true
+                            match lc.phase {
+                                MainWindowPhase::Destroying { reopen_requested } => {
+                                    lc.phase = MainWindowPhase::Absent;
+                                    lc.minimized = false;
+                                    reopen_requested
                                 }
-                            );
-                            lc.phase = MainWindowPhase::Absent;
-                            lc.minimized = false;
-                            want_reopen
+                                #[cfg(windows)]
+                                MainWindowPhase::Alive if missing => {
+                                    lc.recover_unexpected_loss()
+                                }
+                                _ => return,
+                            }
                         };
 
                         if reopen && !flag.load(Ordering::SeqCst) {
@@ -2022,12 +2407,16 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            tele2drive_installed,
+            install_tele2drive,
+            open_tele2drive,
             take_tray_target,
             reconnect_daemon,
             get_state,
             tunnel_octets,
             vpn_component_versions,
             install_vpn_component,
+            refresh_vpn_components,
             set_mode,
             update_settings,
             update_ui_prefs,
@@ -2046,6 +2435,8 @@ pub fn run() {
             install_official_zapret,
             diagnose_installation,
             diagnose_network,
+            diagnose_site,
+            recover_network,
             update_game_settings,
             apply_game_fix,
             update_flowseal_ipset,
@@ -2059,9 +2450,14 @@ pub fn run() {
             update_tg_proxy_settings,
             regenerate_tg_proxy_secret,
             test_tg_proxy,
+            replace_tele2drive_config,
             list_installed_apps,
             save_app_rules,
             save_combined_rules,
+            save_domain_rules,
+            save_watchlist,
+            fix_site_now,
+            rollback_site_fix,
             import_vpn_profiles,
             import_vpn_smart,
             fetch_vpn_subscription,
@@ -2071,6 +2467,7 @@ pub fn run() {
             connect_vpn,
             connect_combined,
             ping_vpn,
+            ping_vpn_batch,
             delete_vpn,
             export_encrypted_backup,
             import_encrypted_backup,

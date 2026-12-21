@@ -148,7 +148,50 @@ async fn awg_package() -> Result<Vec<u8>, String> {
 }
 
 #[cfg(windows)]
+fn fresh_openvpn_install() -> bool {
+    use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
+    let system = RegKey::predef(HKEY_LOCAL_MACHINE);
+    platform::find_openvpn(&AppPaths::discover()).is_none()
+        && [r"SOFTWARE\OpenVPN", r"SYSTEM\CurrentControlSet\Services\OpenVPNServiceInteractive"]
+            .iter().all(|key| system.open_subkey(key).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+}
+
+#[cfg(windows)]
+fn openvpn_options(fresh: bool) -> Vec<&'static str> {
+    let mut args = vec![
+        "install", "--id", "OpenVPNTechnologies.OpenVPN", "--exact",
+        "--source", "winget", "--silent", "--disable-interactivity",
+        "--accept-source-agreements", "--accept-package-agreements",
+    ];
+    // Keep vendor defaults for the available network drivers. Don't change
+    // feature selections on upgrades of an existing standalone client.
+    if fresh {
+        args.extend(["--custom", "REMOVE=OpenVPN.GUI.OnLogon,OpenVPN.GUI,OpenVPN.Service,OpenVPN.PLAP.Register"]);
+    }
+    args
+}
+
+#[cfg(windows)]
+async fn stop_new_openvpn_service() -> Result<(), String> {
+    // The core MSI feature also installs the interactive helper. ZHub
+    // runs the CLI elevated and has no use for an always-on broker.
+    let name = "OpenVPNServiceInteractive";
+    for args in [vec!["config", name, "start=", "demand"], vec!["stop", name]] {
+        let status = Command::new(r"C:\Windows\System32\sc.exe")
+            .args(&args).creation_flags(0x08000000).status().await.map_err(|e| e.to_string())?;
+        match status.code() {
+            Some(0) => (),
+            Some(1060) => return Ok(()), // helper not installed
+            Some(1062) if args[0] == "stop" => (), // already stopped
+            _ => return Err(format!("{name} {}: {status}", args[0])),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 pub async fn install(id: &str) -> Result<(), String> {
+    let fresh = id == "openvpn" && fresh_openvpn_install();
     let status = match id {
         "amneziawg" => {
             let msi = awg_package().await?;
@@ -157,7 +200,8 @@ pub async fn install(id: &str) -> Result<(), String> {
             let result = Command::new(r"C:\Windows\System32\msiexec.exe")
                 .arg("/i")
                 .arg(&path)
-                .arg("/norestart")
+                .args(["/qn", "/norestart", "DO_NOT_LAUNCH=1"])
+                .creation_flags(0x08000000)
                 .status()
                 .await;
             let _ = tokio::fs::remove_file(path).await;
@@ -169,15 +213,8 @@ pub async fn install(id: &str) -> Result<(), String> {
                 .ok_or("Missing LOCALAPPDATA")?
                 .join(r"Microsoft\WindowsApps\winget.exe");
             Command::new(exe)
-                .args([
-                    "install",
-                    "--id",
-                    "OpenVPNTechnologies.OpenVPN",
-                    "--exact",
-                    "--source",
-                    "winget",
-                    "--interactive",
-                ])
+                .args(openvpn_options(fresh))
+                .creation_flags(0x08000000)
                 .status()
                 .await
         }
@@ -185,6 +222,9 @@ pub async fn install(id: &str) -> Result<(), String> {
     }
     .map_err(|e| e.to_string())?;
     if status.success() || status.code() == Some(3010) {
+        if fresh {
+            stop_new_openvpn_service().await?;
+        }
         Ok(())
     } else {
         Err(format!("Installer: {status}"))
@@ -192,37 +232,39 @@ pub async fn install(id: &str) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub async fn install(id: &str) -> Result<(), String> {
-    let args: &[&str] = match id {
-        "openvpn" => &[
-            "/usr/bin/sudo",
-            "/usr/bin/pacman",
-            "-S",
-            "--needed",
-            "openvpn",
-            "openresolv",
-        ],
-        "amneziawg" => {
-            let helper = if std::path::Path::new("/usr/bin/paru").exists() {
-                "/usr/bin/paru"
-            } else if std::path::Path::new("/usr/bin/yay").exists() {
-                "/usr/bin/yay"
-            } else {
-                return Err("AmneziaWG requires paru / yay (AUR)".into());
-            };
-            &[
-                helper,
-                "-S",
-                "--needed",
-                "amneziawg-tools",
-                "amneziawg-dkms",
-            ]
-        }
-        _ => return Err("Invalid component".into()),
-    };
-    if !std::path::Path::new("/usr/bin/pacman").exists() {
-        return Err("Arch Linux / pacman required".into());
+fn package_command(manager: &str, id: &str) -> Option<&'static [&'static str]> {
+    match (manager, id) {
+        ("pacman", "openvpn") => Some(&["/usr/bin/pacman", "-S", "--needed", "--noconfirm", "openvpn", "openresolv"]),
+        ("pacman", "amneziawg") => Some(&["/usr/bin/pacman", "-S", "--needed", "--noconfirm", "amneziawg-tools", "amneziawg-dkms"]),
+        ("apt", "openvpn") => Some(&["/usr/bin/apt-get", "-y", "install", "openvpn"]),
+        ("apt", "amneziawg") => Some(&["/usr/bin/apt-get", "-y", "install", "amneziawg-tools", "amneziawg-dkms"]),
+        ("dnf", "openvpn") => Some(&["/usr/bin/dnf", "-y", "install", "openvpn"]),
+        _ => None,
     }
+}
+
+/// Run repository installs in the background with the desktop's normal
+/// authorization dialog. Return false if the user needs to review AUR builds.
+#[cfg(not(windows))]
+pub async fn install(id: &str) -> Result<bool, String> {
+    let manager = [("pacman", "/usr/bin/pacman"), ("apt", "/usr/bin/apt-get"), ("dnf", "/usr/bin/dnf")]
+        .into_iter().find(|(_, path)| std::path::Path::new(path).is_file())
+        .map(|(name, _)| name).ok_or("Unsupported package manager")?;
+    let args = package_command(manager, id).ok_or("Component unavailable for this package manager")?;
+    let aur = manager == "pacman" && id == "amneziawg" &&
+        !Command::new("/usr/bin/pacman").args(["-Si", "amneziawg-tools", "amneziawg-dkms"])
+            .output().await.map_err(|e| e.to_string())?.status.success();
+    if !aur {
+        let result = Command::new("/usr/bin/pkexec").args(args)
+            .stdin(std::process::Stdio::null()).output().await.map_err(|e| format!("pkexec: {e}"))?;
+        if result.status.success() { return Ok(true); }
+        return Err(format!("{}: {}", result.status, String::from_utf8_lossy(&result.stderr).trim()));
+    }
+    // AUR builds run as the desktop user and require an explicit review.
+    let helper = ["/usr/bin/paru", "/usr/bin/yay"].into_iter()
+        .find(|bin| std::path::Path::new(bin).is_file())
+        .ok_or("AmneziaWG requires paru / yay (AUR)")?;
+    let args = [helper, "-S", "--needed", "amneziawg-tools", "amneziawg-dkms"];
     for (terminal, flag) in [
         ("xdg-terminal-exec", ""),
         ("konsole", "-e"),
@@ -239,7 +281,7 @@ pub async fn install(id: &str) -> Result<(), String> {
                 cmd.arg(flag);
             }
             cmd.args(args).spawn().map_err(|e| e.to_string())?;
-            return Ok(());
+            return Ok(false);
         }
     }
     Err("No supported terminal".into())
@@ -248,6 +290,27 @@ pub async fn install(id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn background_packages_are_fixed_and_noninteractive() {
+        for manager in ["apt", "pacman", "dnf"] {
+            let args = package_command(manager, "openvpn").unwrap();
+            assert!(args.contains(&"openvpn"));
+            assert!(args.contains(&"-y") || args.contains(&"--noconfirm"));
+            assert!(package_command(manager, "openvpn --extra").is_none());
+        }
+        assert!(package_command("pacman", "amneziawg").unwrap().contains(&"amneziawg-dkms"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn silent_install_preserves_existing_openvpn_features() {
+        for fresh in [true, false] {
+            let args = openvpn_options(fresh);
+            assert!(args.contains(&"--silent") && args.contains(&"--disable-interactivity"));
+            assert_eq!(args.iter().any(|a| a.starts_with("REMOVE=")), fresh);
+        }
+    }
     #[test]
     fn component_version_strings() {
         assert_eq!(

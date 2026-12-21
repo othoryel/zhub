@@ -1,3 +1,4 @@
+import { StartupOptions } from './HomePage';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -732,12 +733,31 @@ export function SettingsPage() {
             <div className="text-[12px] text-[var(--text-tertiary)] mt-0.5">
               {t(lang, 'settings.autostartDesc')}
             </div>
+            <div className="text-[11.5px] text-[var(--text-tertiary)] mt-1 leading-[16px]">
+              <span className="font-medium">{t(lang, 'settings.autostartStatus')}:</span>{' '}
+              {state.autostart_report?.detail}
+              {state.autostart_report?.session_entry ? (
+                <span className="block font-mono text-[11px] break-all">
+                  {state.autostart_report.session_entry}
+                </span>
+              ) : null}
+            </div>
           </div>
           <ToggleSwitch
             checked={state.autostart}
             onChange={(next) => void updateSettings({ autostart: next })}
             ariaLabel={t(lang, 'settings.autostart')}
           />
+        </div>
+
+        <div className="px-5 py-3.5 border-t border-[var(--border-subtle)]"><StartupOptions/></div>
+
+        <div className='px-5 py-3.5 border-t border-[var(--border-subtle)] flex items-center justify-between gap-4'>
+          <div className='min-w-0'>
+            <div className='text-[13.5px] font-medium text-[var(--text-primary)]'>{t(lang, 'settings.autoFixSites')}</div>
+            <div className='text-[12px] text-[var(--text-tertiary)] mt-0.5'>{t(lang, 'settings.autoFixSitesDesc')}</div>
+          </div>
+          <ToggleSwitch checked={state.auto_fix_sites ?? true} onChange={(next) => void updateSettings({ auto_fix_sites: next })} ariaLabel={t(lang, 'settings.autoFixSites')} />
         </div>
 
         {/* Row 2: Start Minimized to Tray */}
@@ -1206,7 +1226,8 @@ export function SettingsPage() {
             </div>
 
             <div className="text-[12.5px] font-mono tabular-nums text-[var(--text-secondary)]">
-              v{state.updates.zhub_current || state.version}
+              <div className="mb-1">IP geolocation by DB-IP · db-ip.com · CC BY 4.0</div>
+              v{state.version || state.updates.zhub_current}
               {state.updates.zhub_update_available && state.updates.zhub_latest ? (
                 <span className="text-[var(--text-muted)]">
                   {' '}

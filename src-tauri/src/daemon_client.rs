@@ -24,8 +24,16 @@ pub fn overlay_local_gui_state(
         state.ui_prefs = local.ui_prefs;
         state.autostart = local.autostart;
         state.start_minimized = local.start_minimized;
+        state.autostart_report = local.autostart_report;
         state.close_to_tray = local.close_to_tray;
         state.minimize_to_tray = local.minimize_to_tray;
+        // The unprivileged GUI owns the Tele2Drive config in the user home;
+        // the root daemon only supervises the tg-ws-proxy helper.
+        let tele2drive = local_manager.sync_tele2drive_bridge_for(
+            &state.tg_proxy.settings,
+            state.tg_proxy.helper_running,
+        );
+        state.tg_proxy.tele2drive = tele2drive;
         state.capabilities.daemon_connected = true;
         state.capabilities.is_admin = true;
     } else {
@@ -498,11 +506,13 @@ mod platform_impl {
                                 "subscribed to zhub-daemon events at {}",
                                 path.display()
                             );
-                            if !app_handle.webview_windows().is_empty() {
-                                if let Ok(mut st) =
-                                    client.call::<AppState>("get_state", json!({})).await
-                                {
-                                    overlay_local_gui_state(&mut st, &local_manager, true);
+                            // Overlay even with no visible window: it publishes
+                            // the Tele2Drive config from the minimized GUI.
+                            if let Ok(mut st) =
+                                client.call::<AppState>("get_state", json!({})).await
+                            {
+                                overlay_local_gui_state(&mut st, &local_manager, true);
+                                if !app_handle.webview_windows().is_empty() {
                                     let _ = app_handle.emit(EVENT_STATE_CHANGED, &st);
                                 }
                             }
@@ -517,14 +527,16 @@ mod platform_impl {
                                     }
                                     match serde_json::from_str::<AppEvent>(trimmed) {
                                         Ok(AppEvent::StateChanged(mut state)) => {
-                                            if app_handle.webview_windows().is_empty() {
-                                                continue;
-                                            }
+                                            // Overlay first: the minimized GUI still
+                                            // owns Tele2Drive config publishing.
                                             overlay_local_gui_state(
                                                 &mut state,
                                                 &local_manager,
                                                 true,
                                             );
+                                            if app_handle.webview_windows().is_empty() {
+                                                continue;
+                                            }
                                             if let Err(err) =
                                                 app_handle.emit(EVENT_STATE_CHANGED, &state)
                                             {

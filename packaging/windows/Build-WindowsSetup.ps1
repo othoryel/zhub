@@ -10,7 +10,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $zip = (Resolve-Path -LiteralPath $PortableZip).Path
-$out = [IO.Path]::GetFullPath($OutputPath)
+$out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
 if ([IO.Path]::GetExtension($out) -ine '.exe') { throw 'Output must be an .exe file.' }
 if (Test-Path -LiteralPath $out) { throw "Output already exists: $out" }
 if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $ExpectedPortableSHA256) {
@@ -23,7 +23,7 @@ $scratch = Join-Path $base $scratchName
 [void](New-Item -ItemType Directory -Path $scratch)
 try {
     $assets = @(
-        'zhub.exe', 'zhub-daemon.exe', 'README.txt', 'THIRD_PARTY_NOTICES.md',
+        'zhub.exe', 'zhub-startup.exe', 'zhub-daemon.exe', 'tg-ws-proxy.exe', 'README.txt', 'THIRD_PARTY_NOTICES.md',
         'assets/zapret2/licenses/Flowseal-LICENSE.txt',
         'assets/zapret2/licenses/Zapret2-LICENSE.txt'
     )
@@ -38,7 +38,7 @@ try {
         }
     } finally { $portable.Dispose() }
     $ver = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $scratch 'zhub.exe'))
-    if ($ver.ProductVersion -ne '1.0.0') { throw 'The portable binary is not ZHub 1.0.' }
+    if ($ver.ProductVersion -notin @('1.1','1.1.0','1.1.0.0')) { throw 'Expected ZHub 1.1.' }
 
     $bootstrap = Join-Path $scratch 'MicrosoftEdgeWebview2Setup.exe'
     Invoke-WebRequest -UseBasicParsing -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $bootstrap
@@ -47,7 +47,7 @@ try {
         throw 'The Microsoft Authenticode signature on the WebView2 bootstrapper is not valid.'
     }
 
-    $candidate = Join-Path $scratch 'ZHub-1.0-Setup-x64.exe'
+    $candidate = Join-Path $scratch 'ZHub-1.1-Setup-x64.exe'
     & $Makensis '/V3' "/DPAYLOAD_DIR=$scratch" "/DSETUP_OUT=$candidate" (Join-Path $PSScriptRoot 'zhub-setup.nsi')
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) { throw 'NSIS failed to build ZHub Setup.' }
     & (Join-Path $PSScriptRoot 'Test-WindowsSetup.ps1') -SetupPath $candidate -PortableZip $zip -Bootstrapper $bootstrap -SevenZip $SevenZip

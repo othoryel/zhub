@@ -129,6 +129,17 @@ fn builtin_strategies() -> &'static [EmbeddedStrategy] {
                 bytes,
             });
         }
+        // Existing IDs are stable. Only append the six new Windows variants.
+        #[cfg(windows)]
+        for file in crate::classic::PRESETS.files() {
+            let name = file.path().file_stem().unwrap().to_string_lossy().into_owned();
+            if !items.iter().any(|s| s.name == name) {
+                items.push(EmbeddedStrategy {
+                    id: sha256_id(file.contents()), name, original: false,
+                    source: "Zapret v1", engine: "zapret1", bytes: file.contents(),
+                });
+            }
+        }
         items
     })
 }
@@ -143,24 +154,33 @@ fn is_safe_filename(name: &str) -> bool {
 }
 
 pub fn sanitize_hostname(raw: &str) -> Option<String> {
-    let mut value = raw.trim().to_ascii_lowercase();
+    let mut value = raw.trim().to_string();
     if let Some(stripped) = value.strip_prefix("*.") {
         value = stripped.to_string();
     }
     while value.ends_with('.') {
         value.pop();
     }
-    if value.is_empty() || value.len() > 253 {
+    if value.is_empty()
+        || value.chars().any(|c| {
+            c.is_ascii() && !(c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+        })
+    {
         return None;
     }
     if value.parse::<IpAddr>().is_ok() || value.parse::<ipnet::IpNet>().is_ok() {
         return None;
     }
-    if HOSTNAME_RE.is_match(&value) {
-        Some(value)
-    } else {
-        None
+    // IDNA conversion: international names become punycode, ASCII names are
+    // lowercased. The regex then enforces the existing hostname shape.
+    let value = match url::Host::parse(&value).ok()? {
+        url::Host::Domain(domain) => domain,
+        _ => return None,
+    };
+    if value.len() > 253 || !HOSTNAME_RE.is_match(&value) {
+        return None;
     }
+    Some(value)
 }
 
 pub fn parse_domains(text: &str) -> Vec<String> {
@@ -670,6 +690,194 @@ fn default_services() -> Vec<ServiceCatalogItem> {
     ]
 }
 
+pub(crate) fn is_tracker(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    ["googletagmanager.com", "google-analytics.com", "doubleclick.net",
+     "googlesyndication.com", "googleadservices.com", "mc.yandex.ru",
+     "mc.yandex.com", "hotjar.com", "static.cloudflareinsights.com",
+     "connect.facebook.net", "clarity.ms"].iter().any(|suffix| {
+        host == *suffix || host.strip_suffix(suffix).is_some_and(|s| s.ends_with('.'))
+    })
+}
+
+// Rebuild derived rows before resolving watchlist IDs, including on old configs.
+pub(crate) fn sync_user_services(state: &mut crate::types::AppState) {
+    state.catalog.retain(|c| c.source != "user-site");
+    let mut roots: Vec<_> = state.custom_domains.iter()
+        .filter_map(|s| sanitize_hostname(s))
+        .map(|s| s.strip_prefix("www.").filter(|h| h.contains('.')).unwrap_or(&s).to_owned())
+        .collect();
+    for entry in &state.watchlist {
+        if let Some(id) = &entry.catalog_id {
+            // Removing a Zapret host must not silently discard a watch or pin.
+            if let Some(host) = id.strip_prefix("user-").and_then(sanitize_hostname) {
+                roots.push(host);
+            }
+            continue;
+        }
+        if let Some(h) = url::Url::parse(&entry.url).ok().and_then(|u| sanitize_hostname(u.host_str()?)) {
+            roots.push(h.strip_prefix("www.").filter(|s| s.contains('.')).unwrap_or(&h).to_owned());
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    state.site_hosts.retain(|root, hosts| {
+        if !roots.contains(root) { return false; }
+        let suffix = format!(".{root}");
+        *hosts = hosts.iter().filter_map(|h| sanitize_hostname(h))
+            .filter(|h| h.ends_with(&suffix) && !is_tracker(h)).take(12).collect();
+        hosts.sort();
+        hosts.dedup();
+        true
+    });
+    for root in roots {
+        if state.catalog.iter().any(|item| item.domains.contains(&root)) { continue; }
+        let name = match root.as_str() {
+            "virustotal.com" => "VirusTotal".to_owned(),
+            _ => {
+                let mut label = root.split('.').next().unwrap_or_default().to_owned();
+                if let Some(first) = label.get_mut(..1) { first.make_ascii_uppercase(); }
+                label
+            }
+        };
+        let mut domains = vec![root.clone()];
+        if root == "virustotal.com" { domains.push("www.virustotal.com".into()); }
+        for h in state.site_hosts.get(&root).into_iter().flatten() {
+            if !domains.contains(h) { domains.push(h.clone()); }
+        }
+        let checks = domains.iter().map(|h| format!("https://{h}/")).collect();
+        state.catalog.push(ServiceCatalogItem {
+            id: format!("user-{root}"), name, domains, checks, source: "user-site".into(),
+            default_monitor: false, supports_udp: false, supports_cdn: false,
+        });
+    }
+    let valid = |id: &String| !id.starts_with("user-") || state.catalog.iter().any(|c| &c.id == id);
+    state.monitored_services.retain(valid);
+    state.favorite_services.retain(valid);
+}
+
+#[test]
+fn saved_sites_have_stable_grouped_checks() {
+    let mut st = crate::types::AppState::default();
+    st.catalog = default_services();
+    let count = st.catalog.len();
+    st.custom_domains = vec!["www.VirusTotal.com".into(), "virustotal.com".into(), "youtube.com".into()];
+    st.site_hosts.insert("virustotal.com".into(), vec!["api.virustotal.com".into(),
+        "evilvirustotal.com".into(), "www.googletagmanager.com".into()]);
+    sync_user_services(&mut st);
+    sync_user_services(&mut st);
+    assert_eq!(st.catalog.len(), count + 1);
+    let item = st.catalog.last().unwrap();
+    assert_eq!(item.name, "VirusTotal");
+    assert_eq!(item.domains, ["virustotal.com","www.virustotal.com","api.virustotal.com"]);
+    assert_eq!(item.checks.len(), 3);
+    st.custom_domains.clear();
+    sync_user_services(&mut st);
+    assert_eq!(st.catalog.len(), count);
+    assert!(st.site_hosts.is_empty());
+}
+
+// Expand only interactive site checks. The regular strategy scorer must not depend
+// on an API requiring credentials or on every domain in a downloaded routing list.
+pub(crate) fn diagnostic_service(domain: &str, primary: &str) -> Option<ServiceCatalogItem> {
+    let host = sanitize_hostname(domain)?;
+    let mut service = default_services()
+        .into_iter()
+        .filter_map(|item| {
+            let suffix = item.domains.iter()
+                .filter(|d| host == **d || host.ends_with(&format!(".{d}")))
+                .map(String::len).max().unwrap_or_default();
+            let exact = item.checks.iter().any(|u| {
+                url::Url::parse(u).ok().is_some_and(|url| url.host_str() == Some(&host))
+            });
+            let score = if exact { host.len() } else { suffix };
+            (score > 0).then_some((score, item))
+        })
+        .max_by_key(|(score, _)| *score)?.1;
+    let extra: &[&str] = match service.id.as_str() {
+        "youtube" => &[
+            "https://youtube.googleapis.com/$discovery/rest?version=v3",
+            "https://youtubei.googleapis.com/generate_204",
+            "https://redirector.googlevideo.com/generate_204",
+            "https://m.youtube.com/generate_204",
+        ],
+        "discord" => &["https://discord.com/", "https://discordstatus.com/api/v2/status.json"],
+        "steam" => &["https://api.steampowered.com/ISteamWebAPIUtil/GetServerInfo/v1/"],
+        "google" => &["https://www.googleapis.com/discovery/v1/apis"],
+        "github" => &["https://www.githubstatus.com/api/v2/status.json"],
+        "reddit" => &["https://www.redditstatus.com/api/v2/status.json"],
+        "twitch" => &["https://player.twitch.tv/"],
+        "instagram" => &["https://i.instagram.com/"],
+        "meta" => &["https://www.messenger.com/", "https://web.whatsapp.com/"],
+        "twitter" => &["https://pbs.twimg.com/"],
+        "telegram" => &["https://api.telegram.org/", "https://core.telegram.org/", "https://t.me/"],
+        "openai" => &["https://status.openai.com/api/v2/status.json"],
+        "claude" => &["https://status.claude.com/api/v2/status.json"],
+        "cloudflare" => &["https://www.cloudflarestatus.com/api/v2/status.json"],
+        "soundcloud" => &["https://api.soundcloud.com/"],
+        "proton" => &["https://mail.proton.me/", "https://drive.proton.me/"],
+        "apple" => &["https://apps.apple.com/"],
+        "roblox" => &["https://status.roblox.com/"],
+        _ => &[],
+    };
+    for url in extra {
+        if !service.checks.iter().any(|c| c == url) {
+            service.checks.push((*url).to_owned());
+        }
+    }
+    service.checks.retain(|url| url != primary);
+    // A site report measures HTTPS reachability, not generic STUN or throughput.
+    service.supports_udp = false;
+    service.supports_cdn = false;
+    Some(service)
+}
+
+/// A user can extend the service map by explicitly saving API or media hosts.
+/// Never guess hostnames or forward a path, query or credentials to a sibling.
+pub(crate) fn site_check_plan(
+    domain: &str,
+    primary: &str,
+    saved: &[String],
+) -> Option<ServiceCatalogItem> {
+    let host = sanitize_hostname(domain)?;
+    let parent = host.strip_prefix("www.").unwrap_or(&host);
+    let mut service = diagnostic_service(&host, primary);
+    if parent=="epicgames.com" || parent.ends_with(".epicgames.com"){
+        let mut item=make_service("epic","Epic Games",&["epicgames.com"],
+            &["https://store.epicgames.com/","https://dev.epicgames.com/","https://status.epicgames.com/api/v2/status.json"],false,false,false);
+        item.checks.retain(|url|url!=primary);
+        service=Some(item);
+    }
+    if !parent.contains('.') {
+        return service;
+    }
+    let suffix = format!(".{parent}");
+    let mut added = 0;
+    for name in saved.iter().filter_map(|s| sanitize_hostname(s)) {
+        if name == host || !name.ends_with(&suffix) {
+            continue;
+        }
+        let item = service.get_or_insert_with(|| ServiceCatalogItem {
+            id: "custom".into(),
+            name: parent.to_owned(),
+            domains: vec![host.clone()],
+            ..Default::default()
+        });
+        if item.checks.iter().any(|url| {
+            url::Url::parse(url).ok().is_some_and(|u| u.host_str() == Some(name.as_str()))
+        }) {
+            continue;
+        }
+        item.checks.push(format!("https://{name}/"));
+        added += 1;
+        // Bound fan-out of an interactive request. Check All covers every saved row.
+        if added >= 8 {
+            break;
+        }
+    }
+    service
+}
+
 fn find_disk_lists_dir() -> Option<PathBuf> {
     let rel = Path::new("assets")
         .join("imported")
@@ -918,8 +1126,89 @@ pub fn list_strategies(custom_dir: Option<&Path>) -> Vec<StrategyItem> {
     items
 }
 
+// Keep IDs based on the original bytes so saved selections and favorites survive.
+#[cfg(any(windows, test))]
+fn classic_alt(entry: &EmbeddedStrategy) -> bool {
+    entry.engine == "zapret1" && entry.name.to_ascii_lowercase().contains("_alt")
+}
+
+#[cfg(any(windows, test))]
+fn legacy_classic_config(entry: &EmbeddedStrategy, saved: Option<&str>) -> ZhubResult<String> {
+    use crate::zapret_config::{parse_config, render_linux_config};
+    let raw = String::from_utf8_lossy(entry.bytes);
+    let prepared = prepare_strategy_text(&raw, saved.unwrap_or_default());
+    let (mut cfg, _) = parse_config(&prepared)?;
+    if let Some(text) = saved {
+        // Upgrade only the exact configuration emitted by earlier versions.
+        if text != render_linux_config(&cfg, "/opt/zapret")? {
+            return Ok(text.to_owned());
+        }
+    }
+    let alt = classic_alt(entry);
+    for rule in &mut cfg.rules {
+        if rule.ipset_file == "ipset-game.txt" {
+            rule.ipset_file = "ipset-all.txt".to_owned();
+        }
+        if !alt {
+            continue;
+        }
+        if rule.hostlist_file == "zapret-hosts-user.txt" {
+            rule.hostlist_file = match (rule.protocol.as_str(), rule.ports.as_str()) {
+                ("tcp", "443") => "list-google.txt",
+                ("tcp", "80,443") | ("udp", "443") => crate::zapret_config::ALT_GENERAL,
+                _ => continue,
+            }.to_owned();
+        } else if rule.protocol == "udp" && rule.ports == "443" && rule.hostlist_mode == "none" {
+            // The second UDP 443 profile is scoped to the configured IP set.
+            rule.hostlist_mode = "ipset".to_owned();
+            rule.ipset_file = "ipset-all.txt".to_owned();
+        }
+    }
+    render_linux_config(&cfg, "/opt/zapret")
+}
+
+#[cfg(any(windows, test))]
+fn builtin_windows_config(entry: &EmbeddedStrategy) -> ZhubResult<String> {
+    if let Some(template) = crate::classic::preset(&entry.name) {
+        let cfg = crate::classic::projection(template)?;
+        return crate::zapret_config::render_linux_config(&cfg, "/opt/zapret");
+    }
+    legacy_classic_config(entry, None)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn upgrade_saved_classic(id: &str, text: String) -> ZhubResult<String> {
+    let Some(entry) = builtin_strategies().iter().find(|s| s.id == id && s.engine == "zapret1") else {
+        return Ok(text);
+    };
+    if entry.bytes.starts_with(b"--wf-tcp=") { return Ok(text); }
+    let previous = legacy_classic_config(entry, None)?;
+    if text == previous || (text.contains("ipset-game.txt") && legacy_classic_config(entry, Some(&text))? == previous) {
+        return builtin_windows_config(entry);
+    }
+    Ok(text)
+}
+
+// Match by stable built-in ID *and* editor fields. An edited or imported
+// configuration must never be silently replaced with a bundled command.
+pub fn classic_args(
+    id: &str, cfg: &crate::ZapretConfig, paths: &crate::platform::AppPaths,
+    settings: &crate::GameSettings,
+) -> ZhubResult<Option<Vec<String>>> {
+    let Some(entry) = builtin_strategies().iter().find(|s| s.id == id && s.engine == "zapret1") else {
+        return Ok(None);
+    };
+    let Some(template) = crate::classic::preset(&entry.name) else { return Ok(None) };
+    if crate::classic::projection(template)? != *cfg { return Ok(None); }
+    Ok(Some(crate::classic::arguments(template, paths, settings)))
+}
+
 pub fn read_strategy_text(id: &str, custom_dir: Option<&Path>) -> ZhubResult<String> {
     if let Some(entry) = builtin_strategies().iter().find(|s| s.id == id) {
+        #[cfg(windows)]
+        if entry.engine == "zapret1" {
+            return builtin_windows_config(entry);
+        }
         return Ok(String::from_utf8_lossy(entry.bytes).into_owned());
     }
 
@@ -977,16 +1266,22 @@ pub fn ensure_fake_bins_extracted(target_dir: &Path) -> ZhubResult<()> {
                 continue;
             }
             let dest = target_dir.join(name);
-            match std::fs::symlink_metadata(&dest) {
-                Ok(_) => continue,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    std::fs::write(&dest, file.contents())?;
-                }
-                Err(e) => return Err(ZhubError::Io(e)),
-            }
+            ensure_runtime_asset(&dest, file.contents())?;
         }
     }
     Ok(())
+}
+
+// An interrupted extraction can leave an empty file. Only repair bundled
+// runtime files: empty lists are valid and nonempty files may be customized.
+fn ensure_runtime_asset(dest: &Path, bundled: &[u8]) -> ZhubResult<()> {
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) if !meta.is_file() || meta.len() != 0 => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(ZhubError::Io(e)),
+    }
+    crate::platform::atomic_write_bytes(dest, bundled, false)
 }
 
 pub fn ensure_zapret2_assets_extracted(
@@ -1006,13 +1301,7 @@ pub fn ensure_zapret2_assets_extracted(
             continue;
         }
         let dest = lua_dir.join(name);
-        match std::fs::symlink_metadata(&dest) {
-            Ok(_) => continue,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                std::fs::write(&dest, file.contents())?;
-            }
-            Err(e) => return Err(ZhubError::Io(e)),
-        }
+        ensure_runtime_asset(&dest, file.contents())?;
     }
 
     for file in ZAPRET2_LISTS_DIR.files() {
@@ -1051,13 +1340,7 @@ pub fn ensure_zapret2_assets_extracted(
             continue;
         }
         let dest = fake_dir.join(name);
-        match std::fs::symlink_metadata(&dest) {
-            Ok(_) => continue,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                std::fs::write(&dest, file.contents())?;
-            }
-            Err(e) => return Err(ZhubError::Io(e)),
-        }
+        ensure_runtime_asset(&dest, file.contents())?;
     }
 
     Ok(())
@@ -1107,6 +1390,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn site_check_plan_only_uses_explicit_child_hosts() {
+        let saved = ["cdn.example.org", "api.EXAMPLE.org", "badexample.org", "example.org",
+                     "cdn.example.org", "unknown.org", "https://example.org/private",
+                     "example.org.attacker.test"].map(str::to_string);
+        let plan = site_check_plan("www.example.org", "https://www.example.org/?secret", &saved).unwrap();
+        assert_eq!(plan.checks, ["https://cdn.example.org/", "https://api.example.org/"]);
+        assert!(site_check_plan("unrelated.org", "", &saved).is_none());
+        let many: Vec<_> = (0..100).map(|i| format!("api{i}.example.org")).collect();
+        assert_eq!(site_check_plan("example.org", "", &many).unwrap().checks.len(), 8);
+    }
+
+    #[test]
+    fn diagnostic_service_matches_aliases_without_crossing_domain_boundaries() {
+        for host in ["youtu.be", "youtube.com", "m.youtube.com", "youtube.googleapis.com",
+                     "i.ytimg.com", "redirector.googlevideo.com"] {
+            let item = diagnostic_service(host, "").unwrap();
+            assert_eq!(item.id, "youtube", "{host}");
+            assert!(item.checks.iter().any(|url| url.starts_with("https://youtube.googleapis.com/")));
+            assert!(item.checks.iter().any(|url| url.starts_with("https://redirector.googlevideo.com/")));
+        }
+        for host in ["notyoutube.com","youtube.com.example.org","invalid.test","com","127.0.0.1"] {
+            assert!(diagnostic_service(host, "").is_none(), "{host}");
+        }
+        assert_eq!(diagnostic_service("www.gstatic.com","").unwrap().id, "google");
+    }
+
+    #[test]
+    fn diagnostic_service_deduplicates_and_keeps_regular_checks_unchanged() {
+        for item in default_services() {
+            let primary = &item.checks[0];
+            let extended = diagnostic_service(&item.domains[0], primary).unwrap();
+            assert!(!extended.checks.contains(primary));
+            assert!(extended.checks.len() <= 8);
+            for check in &extended.checks {
+                assert!(check.starts_with("https://"));
+                assert!(!check.contains('@'));
+            }
+        }
+        assert_eq!(default_services()[0].checks.len(), 2);
+    }
+
+    #[test]
     fn sanitize_hostname_and_parse_domains() {
         assert_eq!(
             sanitize_hostname("  *.YouTube.COM. "),
@@ -1128,14 +1453,14 @@ mod tests {
         let strats = list_strategies(None);
         assert_eq!(
             strats.len(),
-            20 + 18,
-            "expected 20 Flowseal 2.0 presets + 18 classic Zapret v1 presets"
+            20 + if cfg!(windows) { 24 } else { 18 },
+            "unexpected preset count"
         );
 
         let z2_strats: Vec<_> = strats.iter().filter(|s| s.engine == "zapret2").collect();
         let v1_strats: Vec<_> = strats.iter().filter(|s| s.engine == "zapret1").collect();
         assert_eq!(z2_strats.len(), 20);
-        assert_eq!(v1_strats.len(), 18);
+        assert_eq!(v1_strats.len(), if cfg!(windows) { 24 } else { 18 });
 
         // Verify obsolete/broken/redundant presets were pruned
         for removed in [
@@ -1146,8 +1471,6 @@ mod tests {
             "DiscordFix",
             "UltimateFix",
             "YoutubeFix_ALT",
-            "general_ALT5",
-            "general_ALT7",
         ] {
             assert!(
                 !strats.iter().any(|s| s.name == removed),
@@ -1280,6 +1603,79 @@ mod tests {
             .count();
         assert_eq!(z2_fake_count, 28);
         assert!(fake_dir.join("dns.bin").is_file(), "missing dns.bin fake");
+    }
+
+    #[test]
+    fn repairs_empty_runtime_assets_without_overwriting_user_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lua = tmp.path().join("lua");
+        let lists = tmp.path().join("lists");
+        let fake = tmp.path().join("fake");
+        let extract = || ensure_zapret2_assets_extracted(&lua, &lists, &fake).unwrap();
+        extract();
+        let script = lua.join("blobs.lua");
+        let binary = fake.join("dns.bin");
+        let expected = [std::fs::read(&script).unwrap(), std::fs::read(&binary).unwrap()];
+        let list = lists.join("list-general.txt");
+        let custom = lua.join("quic-upgrade.lua");
+        for file in [&script, &binary, &list] {
+            std::fs::write(file, b"").unwrap();
+        }
+        std::fs::write(&custom, b"custom").unwrap();
+        extract();
+        assert_eq!(std::fs::read(script).unwrap(), expected[0]);
+        assert_eq!(std::fs::read(binary).unwrap(), expected[1]);
+        assert!(std::fs::read(list).unwrap().is_empty());
+        assert_eq!(std::fs::read(custom).unwrap(), b"custom");
+    }
+
+    #[test]
+    fn upgrades_unchanged_alt11_and_preserves_manual_edits() {
+        let alt = builtin_strategies().iter().find(|s| s.name == "general_ALT11").unwrap();
+        let previous = legacy_classic_config(alt, None).unwrap();
+        let upgraded = upgrade_saved_classic(&alt.id, previous.clone()).unwrap();
+        assert_eq!(upgraded, builtin_windows_config(alt).unwrap());
+        assert_ne!(upgraded, previous);
+        let edited = previous.replace("--dpi-desync-repeats=11", "--dpi-desync-repeats=7");
+        assert_ne!(edited, previous);
+        assert_eq!(upgrade_saved_classic(&alt.id, edited.clone()).unwrap(), edited);
+        assert_eq!(upgrade_saved_classic("custom-test", previous.clone()).unwrap(), previous);
+    }
+
+    #[test]
+    fn classic_presets_only_reference_the_managed_ip_set() {
+        for entry in builtin_strategies().iter().filter(|s| s.engine == "zapret1") {
+            let rendered = builtin_windows_config(entry).unwrap();
+            assert!(!rendered.contains("ipset-game.txt"), "{}", entry.name);
+            if String::from_utf8_lossy(entry.bytes).contains("ipset-game.txt") {
+                assert!(rendered.contains("ipset-all.txt"), "{}", entry.name);
+            }
+        }
+    }
+
+    #[test]
+    fn classic_alts_keep_google_separate_and_preserve_custom_lists() {
+        use crate::zapret_config::{compile_winws_args, parse_config, render_linux_config};
+        let dir = Path::new("lists");
+        let mut count = 0;
+        for entry in builtin_strategies().iter().filter(|s| classic_alt(s) && !s.bytes.starts_with(b"--wf-tcp=")) {
+            count += 1;
+            let fixed = legacy_classic_config(entry, None).unwrap();
+            let (cfg, _) = parse_config(&fixed).unwrap();
+            let args = compile_winws_args(&cfg, dir, dir, dir).unwrap();
+            let uses = |name: &str| args.iter().filter(|arg| arg.ends_with(name)).count();
+            assert_eq!(uses("list-google.txt"), 1, "{}", entry.name);
+            assert_eq!(uses("list-general.txt"), 2);
+            assert_eq!(uses("zapret-hosts-user.txt"), 2);
+            assert_eq!(uses("ipset-game.txt"), 0);
+            assert_eq!(uses("ipset-all.txt"), 3);
+            let old = prepare_strategy_text(&String::from_utf8_lossy(entry.bytes), "");
+            let old = render_linux_config(&parse_config(&old).unwrap().0, "/opt/zapret").unwrap();
+            assert_eq!(legacy_classic_config(entry, Some(&old)).unwrap(), fixed);
+            let edited = format!("{old}# custom\n");
+            assert_eq!(legacy_classic_config(entry, Some(&edited)).unwrap(), edited);
+        }
+        assert_eq!(count, 13);
     }
 
     #[test]

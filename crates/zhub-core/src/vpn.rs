@@ -1,6 +1,6 @@
 use crate::error::{ZhubError, ZhubResult};
 pub use crate::types::{display_host_for_url, subscription_id_for_url};
-use crate::types::{AppRouteRule, VpnProfileSecret};
+use crate::types::{AppRouteRule, SubscriptionMeta, VpnProfileSecret};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -3883,7 +3883,71 @@ fn extract_body_profile_title(body: &str) -> Option<String> {
     None
 }
 
-pub async fn fetch_subscription(url: &str) -> ZhubResult<(Vec<VpnProfileSecret>, Vec<String>)> {
+pub fn parse_subscription_userinfo(
+    raw: &str,
+) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+    let mut upload = None;
+    let mut download = None;
+    let mut total = None;
+    let mut expire = None;
+    for part in raw.split(';') {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        let Ok(value) = value.trim().parse::<u64>() else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "upload" => upload = Some(value),
+            "download" => download = Some(value),
+            "total" => total = (value > 0).then_some(value),
+            "expire" => {
+                expire = Some(if value > 100_000_000_000 {
+                    value / 1000
+                } else {
+                    value
+                })
+            }
+            _ => {}
+        }
+    }
+    (upload, download, total, expire)
+}
+
+fn subscription_meta_from_headers(
+    subscription_id: String,
+    userinfo: Option<&str>,
+    update_interval_hours: Option<&str>,
+) -> SubscriptionMeta {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let (upload, download, total, expire) = userinfo
+        .map(parse_subscription_userinfo)
+        .unwrap_or((None, None, None, None));
+    let interval_secs = update_interval_hours
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|hours| hours.is_finite() && *hours > 0.0)
+        .map(|hours| (hours * 3600.0) as u64)
+        .unwrap_or(24 * 60 * 60)
+        .clamp(60 * 60, 7 * 24 * 60 * 60);
+    SubscriptionMeta {
+        subscription_id,
+        upload,
+        download,
+        total,
+        expire,
+        updated_at: now,
+        next_refresh_at: Some(now.saturating_add(interval_secs)),
+        retry_count: 0,
+        last_error: String::new(),
+    }
+}
+
+pub async fn fetch_subscription_with_meta(
+    url: &str,
+) -> ZhubResult<(Vec<VpnProfileSecret>, Vec<String>, SubscriptionMeta)> {
     crate::init_crypto_provider();
 
     let unwrapped = unwrap_subscription_url(url)?;
@@ -3955,6 +4019,16 @@ pub async fn fetch_subscription(url: &str) -> ZhubResult<(Vec<VpnProfileSecret>,
             let raw = String::from_utf8_lossy(v.as_bytes());
             decode_profile_title_value(&raw)
         });
+    let subscription_userinfo = resp
+        .headers()
+        .get("subscription-userinfo")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let profile_update_interval = resp
+        .headers()
+        .get("profile-update-interval")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
 
     let mut body = Vec::new();
     let mut stream = resp.bytes_stream();
@@ -3985,6 +4059,16 @@ pub async fn fetch_subscription(url: &str) -> ZhubResult<(Vec<VpnProfileSecret>,
         p.source_url = Some(unwrapped.clone());
         p.source_group = Some(group_title.clone());
     }
+    let meta = subscription_meta_from_headers(
+        subscription_id_for_url(&unwrapped),
+        subscription_userinfo.as_deref(),
+        profile_update_interval.as_deref(),
+    );
+    Ok((profiles, rejected, meta))
+}
+
+pub async fn fetch_subscription(url: &str) -> ZhubResult<(Vec<VpnProfileSecret>, Vec<String>)> {
+    let (profiles, rejected, _meta) = fetch_subscription_with_meta(url).await?;
     Ok((profiles, rejected))
 }
 
@@ -3993,10 +4077,10 @@ const MAX_SMART_SUBSCRIPTIONS: usize = 20;
 /// Unified smart importer accepting configs (`.conf`, `.ovpn`, JSON, Clash YAML, `vpn://`),
 /// HTTPS subscription URLs, client deeplinks (`happ://add/...`, `v2raytun://...`, `hiddify://...`,
 /// `clash://...`, `sub://...`), direct proxy/VPN URIs, base64 bundles, or mixed multi-line input.
-pub async fn import_smart(
+pub async fn import_smart_with_meta(
     text: &str,
     default_name: Option<&str>,
-) -> ZhubResult<(Vec<VpnProfileSecret>, Vec<String>)> {
+) -> ZhubResult<(Vec<VpnProfileSecret>, Vec<String>, Vec<SubscriptionMeta>)> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(ZhubError::validation("import", "input is empty"));
@@ -4009,7 +4093,8 @@ pub async fn import_smart(
 
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("<!doctype") || lower.starts_with("<html") {
-        return import_profiles_report(trimmed, default_group.as_deref());
+        let (profiles, rejected) = import_profiles_report(trimmed, default_group.as_deref())?;
+        return Ok((profiles, rejected, Vec::new()));
     }
 
     // Config / container formats handled directly by `import_profiles_report`.
@@ -4039,7 +4124,7 @@ pub async fn import_smart(
                 }
             }
         }
-        return Ok((profiles, rejected));
+        return Ok((profiles, rejected, Vec::new()));
     }
 
     let body_title = extract_profile_title_from_lines(trimmed);
@@ -4082,7 +4167,7 @@ pub async fn import_smart(
                 }
             }
         }
-        return Ok((profiles, rejected));
+        return Ok((profiles, rejected, Vec::new()));
     }
 
     // Only happ://crypt* links provided -> surface clean honest error directly
@@ -4092,6 +4177,7 @@ pub async fn import_smart(
 
     let mut all_profiles: Vec<VpnProfileSecret> = Vec::new();
     let mut all_rejected: Vec<String> = Vec::new();
+    let mut all_metas: Vec<SubscriptionMeta> = Vec::new();
 
     // 1. Fetch all subscription URLs concurrently
     if !sub_urls.is_empty() {
@@ -4109,12 +4195,13 @@ pub async fn import_smart(
         }
 
         let single_sub = sub_urls.len() == 1;
-        let futures = sub_urls.iter().map(|u| fetch_subscription(u));
+        let futures = sub_urls.iter().map(|u| fetch_subscription_with_meta(u));
         let results = futures_util::future::join_all(futures).await;
 
         for (url, res) in sub_urls.into_iter().zip(results.into_iter()) {
             match res {
-                Ok((mut ps, mut rj)) => {
+                Ok((mut ps, mut rj, meta)) => {
+                    all_metas.push(meta);
                     if single_sub {
                         if let Some(ref custom_grp) = default_group {
                             for p in &mut ps {
@@ -4198,7 +4285,15 @@ pub async fn import_smart(
         ));
     }
 
-    Ok((all_profiles, all_rejected))
+    Ok((all_profiles, all_rejected, all_metas))
+}
+
+pub async fn import_smart(
+    text: &str,
+    default_name: Option<&str>,
+) -> ZhubResult<(Vec<VpnProfileSecret>, Vec<String>)> {
+    let (profiles, rejected, _metas) = import_smart_with_meta(text, default_name).await?;
+    Ok((profiles, rejected))
 }
 
 fn is_tcp_only_profile(profile: &VpnProfileSecret) -> bool {
@@ -5346,6 +5441,22 @@ CERT
             normalize_rule_process_for_platform(r"C:\Games\game.exe", false),
             Some(("process_path", r"C:\Games\game.exe".to_string()))
         );
+    }
+
+    #[test]
+    fn subscription_userinfo_parses_traffic_expiry_and_milliseconds() {
+        assert_eq!(
+            parse_subscription_userinfo("upload=10; download=20; total=100; expire=1893456000"),
+            (Some(10), Some(20), Some(100), Some(1_893_456_000))
+        );
+        assert_eq!(
+            parse_subscription_userinfo("total=0; expire=1893456000000; junk"),
+            (None, None, None, Some(1_893_456_000))
+        );
+        let meta = subscription_meta_from_headers("sub".into(), None, Some("6"));
+        assert_eq!(meta.next_refresh_at, Some(meta.updated_at + 6 * 3600));
+        let clamped = subscription_meta_from_headers("sub".into(), None, Some("9999"));
+        assert_eq!(clamped.next_refresh_at, Some(clamped.updated_at + 7 * 24 * 3600));
     }
 
     #[test]

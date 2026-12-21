@@ -16,8 +16,6 @@ use subtle::ConstantTimeEq;
 use tar::{Archive, EntryType};
 use url::Url;
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 pub const ZHUB_REPO_API: &str = "https://api.github.com/repos/othoryel/zhub/releases/latest";
 pub const ZHUB_TAGS_API: &str = "https://api.github.com/repos/othoryel/zhub/tags";
@@ -26,7 +24,7 @@ pub const ZAPRET2_REPO_API: &str = "https://api.github.com/repos/bol-van/zapret2
 pub const SINGBOX_REPO_API: &str = "https://api.github.com/repos/SagerNet/sing-box/releases/latest";
 const SINGBOX_DOWNLOAD_PREFIX: &str = "https://github.com/SagerNet/sing-box/releases/download/";
 
-const USER_AGENT: &str = "zhub/1.0";
+const USER_AGENT: &str = "zhub/1.1";
 const GITHUB_ACCEPT: &str = "application/vnd.github+json";
 const API_TIMEOUT_SECS: u64 = 12;
 const DOWNLOAD_TIMEOUT_SECS: u64 = 180;
@@ -40,8 +38,6 @@ const PROGRESS_EMIT_INTERVAL_BYTES: u64 = 256 * 1024;
 const ZAPRET_DOWNLOAD_PREFIX: &str = "https://github.com/bol-van/zapret/releases/download/";
 const ZAPRET2_DOWNLOAD_PREFIX: &str = "https://github.com/bol-van/zapret2/releases/download/";
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct GithubRelease {
@@ -1552,26 +1548,8 @@ where
         message: format!("Installing {display_name} {tag}..."),
     });
 
-    #[cfg(windows)]
-    {
-        let image = if is_v2 { "winws2.exe" } else { "winws.exe" };
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/IM", image])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        let _ = std::process::Command::new("sc.exe")
-            .args(["stop", "WinDivert"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-
+    // The manager has already stopped our process. A locked file must
+    // surface as an install error, never stop another user's WinDivert.
     for file_name in &extracted_files {
         let src = staging_dir.join(file_name);
         let dst = target_dir.join(file_name);

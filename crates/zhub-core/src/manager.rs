@@ -38,6 +38,766 @@ fn clamp_interval(minutes: u32) -> u32 {
     minutes.clamp(MIN_CHECK_INTERVAL, MAX_CHECK_INTERVAL)
 }
 
+const SITE_RECHECK_SECS: u64 = 60;
+const AUTO_FIX_COOLDOWN_SECS: u64 = 30 * 60;
+const AUTO_FIX_RECHECK_SECS: u64 = 6 * 60 * 60;
+const MAX_WATCHLIST_ENTRIES: usize = 128;
+
+fn site_next_check_at(now: u64, check_interval_minutes: u32, accelerated: bool) -> u64 {
+    let delay = if accelerated {
+        SITE_RECHECK_SECS
+    } else {
+        u64::from(check_interval_minutes.max(1)) * 60
+    };
+    now.saturating_add(delay)
+}
+
+fn normalize_domain_value(raw: &str) -> Option<String> {
+    crate::combined::normalize_domain_suffix(raw)
+}
+
+fn normalize_route_value(raw: Option<&str>) -> Option<Option<String>> {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Some(None),
+        Some(route) => {
+            let route = route.to_ascii_lowercase();
+            matches!(route.as_str(), "zapret" | "vpn" | "direct").then_some(Some(route))
+        }
+    }
+}
+
+fn normalize_watch_entry(
+    entry: WatchEntry,
+    catalog_items: &[ServiceCatalogItem],
+) -> ZhubResult<WatchEntry> {
+    let catalog_id = entry
+        .catalog_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let pinned_route = normalize_route_value(entry.pinned_route.as_deref()).ok_or_else(|| {
+        ZhubError::validation("pinned_route", "expected zapret, vpn or direct")
+    })?;
+    let mut label = entry.label.trim().chars().take(120).collect::<String>();
+    let mut id = entry.id.trim().to_string();
+    if (id.len() > 128 && !(id.len() <= 266 && id.starts_with("catalog:user-"))) || id.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err(ZhubError::validation("watchlist", "invalid watch entry id"));
+    }
+
+    let url = if let Some(catalog_id) = catalog_id.as_deref() {
+        let item = catalog_items
+            .iter()
+            .find(|item| item.id == catalog_id)
+            .ok_or_else(|| {
+                ZhubError::validation("catalog_id", format!("unknown catalog service: {catalog_id}"))
+            })?;
+        id = format!("catalog:{catalog_id}");
+        if label.is_empty() {
+            label = item.name.clone();
+        }
+        item.checks.first().cloned().ok_or_else(|| {
+            ZhubError::validation("catalog_id", "catalog service has no probe URL")
+        })?
+    } else {
+        let raw_url = entry.url.trim();
+        if raw_url.is_empty() {
+            return Err(ZhubError::validation("url", "watch entry URL is required"));
+        }
+        let candidate = if raw_url.contains("://") {
+            raw_url.to_string()
+        } else {
+            format!("https://{raw_url}")
+        };
+        let mut parsed = url::Url::parse(&candidate)
+            .map_err(|_| ZhubError::validation("url", "invalid watch entry URL"))?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().filter(|host| !host.is_empty()).is_none()
+        {
+            return Err(ZhubError::validation(
+                "url",
+                "watch entry URL must be http or https with a host",
+            ));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(ZhubError::validation(
+                "url",
+                "watch entry URL must not contain credentials",
+            ));
+        }
+        parsed.set_fragment(None);
+        if label.is_empty() {
+            label = parsed.host_str().unwrap_or_default().to_string();
+        }
+        if id.is_empty() {
+            let digest = Sha256::digest(parsed.as_str().as_bytes());
+            let mut suffix = String::with_capacity(16);
+            for byte in &digest[..8] {
+                use std::fmt::Write as _;
+                let _ = write!(&mut suffix, "{byte:02x}");
+            }
+            id = format!("watch:{suffix}");
+        }
+        parsed.to_string()
+    };
+
+    Ok(WatchEntry {
+        id,
+        label,
+        url,
+        catalog_id,
+        pinned_route,
+        excluded: entry.excluded,
+    })
+}
+
+fn normalize_watchlist(
+    entries: Vec<WatchEntry>,
+    catalog_items: &[ServiceCatalogItem],
+) -> ZhubResult<Vec<WatchEntry>> {
+    if entries.len() > MAX_WATCHLIST_ENTRIES {
+        return Err(ZhubError::validation(
+            "watchlist",
+            format!("watchlist is limited to {MAX_WATCHLIST_ENTRIES} entries"),
+        ));
+    }
+    let mut seen_ids = HashSet::new();
+    let mut seen_targets = HashSet::new();
+    let mut normalized = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let entry = normalize_watch_entry(entry, catalog_items)?;
+        let target = entry
+            .catalog_id
+            .as_ref()
+            .map(|id| format!("catalog:{id}"))
+            .unwrap_or_else(|| entry.url.clone());
+        if !seen_ids.insert(entry.id.clone()) || !seen_targets.insert(target) {
+            return Err(ZhubError::validation(
+                "watchlist",
+                "duplicate watch entry",
+            ));
+        }
+        normalized.push(entry);
+    }
+    Ok(normalized)
+}
+
+fn normalize_watchlist_lenient(
+    entries: Vec<WatchEntry>,
+    catalog_items: &[ServiceCatalogItem],
+) -> Vec<WatchEntry> {
+    let mut seen_ids = HashSet::new();
+    let mut seen_targets = HashSet::new();
+    let mut normalized = Vec::new();
+    for entry in entries {
+        if normalized.len() >= MAX_WATCHLIST_ENTRIES {
+            break;
+        }
+        let Ok(entry) = normalize_watch_entry(entry, catalog_items) else {
+            continue;
+        };
+        let target = entry
+            .catalog_id
+            .as_ref()
+            .map(|id| format!("catalog:{id}"))
+            .unwrap_or_else(|| entry.url.clone());
+        if seen_ids.insert(entry.id.clone()) && seen_targets.insert(target) {
+            normalized.push(entry);
+        }
+    }
+    normalized
+}
+
+fn watch_entry_domain(entry: &WatchEntry, catalog_items: &[ServiceCatalogItem]) -> String {
+    if let Some(catalog_id) = entry.catalog_id.as_deref() {
+        if let Some(domain) = catalog_items
+            .iter()
+            .find(|item| item.id == catalog_id)
+            .and_then(|item| item.domains.first())
+            .and_then(|domain| normalize_domain_value(domain))
+        {
+            return domain;
+        }
+    }
+    url::Url::parse(&entry.url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_string))
+        .and_then(|host| normalize_domain_value(&host))
+        .unwrap_or_default()
+}
+
+fn normalize_site_fix_decisions(decisions: Vec<SiteFixDecision>) -> Vec<SiteFixDecision> {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for mut decision in decisions {
+        decision.watch_id = decision.watch_id.trim().to_string();
+        if decision.watch_id.is_empty() || !seen.insert(decision.watch_id.clone()) {
+            continue;
+        }
+        let Some(domain) = normalize_domain_value(&decision.domain) else {
+            continue;
+        };
+        decision.domain = domain;
+        decision.route = normalize_route_value(decision.route.as_deref()).flatten();
+        decision.source = decision.source.trim().to_string();
+        if decision.source.is_empty() {
+            decision.source = "auto_fix".to_string();
+        }
+        decision.status = decision.status.trim().to_ascii_lowercase();
+        if !matches!(
+            decision.status.as_str(),
+            "watching" | "healthy" | "degraded" | "broken" | "network_down" | "inconclusive"
+                | "fixed" | "offered" | "cooldown" | "needs_profile"
+        ) {
+            decision.status = "watching".to_string();
+        }
+        decision.strategy_id = decision
+            .strategy_id
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        decision.profile_id = decision
+            .profile_id
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        decision.retry_count = decision.retry_count.min(10);
+        decision.reason = decision.reason.trim().chars().take(500).collect();
+        normalized.push(decision);
+    }
+    normalized.sort_by(|a, b| a.watch_id.cmp(&b.watch_id));
+    normalized
+}
+
+fn normalize_domain_rules(rules: Vec<DomainRouteRule>) -> Vec<DomainRouteRule> {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for rule in rules {
+        let Some(domain_suffix) = normalize_domain_value(&rule.domain_suffix) else {
+            continue;
+        };
+        let Some(Some(route)) = normalize_route_value(Some(&rule.route)) else {
+            continue;
+        };
+        if !seen.insert(domain_suffix.clone()) {
+            continue;
+        }
+        let source = rule.source.trim().to_string();
+        normalized.push(DomainRouteRule {
+            domain_suffix,
+            route,
+            source: if source.is_empty() {
+                "manual".to_string()
+            } else {
+                source
+            },
+        });
+    }
+    normalized.sort_by(|a, b| a.domain_suffix.cmp(&b.domain_suffix));
+    normalized
+}
+
+
+fn auto_fix_profile_suitable(kind: &str) -> bool {
+    !matches!(kind.to_ascii_lowercase().as_str(), "openvpn" | "amneziawg")
+}
+
+fn choose_auto_fix_profile_id(
+    active_profile: Option<&str>,
+    combined_profile: Option<&str>,
+    last_selected_profile: Option<&str>,
+    profiles: &[(String, String)],
+) -> Option<String> {
+    let suitable: Vec<&str> = profiles
+        .iter()
+        .filter(|(_, kind)| auto_fix_profile_suitable(kind))
+        .map(|(id, _)| id.as_str())
+        .collect();
+    for candidate in [active_profile, combined_profile, last_selected_profile]
+        .into_iter()
+        .flatten()
+    {
+        if suitable.contains(&candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    if suitable.len() == 1 {
+        return Some(suitable[0].to_string());
+    }
+    None
+}
+
+fn auto_fix_retry_delay(retry_count: u32) -> u64 {
+    match retry_count {
+        0 | 1 => 60,
+        2 => 300,
+        3 => 900,
+        4 => 1_800,
+        _ => 3_600,
+    }
+}
+
+fn mark_auto_fix_vpn_disconnected(mut decision: SiteFixDecision, now: u64) -> SiteFixDecision {
+    decision.retry_count = decision.retry_count.saturating_add(1).min(10);
+    decision.status = "degraded".to_string();
+    decision.reason =
+        "VPN disconnected; domain rule kept and retry scheduled".to_string();
+    decision.last_checked_at = Some(now);
+    decision.next_recheck_at =
+        Some(now.saturating_add(auto_fix_retry_delay(decision.retry_count)));
+    decision.cooldown_until = None;
+    decision
+}
+
+fn mark_auto_fix_vpn_disconnected_in_state(state: &mut AppState, now: u64) {
+    for decision in &mut state.site_fix_decisions {
+        if decision.route.as_deref() == Some("vpn")
+            && decision.source == "auto_fix"
+            && matches!(
+                decision.status.as_str(),
+                "fixed" | "degraded" | "broken" | "cooldown"
+            )
+        {
+            let old = std::mem::take(decision);
+            *decision = mark_auto_fix_vpn_disconnected(old, now);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AutoFixTarget {
+    watch_id: String,
+    domain: String,
+    item: ServiceCatalogItem,
+    decision: SiteFixDecision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoFixDesiredRoute {
+    Zapret,
+    Vpn,
+    Default,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AutoFixRoutePhase {
+    verified: Vec<String>,
+    pinned: Vec<String>,
+    error: Option<String>,
+}
+
+fn auto_fix_outcome(decision: &SiteFixDecision, status: &str, reason: &str) -> SiteFixOutcome {
+    SiteFixOutcome {
+        watch_id: decision.watch_id.clone(),
+        domain: decision.domain.clone(),
+        status: status.to_string(),
+        route: decision.route.clone(),
+        strategy_id: decision.strategy_id.clone(),
+        profile_id: decision.profile_id.clone(),
+        reason: if reason.is_empty() {
+            decision.reason.clone()
+        } else {
+            reason.to_string()
+        },
+    }
+}
+
+fn site_results_reachable(results: &[ProbeResult]) -> bool {
+    !results.is_empty()
+        && results
+            .iter()
+            .all(|result| result.ok || probe::probe_is_plain_http_error(result))
+}
+
+fn auto_fix_decision_for_entry(
+    state: &AppState,
+    entry: &WatchEntry,
+    domain: &str,
+) -> SiteFixDecision {
+    let catalog_watch_id = entry
+        .catalog_id
+        .as_ref()
+        .map(|id| format!("catalog:{id}"));
+    state
+        .site_fix_decisions
+        .iter()
+        .find(|decision| {
+            decision.watch_id == entry.id
+                || Some(&decision.watch_id) == catalog_watch_id.as_ref()
+                || decision.domain == domain
+        })
+        .cloned()
+        .unwrap_or_else(|| SiteFixDecision {
+            watch_id: entry.id.clone(),
+            domain: domain.to_string(),
+            source: "auto_fix".to_string(),
+            status: "watching".to_string(),
+            ..Default::default()
+        })
+}
+
+fn auto_fix_target_for_decision(
+    state: &AppState,
+    decision: SiteFixDecision,
+    preferred_entry: Option<&WatchEntry>,
+) -> Option<AutoFixTarget> {
+    let preferred = preferred_entry.filter(|entry| {
+        entry.id == decision.watch_id
+            || entry.catalog_id.as_ref().is_some_and(|id| {
+                decision.watch_id == format!("catalog:{id}")
+            })
+            || watch_entry_domain(entry, &state.catalog) == decision.domain
+    });
+    let entry = preferred.cloned().or_else(|| {
+        state
+            .watchlist
+            .iter()
+            .find(|entry| entry.id == decision.watch_id)
+            .cloned()
+    });
+    if entry
+        .as_ref()
+        .is_some_and(|entry| entry.excluded || entry.pinned_route.is_some())
+    {
+        return None;
+    }
+    let catalog_id = entry
+        .as_ref()
+        .and_then(|entry| entry.catalog_id.clone())
+        .or_else(|| {
+            decision
+                .watch_id
+                .strip_prefix("catalog:")
+                .map(str::to_string)
+        });
+    let item = if let Some(catalog_id) = catalog_id {
+        state
+            .catalog
+            .iter()
+            .find(|item| item.id == catalog_id)?
+            .clone()
+    } else {
+        ServiceCatalogItem {
+            id: decision.watch_id.clone(),
+            name: entry
+                .as_ref()
+                .map(|entry| entry.label.clone())
+                .unwrap_or_else(|| decision.domain.clone()),
+            domains: vec![decision.domain.clone()],
+            checks: vec![entry
+                .as_ref()
+                .map(|entry| entry.url.clone())
+                .unwrap_or_else(|| format!("https://{}/", decision.domain))],
+            source: "watchlist".to_string(),
+            ..Default::default()
+        }
+    };
+    Some(AutoFixTarget {
+        watch_id: decision.watch_id.clone(),
+        domain: decision.domain.clone(),
+        item,
+        decision,
+    })
+}
+
+fn collect_auto_fix_targets(
+    state: &AppState,
+    entry: &WatchEntry,
+    entry_decision: &SiteFixDecision,
+) -> Vec<AutoFixTarget> {
+    let now = now_unix_secs();
+    let mut decisions = Vec::new();
+    if entry_decision.status == "broken"
+        || (entry_decision.status == "degraded"
+            && entry_decision.consecutive_failures >= 2)
+    {
+        decisions.push(entry_decision.clone());
+    }
+    let mut others: Vec<SiteFixDecision> = state
+        .site_fix_decisions
+        .iter()
+        .filter(|decision| {
+            state.watchlist.iter().any(|e| e.id == decision.watch_id && !e.excluded && e.pinned_route.is_none())
+                && decision.status == "broken"
+                && !decision.manual_pin
+                && decision.cooldown_until.is_none_or(|until| until <= now)
+                && decision.watch_id != entry_decision.watch_id
+        })
+        .cloned()
+        .collect();
+    others.sort_by(|a, b| a.watch_id.cmp(&b.watch_id));
+    decisions.extend(others);
+
+    let mut seen_domains = HashSet::new();
+    let mut targets = Vec::new();
+    for decision in decisions {
+        if !seen_domains.insert(decision.domain.clone()) {
+            continue;
+        }
+        if let Some(target) = auto_fix_target_for_decision(state, decision, Some(entry)) {
+            targets.push(target);
+        }
+    }
+    targets
+}
+
+fn mark_auto_fix_fixed(
+    decision: &mut SiteFixDecision,
+    route: &str,
+    strategy_id: Option<String>,
+    profile_id: Option<String>,
+    now: u64,
+    reason: String,
+) {
+    decision.status = "fixed".to_string();
+    decision.route = Some(route.to_string());
+    decision.source = "auto_fix".to_string();
+    decision.reason = reason;
+    decision.consecutive_failures = 0;
+    decision.decided_at = Some(now);
+    decision.last_checked_at = Some(now);
+    decision.next_recheck_at = Some(now.saturating_add(AUTO_FIX_RECHECK_SECS));
+    decision.cooldown_until = None;
+    if strategy_id.is_some() {
+        decision.strategy_id = strategy_id;
+    }
+    if profile_id.is_some() {
+        decision.profile_id = profile_id;
+    }
+    decision.retry_count = 0;
+    decision.manual_pin = false;
+}
+
+fn mark_auto_fix_cooldown(
+    decision: &mut SiteFixDecision,
+    route: Option<String>,
+    now: u64,
+    reason: String,
+) {
+    decision.status = "cooldown".to_string();
+    decision.route = route;
+    decision.source = "auto_fix".to_string();
+    decision.reason = reason;
+    decision.decided_at = Some(now);
+    decision.last_checked_at = Some(now);
+    decision.cooldown_until = Some(now.saturating_add(AUTO_FIX_COOLDOWN_SECS));
+    decision.next_recheck_at = decision.cooldown_until;
+}
+
+fn vpn_startup_mode(state: &AppState, boot_id: &str) -> Option<&'static str> {
+    if state.mode != "off" || state.startup_vpn_profile.is_empty()
+        || normalize_boot_suppression(state.boot_suppression.clone(), boot_id).is_some()
+    {
+        return None;
+    }
+    Some(if state.zapret_on_boot { "combined" } else { "vpn" })
+}
+
+fn normalize_site_state(state: &mut AppState) {
+    catalog::sync_user_services(state);
+    state.watchlist =
+        normalize_watchlist_lenient(std::mem::take(&mut state.watchlist), &state.catalog);
+    state.site_fix_decisions =
+        normalize_site_fix_decisions(std::mem::take(&mut state.site_fix_decisions));
+    state.domain_rules = normalize_domain_rules(std::mem::take(&mut state.domain_rules));
+}
+
+struct SiteObservation {
+    watch_id: String,
+    domain: String,
+    results: Vec<ProbeResult>,
+    control: ProbeResult,
+}
+
+fn apply_site_observations(
+    state: &mut AppState,
+    observations: Vec<SiteObservation>,
+    now: u64,
+) -> bool {
+    let mut existing: HashMap<String, SiteFixDecision> = state
+        .site_fix_decisions
+        .drain(..)
+        .map(|decision| (decision.watch_id.clone(), decision))
+        .collect();
+    let mut decisions = Vec::new();
+    let mut accelerated = false;
+
+    for observation in observations {
+        let previous = existing.remove(&observation.watch_id);
+        let previous_failures = previous
+            .as_ref()
+            .map(|decision| decision.consecutive_failures)
+            .unwrap_or(0);
+        let (classification, failures) =
+            probe::classify_site_round(&observation.results, &observation.control, previous_failures);
+        let status = match classification {
+            SiteFailure::Healthy => "healthy",
+            SiteFailure::Degraded => "degraded",
+            SiteFailure::Broken => "broken",
+            SiteFailure::NetworkDown => "network_down",
+            SiteFailure::Inconclusive => "inconclusive",
+        };
+        let observation_accelerated = matches!(
+            classification,
+            SiteFailure::Broken | SiteFailure::NetworkDown
+        ) || (classification == SiteFailure::Degraded && failures > 0);
+        let preserve_status = previous.as_ref().is_some_and(|decision| {
+            decision.manual_pin
+                || matches!(
+                    decision.status.as_str(),
+                    "fixed" | "offered" | "cooldown" | "needs_profile"
+                )
+        });
+        accelerated |= observation_accelerated && !preserve_status;
+
+        let representative = observation
+            .results
+            .iter()
+            .find(|result| probe::probe_is_block_failure(result));
+        let reason = match classification {
+            SiteFailure::Healthy => "Site is reachable".to_string(),
+            SiteFailure::Degraded if failures == 0 => {
+                "Site is reachable but degraded".to_string()
+            }
+            SiteFailure::NetworkDown => {
+                "Control probe failed; network appears down".to_string()
+            }
+            SiteFailure::Inconclusive => {
+                "Plain HTTP response; no block signs".to_string()
+            }
+            _ => representative
+                .map(|result| {
+                    if !result.detail.trim().is_empty() {
+                        result.detail.clone()
+                    } else if !result.error.trim().is_empty() {
+                        result.error.clone()
+                    } else {
+                        result.failure_stage.clone()
+                    }
+                })
+                .unwrap_or_else(|| "Site probe failed".to_string()),
+        };
+
+        let decided_at = if classification == SiteFailure::Broken {
+            match previous.as_ref() {
+                Some(decision) if decision.status == "broken" && decision.decided_at.is_some() => {
+                    decision.decided_at
+                }
+                _ => Some(now),
+            }
+        } else {
+            previous.as_ref().and_then(|decision| decision.decided_at)
+        };
+
+        let previous_status = previous
+            .as_ref()
+            .map(|decision| decision.status.clone())
+            .unwrap_or_default();
+        let effective_status = if previous
+            .as_ref()
+            .is_some_and(|decision| decision.manual_pin)
+            && classification == SiteFailure::Broken
+        {
+            "cooldown".to_string()
+        } else if previous_status == "offered" && classification == SiteFailure::Broken {
+            "offered".to_string()
+        } else if previous_status == "fixed"
+            && matches!(classification, SiteFailure::Healthy | SiteFailure::Degraded)
+        {
+            "fixed".to_string()
+        } else if previous_status == "degraded"
+            && previous
+                .as_ref()
+                .and_then(|decision| decision.route.as_deref())
+                == Some("vpn")
+            && classification == SiteFailure::Broken
+            && failures < 2
+        {
+            "degraded".to_string()
+        } else {
+            status.to_string()
+        };
+        let effective_reason = if effective_status == "fixed" {
+            "Site is reachable via auto-fix route".to_string()
+        } else if effective_status == "offered" {
+            previous
+                .as_ref()
+                .map(|decision| decision.reason.clone())
+                .filter(|reason| !reason.trim().is_empty())
+                .unwrap_or(reason)
+        } else {
+            reason
+        };
+        let next_recheck_at = if matches!(effective_status.as_str(), "fixed" | "offered") {
+            previous
+                .as_ref()
+                .and_then(|decision| decision.next_recheck_at)
+                .or(Some(now.saturating_add(AUTO_FIX_RECHECK_SECS)))
+        } else if effective_status == "cooldown" {
+            previous
+                .as_ref()
+                .and_then(|decision| decision.cooldown_until.or(decision.next_recheck_at))
+                .or(Some(site_next_check_at(
+                    now,
+                    state.check_interval_minutes,
+                    observation_accelerated,
+                )))
+        } else {
+            Some(site_next_check_at(
+                now,
+                state.check_interval_minutes,
+                observation_accelerated && !preserve_status,
+            ))
+        };
+        decisions.push(SiteFixDecision {
+            watch_id: observation.watch_id,
+            domain: observation.domain,
+            route: previous.as_ref().and_then(|decision| decision.route.clone()),
+            source: previous
+                .as_ref()
+                .map(|decision| decision.source.clone())
+                .filter(|source| !source.trim().is_empty())
+                .unwrap_or_else(|| "auto_fix".to_string()),
+            reason: effective_reason,
+            status: effective_status,
+            consecutive_failures: failures,
+            decided_at,
+            last_checked_at: Some(now),
+            next_recheck_at,
+            cooldown_until: previous
+                .as_ref()
+                .and_then(|decision| decision.cooldown_until),
+            strategy_id: previous
+                .as_ref()
+                .and_then(|decision| decision.strategy_id.clone()),
+            profile_id: previous
+                .as_ref()
+                .and_then(|decision| decision.profile_id.clone()),
+            manual_pin: previous
+                .as_ref()
+                .is_some_and(|decision| decision.manual_pin),
+            retry_count: previous
+                .as_ref()
+                .map(|decision| decision.retry_count)
+                .unwrap_or(0),
+        });
+    }
+
+    decisions.extend(existing.into_values().filter(|decision| {
+        decision.route.is_some()
+            || decision.manual_pin
+            || matches!(
+                decision.status.as_str(),
+                "fixed" | "offered" | "degraded" | "needs_profile"
+            )
+            || decision
+                .cooldown_until
+                .map(|until| until > now)
+                .unwrap_or(false)
+    }));
+    decisions.sort_by(|a, b| a.watch_id.cmp(&b.watch_id));
+    state.site_fix_decisions = decisions;
+    accelerated
+}
+
 fn push_history(state: &mut AppState, event: impl Into<String>, detail: impl Into<String>, ok: bool) {
     state.history.insert(
         0,
@@ -46,6 +806,9 @@ fn push_history(state: &mut AppState, event: impl Into<String>, detail: impl Int
             event: event.into(),
             detail: detail.into(),
             ok,
+            watch_id: None,
+            domain: None,
+            route: None,
         },
     );
     if state.history.len() > MAX_HISTORY_ENTRIES {
@@ -159,6 +922,75 @@ fn best_or_default_strategy_for_engine(
     best_rated.or_else(|| default_strategy_for_engine(strategies, engine))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BootDecision {
+    Rise,
+    SuppressedManualOff,
+    Disabled,
+    NotInstalled,
+}
+
+fn zapret_boot_decision(
+    setting: bool,
+    boot_id: &str,
+    suppression: Option<&BootSuppression>,
+    zapret_installed: bool,
+) -> BootDecision {
+    if !setting {
+        return BootDecision::Disabled;
+    }
+    if let Some(suppression) = suppression {
+        if suppression.manual_off && suppression.boot_id == boot_id {
+            return BootDecision::SuppressedManualOff;
+        }
+    }
+    if !zapret_installed {
+        return BootDecision::NotInstalled;
+    }
+    BootDecision::Rise
+}
+
+fn normalize_boot_suppression(
+    suppression: Option<BootSuppression>,
+    boot_id: &str,
+) -> Option<BootSuppression> {
+    suppression.filter(|suppression| suppression.manual_off && suppression.boot_id == boot_id)
+}
+
+fn zapret_boot_retry_delays() -> Vec<Duration> {
+    [2, 5, 10, 20]
+        .into_iter()
+        .map(Duration::from_secs)
+        .collect()
+}
+
+fn current_boot_id() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+            let boot_id = raw.trim();
+            if !boot_id.is_empty() {
+                return boot_id.to_string();
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let uptime_ms = u128::from(unsafe {
+            windows_sys::Win32::System::SystemInformation::GetTickCount64()
+        });
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0);
+        return format!("win-{}", now_ms.saturating_sub(uptime_ms) / 10_000);
+    }
+    #[cfg(not(windows))]
+    {
+        "unknown-boot".to_string()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "snake_case")]
 struct PersistedState {
@@ -173,11 +1005,27 @@ struct PersistedState {
     simple_mode: bool,
     #[serde(default)]
     autostart: bool,
+    #[serde(default = "default_true")]
+    zapret_on_boot: bool,
+    #[serde(default)]
+    startup_vpn_profile: String,
+    #[serde(default)]
+    site_hosts: HashMap<String, Vec<String>>,
+    #[serde(default = "default_true")]
+    auto_fix_sites: bool,
+    #[serde(default)]
+    boot_suppression: Option<BootSuppression>,
+    #[serde(default)]
+    boot_rise_done_boot_id: Option<String>,
+    #[serde(default)]
+    boot_report: Option<BootReport>,
+    #[serde(default)]
+    subscriptions: HashMap<String, SubscriptionMeta>,
     #[serde(default)]
     start_minimized: bool,
     #[serde(default = "default_true")]
     close_to_tray: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     minimize_to_tray: bool,
     next_check_at: Option<u64>,
     checked_at: Option<u64>,
@@ -186,6 +1034,12 @@ struct PersistedState {
     favorite_services: Vec<String>,
     favorite_strategies: Vec<String>,
     custom_domains: Vec<String>,
+    #[serde(default)]
+    watchlist: Vec<WatchEntry>,
+    #[serde(default)]
+    site_fix_decisions: Vec<SiteFixDecision>,
+    #[serde(default)]
+    domain_rules: Vec<DomainRouteRule>,
     results: HashMap<String, Vec<ProbeResult>>,
     ratings: HashMap<String, StrategyRating>,
     active_profile: Option<String>,
@@ -229,6 +1083,14 @@ impl PersistedState {
             notifications: state.notifications,
             simple_mode: state.simple_mode,
             autostart: state.autostart,
+            zapret_on_boot: state.zapret_on_boot,
+            startup_vpn_profile: state.startup_vpn_profile.clone(),
+            site_hosts: state.site_hosts.clone(),
+            auto_fix_sites: state.auto_fix_sites,
+            boot_suppression: state.boot_suppression.clone(),
+            boot_rise_done_boot_id: state.boot_rise_done_boot_id.clone(),
+            boot_report: state.boot_report.clone(),
+            subscriptions: state.subscriptions.clone(),
             start_minimized: state.start_minimized,
             close_to_tray: state.close_to_tray,
             minimize_to_tray: state.minimize_to_tray,
@@ -239,6 +1101,9 @@ impl PersistedState {
             favorite_services: state.favorite_services.clone(),
             favorite_strategies: state.favorite_strategies.clone(),
             custom_domains: state.custom_domains.clone(),
+            watchlist: state.watchlist.clone(),
+            site_fix_decisions: state.site_fix_decisions.clone(),
+            domain_rules: state.domain_rules.clone(),
             results: state.results.clone(),
             ratings: state.ratings.clone(),
             active_profile: state.active_profile.clone(),
@@ -261,23 +1126,8 @@ impl PersistedState {
 }
 
 enum ZapretStart {
-    V1(ZapretConfig, String),
+    V1(ZapretConfig, String, String, GameSettings),
     V2(String, GameSettings),
-}
-
-#[derive(PartialEq, Eq)]
-struct CombinedPolicy {
-    default_route: String,
-    routes: std::collections::BTreeMap<String, String>,
-}
-
-impl CombinedPolicy {
-    fn new(default_route: &str, rules: &[AppRouteRule]) -> Self {
-        Self {
-            default_route: default_route.into(),
-            routes: rules.iter().map(|r| (r.process.clone(), r.route.clone())).collect(),
-        }
-    }
 }
 
 struct VpnStart {
@@ -288,7 +1138,8 @@ struct VpnStart {
     path: std::path::PathBuf,
     bytes: zeroize::Zeroizing<Vec<u8>>,
     scope: Option<crate::combined::CaptureScope>,
-    policy: Option<CombinedPolicy>,
+    live_routes: Option<crate::live_routes::LiveRoutes>,
+    domains: Vec<DomainRouteRule>,
 }
 
 fn clear_session(st: &mut AppState) {
@@ -393,9 +1244,28 @@ impl AppManager {
             .iter()
             .map(|s| s.to_summary(profile_pings.get(&s.id).cloned()))
             .collect();
+        let live_subscriptions: HashSet<String> = state
+            .profiles
+            .iter()
+            .filter_map(|profile| profile.subscription_id.clone())
+            .collect();
+        state
+            .subscriptions
+            .retain(|id, _| live_subscriptions.contains(id));
+        let subscription_now = now_unix_secs();
+        for id in live_subscriptions {
+            state.subscriptions.entry(id.clone()).or_insert_with(|| {
+                SubscriptionMeta {
+                    subscription_id: id,
+                    next_refresh_at: Some(subscription_now.saturating_add(60 * 60)),
+                    ..Default::default()
+                }
+            });
+        }
         state.check_interval_minutes = clamp_interval(state.check_interval_minutes);
         state.next_check_at =
             compute_next_check(state.auto_check, state.check_interval_minutes, state.next_check_at);
+        normalize_site_state(&mut state);
         state.active_profile = None;
         state.combined_profile = state.combined_profile.take()
             .filter(|id| state.profiles.iter().any(|p| &p.id == id));
@@ -406,6 +1276,8 @@ impl AppManager {
         if state.mode != "zapret" && state.mode != "vpn" && state.mode != "off" {
             state.mode = "off".to_string();
         }
+        state.boot_suppression =
+            normalize_boot_suppression(state.boot_suppression.take(), &current_boot_id());
         if state.default_route != "vpn" && state.default_route != "direct" {
             state.default_route = "vpn".to_string();
         }
@@ -419,9 +1291,20 @@ impl AppManager {
             if os_autostart {
                 state.start_minimized = os_minimized;
             }
+            state.autostart_report = platform::autostart_report();
+            // Only the unprivileged GUI process may write into the user home;
+            // the root daemon must never reconcile desktop autostart entries.
+            if !platform::is_elevated() && state.autostart {
+                if let Ok(report) =
+                    platform::reconcile_autostart(true, state.start_minimized)
+                {
+                    state.autostart_report = report;
+                }
+            }
         }
 
         let tg_proxy = Arc::new(TgProxyRuntime::new());
+        tg_proxy.enable_helper_supervision();
         let mut tg_settings_changed = false;
         if tg_proxy::validate_and_normalize_secret(&state.tg_proxy.settings.secret).is_err() {
             state.tg_proxy.settings.secret = tg_proxy::generate_secret_hex();
@@ -434,6 +1317,14 @@ impl AppManager {
         if state.tg_proxy.settings.port == 0 {
             state.tg_proxy.settings.port = 1443;
             tg_settings_changed = true;
+        }
+        if state.tg_proxy.settings.enabled && state.tg_proxy.settings.tele2drive_bridge {
+            tg_proxy.set_tele2drive_status(Tele2DriveStatus {
+                state: "error".to_string(),
+                config_path: String::new(),
+                listener_ok: false,
+                detail: "Tele2Drive config has not been published by the GUI yet".to_string(),
+            });
         }
         let tg_autostart = state.tg_proxy.settings.enabled;
         state.tg_proxy = tg_proxy.status(&state.tg_proxy.settings);
@@ -490,6 +1381,7 @@ impl AppManager {
         if let Err(err) = self.tg_proxy.start(&settings).await {
             tracing::warn!("TG WS Proxy auto-start failed: {err}");
         }
+        self.refresh_tele2drive_status(&settings);
         self.emit_ephemeral(|st| {
             st.tg_proxy = self.tg_proxy.status(&st.tg_proxy.settings);
         });
@@ -502,6 +1394,123 @@ impl AppManager {
         });
     }
 
+    fn refresh_tele2drive_status(&self, settings: &TgProxySettings) {
+        if !settings.enabled || !settings.tele2drive_bridge {
+            self.tg_proxy.set_tele2drive_status(Tele2DriveStatus {
+                state: "off".to_string(),
+                config_path: String::new(),
+                listener_ok: false,
+                detail: if settings.enabled {
+                    "Tele2Drive bridge is disabled".to_string()
+                } else {
+                    "TG WS Proxy is disabled".to_string()
+                },
+            });
+            return;
+        }
+        let current = self.tg_proxy.tele2drive_status();
+        if current.state == "published" || current.state == "conflict" {
+            let mut next = current;
+            next.listener_ok = next.listener_ok && self.tg_proxy.helper_running();
+            self.tg_proxy.set_tele2drive_status(next);
+        } else {
+            self.tg_proxy.set_tele2drive_status(Tele2DriveStatus {
+                state: "error".to_string(),
+                config_path: String::new(),
+                listener_ok: false,
+                detail: "Tele2Drive config has not been published by the GUI yet".to_string(),
+            });
+        }
+    }
+
+    /// Publishes or removes the Tele2Drive bridge config in the user's home.
+    /// Only the unprivileged GUI process may call this; the root daemon
+    /// supervises the helper but never writes into the user home.
+    pub fn sync_tele2drive_bridge_for(
+        &self,
+        settings: &TgProxySettings,
+        listener_ok: bool,
+    ) -> Tele2DriveStatus {
+        #[cfg(unix)]
+        {
+            if platform::is_elevated() {
+                let status = Tele2DriveStatus {
+                    state: "error".to_string(),
+                    config_path: String::new(),
+                    listener_ok: false,
+                    detail: "Tele2Drive config is published by the GUI, not the daemon"
+                        .to_string(),
+                };
+                self.tg_proxy.set_tele2drive_status(status.clone());
+                return status;
+            }
+        }
+        let status = match tg_proxy::tele2drive_config_root() {
+            Some(root) => match tg_proxy::sync_tele2drive_config(&root, settings, listener_ok) {
+                Ok(status) => status,
+                Err(err) => Tele2DriveStatus {
+                    state: "error".to_string(),
+                    config_path: String::new(),
+                    listener_ok: false,
+                    detail: format!("Failed to publish Tele2Drive config: {err}"),
+                },
+            },
+            None => Tele2DriveStatus {
+                state: "error".to_string(),
+                config_path: String::new(),
+                listener_ok: false,
+                detail: "Unable to determine the user config directory".to_string(),
+            },
+        };
+        self.tg_proxy.set_tele2drive_status(status.clone());
+        status
+    }
+
+    /// Explicitly replaces a foreign Tele2Drive config after backing it up.
+    /// Like ordinary sync, this is GUI-only on Linux: the root daemon never
+    /// writes into the user home.
+    pub fn replace_tele2drive_config_for(
+        &self,
+        settings: &TgProxySettings,
+        listener_ok: bool,
+    ) -> Tele2DriveStatus {
+        #[cfg(unix)]
+        {
+            if platform::is_elevated() {
+                let status = Tele2DriveStatus {
+                    state: "error".to_string(),
+                    config_path: String::new(),
+                    listener_ok: false,
+                    detail: "Tele2Drive config is published by the GUI, not the daemon"
+                        .to_string(),
+                };
+                self.tg_proxy.set_tele2drive_status(status.clone());
+                return status;
+            }
+        }
+        let status = match tg_proxy::tele2drive_config_root() {
+            Some(root) => {
+                match tg_proxy::replace_foreign_tele2drive_config(&root, settings, listener_ok) {
+                    Ok(status) => status,
+                    Err(err) => Tele2DriveStatus {
+                        state: "error".to_string(),
+                        config_path: String::new(),
+                        listener_ok: false,
+                        detail: format!("Failed to replace Tele2Drive config: {err}"),
+                    },
+                }
+            }
+            None => Tele2DriveStatus {
+                state: "error".to_string(),
+                config_path: String::new(),
+                listener_ok: false,
+                detail: "Unable to determine the user config directory".to_string(),
+            },
+        };
+        self.tg_proxy.set_tele2drive_status(status.clone());
+        status
+    }
+
     pub fn paths(&self) -> &AppPaths {
         &self.paths
     }
@@ -511,6 +1520,28 @@ impl AppManager {
         let mgr_tg = Arc::clone(self);
         tokio::spawn(async move {
             mgr_tg.start_tg_proxy_if_enabled().await;
+        });
+
+        // Zapret on boot belongs to the privileged daemon on Linux (the GUI
+        // process is gated out inside run_zapret_boot_rise) and to the single
+        // GUI process on Windows.
+        let mgr_boot = Arc::clone(self);
+        tokio::spawn(async move {
+            mgr_boot.run_zapret_boot_rise().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            mgr_boot.record_boot_report();
+        });
+
+        let weak_subscriptions = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            loop {
+                let Some(manager) = weak_subscriptions.upgrade() else {
+                    break;
+                };
+                manager.refresh_due_subscriptions().await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
         });
 
         // Non-blocking startup update check after 2s delay.
@@ -578,7 +1609,17 @@ impl AppManager {
                                 .map(|probes| engine::service_health(probes) == engine::ServiceHealth::Failed)
                                 .unwrap_or(false)
                         });
-                        if has_failures && st.auto_strategy && st.zapret_active && st.mode == "zapret" {
+                        if st.auto_fix_sites {
+                            if let Some(entry) = mgr.next_auto_fix_entry(&st) {
+                                if let Err(err) = mgr.auto_fix_site(&entry).await {
+                                    tracing::warn!("scheduled auto-fix failed: {err}");
+                                }
+                            }
+                        } else if has_failures
+                            && st.auto_strategy
+                            && st.zapret_active
+                            && st.mode == "zapret"
+                        {
                             if let Err(err) = mgr.run_failover(None, false, true).await {
                                 tracing::warn!("scheduled failover failed: {err}");
                             }
@@ -590,14 +1631,224 @@ impl AppManager {
                 }
 
                 let _ = mgr.mutate_and_persist(|st| {
-                    st.next_check_at = if st.auto_check {
-                        Some(now_unix_secs().saturating_add(u64::from(st.check_interval_minutes) * 60))
-                    } else {
-                        None
-                    };
+                    if !st.auto_check {
+                        st.next_check_at = None;
+                        return;
+                    }
+                    let now = now_unix_secs();
+                    let normal = site_next_check_at(now, st.check_interval_minutes, false);
+                    st.next_check_at = Some(match st.next_check_at {
+                        Some(existing) if existing > now && existing < normal => existing,
+                        _ => normal,
+                    });
                 });
             }
         });
+    }
+
+    async fn run_zapret_boot_rise(self: &Arc<Self>) {
+        #[cfg(not(windows))]
+        {
+            if !platform::is_elevated() {
+                return;
+            }
+        }
+        let boot_id = current_boot_id();
+        if !self.get_state().startup_vpn_profile.is_empty() {
+            let _op = self.op_lock.lock().await;
+            let state = self.get_state();
+            let Some(mode) = vpn_startup_mode(&state, &boot_id) else { return };
+            let id = &state.startup_vpn_profile;
+            if let Err(err) = self.switch_unlocked(mode, Some(id)).await {
+                let _ = self.mutate_and_persist(|st| {
+                    push_history(st, "startup", format!("{mode}: {err}"), false);
+                });
+            }
+            return;
+        }
+        let (setting, suppression, installed, marker, mode) = {
+            let st = self.state.read().expect("state lock");
+            let installed = if st.zapret_engine == "zapret1" {
+                st.zapret_install.v1_installed
+            } else {
+                st.zapret_install.v2_installed
+            };
+            (
+                st.zapret_on_boot,
+                st.boot_suppression.clone(),
+                installed,
+                st.boot_rise_done_boot_id.clone(),
+                st.mode.clone(),
+            )
+        };
+        let decision = zapret_boot_decision(setting, &boot_id, suppression.as_ref(), installed);
+        if marker.as_deref() == Some(boot_id.as_str()) {
+            // Reapply the user's current startup choice on relaunch. Active
+            // sessions and explicit stops take precedence over this preference.
+            if decision == BootDecision::Rise && mode == "off" {
+                self.run_zapret_boot_rise_for_boot_internal(&boot_id, installed, true)
+                    .await;
+            }
+            return;
+        }
+        if decision == BootDecision::Rise && mode == "off" {
+            // Bounded network-ready wait; Zapret itself is local, so after the
+            // window we still attempt the rise instead of giving up offline.
+            for delay in zapret_boot_retry_delays() {
+                if probe::probe_control().await.ok {
+                    break;
+                }
+                tokio::time::sleep(delay).await;
+                let st = self.state.read().expect("state lock");
+                if !st.zapret_on_boot || !st.startup_vpn_profile.is_empty() || st.mode != "off" {
+                    return;
+                }
+                if normalize_boot_suppression(st.boot_suppression.clone(), &boot_id).is_some() {
+                    return;
+                }
+            }
+        }
+        self.run_zapret_boot_rise_for_boot(&boot_id, installed).await;
+    }
+
+    async fn run_zapret_boot_rise_for_boot(
+        &self,
+        boot_id: &str,
+        zapret_installed: bool,
+    ) -> BootDecision {
+        self.run_zapret_boot_rise_for_boot_internal(boot_id, zapret_installed, false)
+            .await
+    }
+
+    async fn run_zapret_boot_rise_for_boot_internal(
+        &self,
+        boot_id: &str,
+        zapret_installed: bool,
+        allow_repeat: bool,
+    ) -> BootDecision {
+        let (setting, suppression, marker, mode, zapret_active) = {
+            let st = self.state.read().expect("state lock");
+            (
+                st.zapret_on_boot,
+                st.boot_suppression.clone(),
+                st.boot_rise_done_boot_id.clone(),
+                st.mode.clone(),
+                st.zapret_active,
+            )
+        };
+        let decision = zapret_boot_decision(setting, boot_id, suppression.as_ref(), zapret_installed);
+        if marker.as_deref() == Some(boot_id) && !allow_repeat {
+            return decision;
+        }
+        let boot_id_owned = boot_id.to_string();
+        match decision {
+            BootDecision::Disabled => {
+                let _ = self.mutate_and_persist(|st| {
+                    st.boot_rise_done_boot_id = Some(boot_id_owned);
+                    push_history(st, "boot", "Zapret on boot is disabled", true);
+                });
+                return decision;
+            }
+            BootDecision::SuppressedManualOff => {
+                let _ = self.mutate_and_persist(|st| {
+                    st.boot_rise_done_boot_id = Some(boot_id_owned);
+                    push_history(
+                        st,
+                        "boot",
+                        "Zapret on boot skipped: protection was turned off manually in this boot",
+                        true,
+                    );
+                });
+                return decision;
+            }
+            BootDecision::NotInstalled => {
+                let _ = self.mutate_and_persist(|st| {
+                    st.boot_rise_done_boot_id = Some(boot_id_owned);
+                    push_history(
+                        st,
+                        "boot",
+                        "Zapret on boot skipped: Zapret is not installed",
+                        false,
+                    );
+                });
+                return decision;
+            }
+            BootDecision::Rise => {}
+        }
+        if mode == "zapret" && zapret_active {
+            let _ = self.mutate_and_persist(|st| {
+                st.boot_rise_done_boot_id = Some(boot_id_owned);
+                push_history(st, "boot", "Zapret is already active on boot", true);
+            });
+            return BootDecision::Rise;
+        }
+        if mode != "off" {
+            let _ = self.mutate_and_persist(|st| {
+                st.boot_rise_done_boot_id = Some(boot_id_owned);
+                push_history(
+                    st,
+                    "boot",
+                    "Zapret on boot skipped: another protection mode is active",
+                    true,
+                );
+            });
+            return BootDecision::Rise;
+        }
+        // Mark before attempting so a repeated scheduler start cannot race a
+        // second rise; failures stay bounded to this boot.
+        let _ = self.mutate_and_persist(|st| {
+            st.boot_rise_done_boot_id = Some(boot_id_owned);
+        });
+        let delays = zapret_boot_retry_delays();
+        let mut last_error = String::new();
+        for attempt in 0..=delays.len() {
+            let (setting_now, suppression_now, mode_now) = {
+                let st = self.state.read().expect("state lock");
+                (st.zapret_on_boot, st.boot_suppression.clone(), st.mode.clone())
+            };
+            if !setting_now {
+                return BootDecision::Disabled;
+            }
+            if normalize_boot_suppression(suppression_now, boot_id).is_some() {
+                return BootDecision::SuppressedManualOff;
+            }
+            if mode_now != "off" {
+                return BootDecision::Rise;
+            }
+            let result = {
+                let _op = self.op_lock.lock().await;
+                if self.state.read().expect("state lock").mode != "off" {
+                    Ok(self.get_state())
+                } else {
+                    self.switch_unlocked("zapret", None).await
+                }
+            };
+            match result {
+                Ok(_) => {
+                    if self.get_state().mode == "zapret" {
+                        let _ = self.mutate_and_persist(|st| {
+                            push_history(st, "boot", "Zapret started on boot", true);
+                        });
+                    }
+                    return BootDecision::Rise;
+                }
+                Err(err) => {
+                    last_error = err.to_string();
+                    if attempt < delays.len() {
+                        tokio::time::sleep(delays[attempt]).await;
+                    }
+                }
+            }
+        }
+        let _ = self.mutate_and_persist(|st| {
+            push_history(
+                st,
+                "boot",
+                format!("Zapret on boot failed after bounded attempts: {last_error}"),
+                false,
+            );
+        });
+        BootDecision::Rise
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<AppEvent> {
@@ -630,7 +1881,9 @@ impl AppManager {
         });
         drop(current);
         let bytes = serde_json::to_vec_pretty(&persisted)?;
-        platform::atomic_write_bytes(&self.paths.state_file, &bytes, false)
+        // PersistedState contains the TG WS Proxy secret, so state.json must
+        // never be group/world-readable.
+        platform::atomic_write_bytes(&self.paths.state_file, &bytes, true)
     }
 
     fn persist_secrets(&self, secrets: &[VpnProfileSecret]) -> ZhubResult<()> {
@@ -646,6 +1899,7 @@ impl AppManager {
         let snapshot = {
             let mut st = self.state.write().expect("state lock");
             f(&mut st);
+            normalize_site_state(&mut st);
             st.tg_proxy = self.tg_proxy.status(&st.tg_proxy.settings);
             st.revision = st.revision.saturating_add(1);
             st.clone()
@@ -662,6 +1916,7 @@ impl AppManager {
         let snapshot = {
             let mut st = self.state.write().expect("state lock");
             f(&mut st);
+            normalize_site_state(&mut st);
             st.tg_proxy = self.tg_proxy.status(&st.tg_proxy.settings);
             st.revision = st.revision.saturating_add(1);
             st.clone()
@@ -729,6 +1984,10 @@ impl AppManager {
         if live_path.is_file() {
             if let Ok(text) = std::fs::read_to_string(&live_path) {
                 if !text.trim().is_empty() {
+                    #[cfg(windows)]
+                    if active_engine == "zapret1" {
+                        return catalog::upgrade_saved_classic(&active_id, text);
+                    }
                     return Ok(text);
                 }
             }
@@ -740,10 +1999,7 @@ impl AppManager {
                 return Ok(text);
             }
         }
-        zapret_config::render_linux_config(
-            &ZapretConfig::default(),
-            &self.paths.zapret_dir.to_string_lossy(),
-        )
+        render_strategy_config(&ZapretConfig::default(), &self.paths)
     }
 
     async fn stop_zapret_internal(&self) -> ZhubResult<()> {
@@ -776,8 +2032,8 @@ impl AppManager {
         } else {
             let (cfg, _) = zapret_config::parse_config(&raw)?;
             zapret_config::validate_config(&cfg)?;
-            let rendered = zapret_config::render_linux_config(&cfg, &self.paths.zapret_dir.to_string_lossy())?;
-            Ok(ZapretStart::V1(cfg, rendered))
+            let rendered = render_strategy_config(&cfg, &self.paths)?;
+            Ok(ZapretStart::V1(cfg, rendered, state.active_strategy, state.game_settings))
         }
     }
 
@@ -794,13 +2050,13 @@ impl AppManager {
             selected.cloned().ok_or_else(|| ZhubError::NotFound("Select a compatible VPN profile first".into()))?
         };
         if matches!(profile.kind.as_str(), "openvpn" | "amneziawg")
-            && (combined || st.combined_default_route == "direct"
+            && (combined || !st.domain_rules.is_empty() || st.combined_default_route == "direct"
                 || st.combined_rules.iter().any(|r| r.route == "direct"))
         {
             let msg = if st.ui_prefs.language == "ru" {
-                "OpenVPN и AmneziaWG не поддерживают совместный режим и правила «Напрямую». Выберите профиль sing-box или отключите Zapret и уберите прямые маршруты."
+                "OpenVPN и AmneziaWG не поддерживают совместный режим, доменные правила и правила «Напрямую». Выберите профиль sing-box или уберите эти правила."
             } else {
-                "OpenVPN and AmneziaWG cannot apply combined mode or Direct routes. Choose a sing-box profile or disable Zapret and remove Direct routes."
+                "OpenVPN and AmneziaWG cannot apply combined mode, domain rules or Direct routes. Choose a sing-box profile or remove those rules."
             };
             return Err(ZhubError::Config(msg.into()));
         }
@@ -817,36 +2073,50 @@ impl AppManager {
                 }
             }
             _ if platform::find_singbox(&self.paths).is_none() => {
-                return Err(ZhubError::NotFound("Install sing-box in Settings first".into()));
+                // The binary may have been removed since startup. Notify the UI before teardown.
+                if st.capabilities.singbox_found {
+                    let caps = self.detect_capabilities_live();
+                    self.emit_ephemeral(|state| state.capabilities = caps);
+                }
+                return Err(ZhubError::NotFound("sing-box".into()));
             }
             _ => {}
         }
         if mode != "zapret" && profile.kind == "local-split" {
             return Err(ZhubError::Config("Invalid VPN profile".into()));
         }
-        let policy = Some(CombinedPolicy::new(&st.combined_default_route, &st.combined_rules));
-        let (fallback, rules) = crate::combined::effective(mode, &st.combined_default_route, &st.combined_rules);
+        let (fallback, rules, domains) = crate::combined::effective(
+            mode,
+            &st.combined_default_route,
+            &st.combined_rules,
+            &st.domain_rules,
+        );
         let mut scan_proxy = None;
-        let (path, bytes, scope) = if combined {
-            let (mut cfg, scope) = crate::combined::prepare(&profile, rules, &fallback).await?;
-            scan_proxy = Some(crate::combined::add_scan_listener(&mut cfg)?);
-            let bytes = serde_json::to_vec_pretty(&cfg)?;
-            #[cfg(not(test))]
-            platform::check_singbox(&self.paths, &bytes)?;
-            (self.paths.config_dir.join("sing-box.json"), bytes, Some(scope))
-        } else {
-            let (path, bytes) = if matches!(profile.kind.as_str(),"openvpn"|"amneziawg") {
-                self.prepare_vpn_runtime_config(&profile, &rules, &fallback)?
-            } else {
-                let cfg=crate::combined::vpn_only(&profile,rules,&fallback)?;
-                (self.paths.config_dir.join("sing-box.json"),serde_json::to_vec_pretty(&cfg)?)
-            };
+        let mut live_routes = None;
+        let (path, bytes, scope) = if matches!(profile.kind.as_str(), "openvpn" | "amneziawg") {
+            let (path, bytes) = self.prepare_vpn_runtime_config(&profile, &rules, &fallback)?;
             (path, bytes, None)
+        } else {
+            // The fixed template only contains infrastructure rules. App routes live in
+            // watched rule sets; inline process rules would shadow all future edits.
+            let rules = crate::combined::validate(rules, &fallback)?;
+            let (mut cfg, scope) = if combined {
+                let (mut cfg, scope) = crate::combined::prepare(&profile, vec![], domains.clone(), &fallback).await?;
+                scan_proxy = Some(crate::combined::add_scan_listener(&mut cfg)?);
+                (cfg, Some(scope))
+            } else {
+                (crate::combined::vpn_only(&profile, vec![], domains.clone(), &fallback)?, None)
+            };
+            live_routes = Some(crate::live_routes::LiveRoutes::prepare(
+                &self.paths, mode, &fallback, &rules, domains.len(), &mut cfg,
+            )?);
+            (self.paths.config_dir.join("sing-box.json"), serde_json::to_vec_pretty(&cfg)?, scope)
         };
         Ok(VpnStart {
             scan_proxy,
             id: profile.id.clone(), name: profile.name.clone(), kind: profile.kind.clone(),
-            path, bytes: zeroize::Zeroizing::new(bytes), scope, policy,
+            path, bytes: zeroize::Zeroizing::new(bytes), scope, live_routes,
+            domains: st.domain_rules.clone(),
         })
     }
 
@@ -869,10 +2139,10 @@ impl AppManager {
                         platform::start_zapret2_scoped(&self.paths, raw, settings, scope)?
                     }
                 }
-                ZapretStart::V1(cfg, rendered) => {
+                ZapretStart::V1(cfg, rendered, id, settings) => {
                     platform::atomic_write_bytes(&self.current_config_path(), rendered.as_bytes(), false)?;
                     if cfg!(test) { None } else {
-                        platform::start_zapret_scoped(&self.paths, cfg, scope)?
+                        platform::start_zapret_scoped(&self.paths, cfg, scope, Some((id, settings)))?
                     }
                 }
             };
@@ -918,6 +2188,9 @@ impl AppManager {
                 self.mutate_and_persist(|st| {
                     clear_session(st);
                     st.busy.clear();
+                    if mode == "vpn" {
+                        mark_auto_fix_vpn_disconnected_in_state(st, now_unix_secs());
+                    }
                     push_history(st, "mode", format!("{mode} process exited"), false);
                 })?;
             }
@@ -932,14 +2205,34 @@ impl AppManager {
             return Ok(None);
         }
         let Some(name) = self.exited_component().await else { return Ok(None) };
+        let restore_zapret = name == "sing-box" && {
+            let st = self.state.read().expect("state lock");
+            st.zapret_active && st.mode == "combined"
+        };
         *self.winws_guard.lock().await = None;
         *self.vpn_guard.lock().await = None;
         *self.running_vpn.write().expect("runtime lock") = None;
         self.mutate_and_persist(|st| {
             clear_session(st);
             st.busy.clear();
+            if name != "Zapret" {
+                mark_auto_fix_vpn_disconnected_in_state(st, now_unix_secs());
+            }
             push_history(st, "mode", format!("Combined mode stopped: {name} exited"), false);
         })?;
+        // A combined WinDivert filter is scoped to the tunnel. Rebuild it
+        // for standalone mode, retaining any required direct exceptions.
+        if restore_zapret {
+            let restored = self.switch_unlocked("zapret", None).await.is_ok();
+            self.mutate_and_persist(|st| {
+                let detail = if restored {
+                    "VPN exited, Zapret restored without VPN"
+                } else {
+                    "VPN exited, failed to restore Zapret"
+                };
+                push_history(st, "mode", detail, false);
+            })?;
+        }
         Ok(Some(name))
     }
 
@@ -982,9 +2275,13 @@ impl AppManager {
             });
         }
         let prev = self.get_state();
-        let local_split = mode == "zapret" && (prev.combined_default_route == "direct"
-            || prev.combined_rules.iter().any(|r| r.route == "direct"));
-        let vpn = if matches!(mode, "vpn" | "combined") || local_split {
+        // A standalone Zapret session must survive a broken or unavailable
+        // VPN runtime. Only a Direct exception requires local app routing.
+        let local_split = mode == "zapret";
+        let needs_direct = prev.combined_default_route == "direct"
+            || prev.domain_rules.iter().any(|r| r.route == "direct")
+            || prev.combined_rules.iter().any(|r| r.route == "direct");
+        let vpn = if matches!(mode, "vpn" | "combined") || (local_split && needs_direct) {
             Some(Arc::new(self.prepare_vpn(id, mode).await?))
         } else { None };
         let needs_zapret = matches!(mode, "zapret" | "combined");
@@ -1012,7 +2309,12 @@ impl AppManager {
                 *self.vpn_guard.lock().await = None;
             }
             let _ = self.mutate_and_persist(|st| {
-                if !restored { clear_session(st); } else if st.tunnel_started_at.is_some() { st.tunnel_started_at = Some(now_unix_secs()); }
+                if !restored {
+                    clear_session(st);
+                    if prev.active_profile.is_some() {
+                        mark_auto_fix_vpn_disconnected_in_state(st, now_unix_secs());
+                    }
+                } else if st.tunnel_started_at.is_some() { st.tunnel_started_at = Some(now_unix_secs()); }
                 let detail = if restored { "Start failed, previous mode restored" } else { "Start failed, protection off" };
                 push_history(st, "mode", detail, false);
             });
@@ -1023,6 +2325,7 @@ impl AppManager {
         self.mutate_and_persist(|st| {
             st.mode = mode.into();
             st.last_mode = mode.into();
+            st.boot_suppression = None;
             st.zapret_active = needs_zapret;
             st.zapret_install = install;
             st.active_profile = vpn.as_ref().filter(|_| !local_split).map(|p| p.id.clone());
@@ -1032,7 +2335,7 @@ impl AppManager {
                 st.combined_profile.clone_from(&st.active_profile);
             }
             let detail = match &vpn {
-                Some(_) if local_split => "Zapret started with direct exceptions".into(),
+                Some(_) if local_split => "Zapret started with application routing".into(),
                 Some(p) if mode == "combined" => format!("Combined mode active ({})", p.name),
                 Some(p) => format!("Connected VPN profile: {}", p.name),
                 None => {
@@ -1119,15 +2422,12 @@ impl AppManager {
         let (cfg, _) = zapret_config::parse_config(&prepared)?;
         zapret_config::validate_config(&cfg)?;
 
-        let rendered = zapret_config::render_linux_config(
-            &cfg,
-            &self.paths.zapret_dir.to_string_lossy(),
-        )?;
+        let rendered = render_strategy_config(&cfg, &self.paths)?;
         platform::atomic_write_bytes(&self.current_config_path(), rendered.as_bytes(), false)?;
 
         let mut guard = self.winws_guard.lock().await;
         platform::stop_zapret_process(&mut guard, &self.paths)?;
-        *guard = platform::start_zapret_scoped(&self.paths, &cfg, self.capture_scope().as_ref())?;
+        *guard = platform::start_zapret_scoped(&self.paths, &cfg, self.capture_scope().as_ref(), Some((strategy_id, game_settings)))?;
         Ok(())
     }
 
@@ -1137,7 +2437,25 @@ impl AppManager {
             return Err(ZhubError::validation("mode", "expected zapret, vpn, combined or off"));
         }
         let _op = self.op_lock.lock().await;
-        self.switch_unlocked(&mode, None).await
+        let state = self.switch_unlocked(&mode, None).await?;
+        if mode == "off" {
+            // An explicit manual off suppresses the boot rise and auto-fix
+            // until the next boot or a manual enable.
+            return self.mutate_and_persist(|st| {
+                st.boot_suppression = Some(BootSuppression {
+                    boot_id: current_boot_id(),
+                    manual_off: true,
+                });
+            });
+        }
+        Ok(state)
+    }
+
+    /// Shutdown cleanup is not a manual off: it must not suppress the boot
+    /// rise after a daemon restart or the next system boot.
+    pub async fn stop_for_shutdown(&self) -> ZhubResult<AppState> {
+        let _op = self.op_lock.lock().await;
+        self.switch_unlocked("off", None).await
     }
 
     fn prepare_vpn_runtime_config(
@@ -1174,6 +2492,32 @@ impl AppManager {
         }
     }
 
+    #[cfg(windows)]
+    pub async fn install_vpn_component(&self, id: &str) -> Result<AppState, String> {
+        let _op = self.op_lock.lock().await;
+        let st = self.get_state();
+        if st.profiles.iter().any(|p| Some(&p.id) == st.active_profile.as_ref() && p.kind == id) {
+            return Err("Disconnect the active VPN before updating its component".into());
+        }
+        crate::components::install(id).await?;
+        let caps = self.detect_capabilities_live();
+        let found = match id {
+            "amneziawg" => caps.amneziawg_found,
+            "openvpn" => caps.openvpn_found,
+            _ => false,
+        };
+        let state = self.emit_ephemeral(|st| st.capabilities = caps);
+        if !found {
+            return Err(format!("{id} executable missing after installation"));
+        }
+        Ok(state)
+    }
+
+    pub fn refresh_vpn_components(&self) -> AppState {
+        let caps = self.detect_capabilities_live();
+        self.emit_ephemeral(|st| st.capabilities = caps)
+    }
+
     fn detect_capabilities_live(&self) -> Capabilities {
         let mut caps = platform::detect_capabilities(&self.paths);
         caps.firewall_backend = crate::linux_fw::detect_firewall_backend();
@@ -1189,6 +2533,13 @@ impl AppManager {
     pub fn update_settings(&self, patch: SettingsPatch) -> ZhubResult<AppState> {
         let mut schedule_touched = false;
         let custom_domains_updated = patch.custom_domains.clone();
+        let normalized_watchlist = match patch.watchlist.clone() {
+            Some(entries) => {
+                let catalog_items = self.state.read().expect("state lock").catalog.clone();
+                Some(normalize_watchlist(entries, &catalog_items)?)
+            }
+            None => None,
+        };
 
         let requested_engine = if let Some(ref raw_engine) = patch.zapret_engine {
             let norm = raw_engine.trim().to_ascii_lowercase();
@@ -1255,11 +2606,26 @@ impl AppManager {
             if let Some(simple_mode) = patch.simple_mode {
                 st.simple_mode = simple_mode;
             }
+            if let Some(id) = patch.startup_vpn_profile {
+                st.startup_vpn_profile = id;
+            }
+            if let Some(hosts) = patch.site_hosts {
+                st.site_hosts = hosts;
+            }
+            if let Some(zapret_on_boot) = patch.zapret_on_boot {
+                st.zapret_on_boot = zapret_on_boot;
+            }
+            if let Some(auto_fix_sites) = patch.auto_fix_sites {
+                st.auto_fix_sites = auto_fix_sites;
+            }
             if let Some(autostart) = patch.autostart {
                 st.autostart = autostart;
             }
             if let Some(start_minimized) = patch.start_minimized {
                 st.start_minimized = start_minimized;
+            }
+            if autostart_changed {
+                st.autostart_report = platform::autostart_report();
             }
             if let Some(close_to_tray) = patch.close_to_tray {
                 st.close_to_tray = close_to_tray;
@@ -1278,6 +2644,9 @@ impl AppManager {
             }
             if let Some(domains) = patch.custom_domains {
                 st.custom_domains = dedup_strings(domains);
+            }
+            if let Some(watchlist) = normalized_watchlist {
+                st.watchlist = watchlist;
             }
 
             if let (Some(new_engine), Some(new_install)) =
@@ -1408,7 +2777,13 @@ impl AppManager {
         let _op = self.op_lock.lock().await;
 
         let is_full_monitored_check = services.as_ref().map(|s| s.is_empty()).unwrap_or(true) && !failed_only;
-        let (target_items, fav_services): (Vec<ServiceCatalogItem>, Vec<String>) = {
+        let (target_items, fav_services, watch_entries, catalog_items, auto_fix_sites): (
+            Vec<ServiceCatalogItem>,
+            Vec<String>,
+            Vec<WatchEntry>,
+            Vec<ServiceCatalogItem>,
+            bool,
+        ) = {
             let st = self.state.read().expect("state lock");
             let requested: Vec<String> = match services {
                 Some(list) if !list.is_empty() => list,
@@ -1431,7 +2806,13 @@ impl AppManager {
                 })
                 .cloned()
                 .collect();
-            (items, st.favorite_services.clone())
+            (
+                items,
+                st.favorite_services.clone(),
+                st.watchlist.clone(),
+                st.catalog.clone(),
+                st.auto_fix_sites,
+            )
         };
 
         self.emit_ephemeral(|st| {
@@ -1439,6 +2820,86 @@ impl AppManager {
         });
 
         let probed = self.probe_while_locked(&target_items).await?;
+        let mut observations = Vec::new();
+        if is_full_monitored_check && auto_fix_sites {
+            let target_ids: HashSet<&str> =
+                target_items.iter().map(|item| item.id.as_str()).collect();
+            let mut watch_items = Vec::new();
+            let mut watch_keys = Vec::new();
+            for entry in &watch_entries {
+                if entry.excluded || entry.pinned_route.is_some() {
+                    continue;
+                }
+                if entry
+                    .catalog_id
+                    .as_deref()
+                    .map(|id| target_ids.contains(id))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let domain = watch_entry_domain(entry, &catalog_items);
+                let item = if let Some(catalog_id) = entry.catalog_id.as_deref() {
+                    match catalog_items.iter().find(|item| item.id == catalog_id) {
+                        Some(item) => item.clone(),
+                        None => continue,
+                    }
+                } else {
+                    ServiceCatalogItem {
+                        id: entry.id.clone(),
+                        name: entry.label.clone(),
+                        domains: vec![domain.clone()],
+                        checks: vec![entry.url.clone()],
+                        source: "watchlist".to_string(),
+                        default_monitor: false,
+                        supports_udp: false,
+                        supports_cdn: false,
+                    }
+                };
+                watch_keys.push((entry.id.clone(), domain, item.id.clone()));
+                watch_items.push(item);
+            }
+            let watch_probed = if watch_items.is_empty() {
+                HashMap::new()
+            } else {
+                self.probe_while_locked(&watch_items).await?
+            };
+            let reachable = probed
+                .values()
+                .chain(watch_probed.values())
+                .flatten()
+                .any(|result| result.ok && !probe::probe_is_plain_http_error(result));
+            let control = if reachable {
+                ProbeResult {
+                    service_id: "control".to_string(),
+                    ok: true,
+                    status: Some(204),
+                    ..Default::default()
+                }
+            } else {
+                probe::probe_control_via(self.scan_proxy().as_deref()).await
+            };
+            for item in &target_items {
+                if !watch_entries.iter().any(|entry| {
+                    !entry.excluded && entry.pinned_route.is_none()
+                        && entry.catalog_id.as_deref() == Some(item.id.as_str())
+                }) { continue; }
+                observations.push(SiteObservation {
+                    watch_id: format!("catalog:{}", item.id),
+                    domain: item.domains.first().cloned().unwrap_or_default(),
+                    results: probed.get(&item.id).cloned().unwrap_or_default(),
+                    control: control.clone(),
+                });
+            }
+            for (watch_id, domain, key) in watch_keys {
+                observations.push(SiteObservation {
+                    watch_id,
+                    domain,
+                    results: watch_probed.get(&key).cloned().unwrap_or_default(),
+                    control: control.clone(),
+                });
+            }
+        }
         let now = now_unix_secs();
 
         let check_rating = engine::score_results(&probed, &fav_services);
@@ -1452,9 +2913,17 @@ impl AppManager {
             }
             st.checked_at = Some(now);
             st.busy = String::new();
+            let accelerated = if is_full_monitored_check && auto_fix_sites {
+                apply_site_observations(st, observations, now)
+            } else {
+                false
+            };
             if st.auto_check {
-                st.next_check_at =
-                    Some(now.saturating_add(u64::from(st.check_interval_minutes) * 60));
+                st.next_check_at = Some(site_next_check_at(
+                    now,
+                    st.check_interval_minutes,
+                    accelerated,
+                ));
             }
 
             // Keep active Zapret strategy rating synchronized with live monitored probe results
@@ -1484,6 +2953,1642 @@ impl AppManager {
                 ok_services == total_services,
             );
         })
+    }
+
+
+    fn record_auto_fix_decisions(
+        &self,
+        decisions: Vec<SiteFixDecision>,
+        histories: Vec<(String, bool)>,
+    ) -> ZhubResult<AppState> {
+        let now = now_unix_secs();
+        let history_decisions = decisions.clone();
+        self.mutate_and_persist(|st| {
+            for decision in decisions {
+                if let Some(existing) = st
+                    .site_fix_decisions
+                    .iter_mut()
+                    .find(|existing| existing.watch_id == decision.watch_id)
+                {
+                    *existing = decision;
+                } else {
+                    st.site_fix_decisions.push(decision);
+                }
+            }
+            st.site_fix_decisions
+                .sort_by(|a, b| a.watch_id.cmp(&b.watch_id));
+            if st.auto_check {
+                let candidate = st
+                    .site_fix_decisions
+                    .iter()
+                    .filter_map(|decision| {
+                        decision.next_recheck_at.or(decision.cooldown_until)
+                    })
+                    .filter(|at| *at > now)
+                    .min();
+                if let Some(candidate) = candidate {
+                    let normal =
+                        site_next_check_at(now, st.check_interval_minutes, false);
+                    st.next_check_at = Some(match st.next_check_at {
+                        Some(existing) => existing.min(candidate),
+                        None => candidate.min(normal),
+                    });
+                }
+            }
+            for (detail, ok) in histories.into_iter().rev() {
+                let decision = history_decisions
+                    .iter()
+                    .find(|decision| detail.contains(&decision.domain))
+                    .cloned();
+                push_history(st, "auto_fix", detail, ok);
+                if let (Some(decision), Some(entry)) = (decision, st.history.first_mut()) {
+                    entry.watch_id = Some(decision.watch_id);
+                    entry.domain = Some(decision.domain);
+                    entry.route = decision.route;
+                }
+            }
+        })
+    }
+
+    fn auto_fix_profile_id(
+        &self,
+        state: &AppState,
+        preferred: Option<&str>,
+    ) -> Option<String> {
+        let profiles: Vec<(String, String)> = self
+            .secrets
+            .read()
+            .expect("secrets lock")
+            .iter()
+            .filter(|profile| profile.outbound.is_some() || profile.endpoint.is_some())
+            .map(|profile| (profile.id.clone(), profile.kind.clone()))
+            .collect();
+        if let Some(preferred) = preferred {
+            if profiles.iter().any(|(id, kind)| {
+                id == preferred && auto_fix_profile_suitable(kind)
+            }) {
+                return Some(preferred.to_string());
+            }
+        }
+        choose_auto_fix_profile_id(
+            state.active_profile.as_deref(),
+            state.combined_profile.as_deref(),
+            state.combined_profile.as_deref(),
+            &profiles,
+        )
+    }
+
+    /// Caller holds op_lock. Applies domain-route changes, restarts the
+    /// stack when needed, then verifies targets on the real system route.
+    async fn apply_and_verify_auto_fix_route(
+        &self,
+        targets: &[AutoFixTarget],
+        desired: AutoFixDesiredRoute,
+        profile_id: Option<&str>,
+    ) -> AutoFixRoutePhase {
+        let state = self.get_state();
+        let desired_rule: Option<&str> = match desired {
+            AutoFixDesiredRoute::Default => None,
+            AutoFixDesiredRoute::Zapret
+                if state.mode == "zapret"
+                    || (state.mode == "combined"
+                        && state.combined_default_route == "zapret") =>
+            {
+                None
+            }
+            AutoFixDesiredRoute::Zapret => Some("zapret"),
+            AutoFixDesiredRoute::Vpn
+                if state.mode == "combined"
+                    && state.combined_default_route == "vpn" =>
+            {
+                None
+            }
+            AutoFixDesiredRoute::Vpn => Some("vpn"),
+        };
+        let desired_label: &str = match desired {
+            AutoFixDesiredRoute::Zapret => "zapret",
+            AutoFixDesiredRoute::Vpn => "vpn",
+            AutoFixDesiredRoute::Default => {
+                if state.mode == "zapret" {
+                    "zapret"
+                } else {
+                    state.combined_default_route.as_str()
+                }
+            }
+        };
+
+        let mut changes: Vec<(String, Option<String>)> = Vec::new();
+        let mut pinned: Vec<String> = Vec::new();
+        for target in targets {
+            if let Some(existing) = state
+                .domain_rules
+                .iter()
+                .find(|rule| rule.domain_suffix == target.domain)
+            {
+                if existing.source != "auto_fix" {
+                    if existing.route != desired_label {
+                        pinned.push(target.watch_id.clone());
+                    }
+                    continue;
+                }
+                if desired_rule == Some(existing.route.as_str()) {
+                    continue;
+                }
+                changes.push((
+                    target.domain.clone(),
+                    desired_rule.map(str::to_string),
+                ));
+            } else if let Some(route) = desired_rule {
+                changes.push((target.domain.clone(), Some(route.to_string())));
+            }
+        }
+
+        let active_targets: Vec<&AutoFixTarget> = targets
+            .iter()
+            .filter(|target| !pinned.contains(&target.watch_id))
+            .collect();
+        let needs_switch_without_changes =
+            (state.mode == "off" && desired == AutoFixDesiredRoute::Vpn)
+                || (state.mode == "vpn" && desired == AutoFixDesiredRoute::Zapret);
+        let mut error: Option<String> = None;
+
+        if !changes.is_empty() || needs_switch_without_changes {
+            let needs_combined = state.mode == "combined"
+                || needs_switch_without_changes
+                || changes
+                    .iter()
+                    .any(|(_, route)| route.as_deref() == Some("vpn"));
+            let switch_profile = profile_id
+                .map(str::to_string)
+                .or_else(|| state.active_profile.clone())
+                .or_else(|| state.combined_profile.clone());
+            if needs_combined && switch_profile.is_none() {
+                error = Some("No suitable VPN profile selected".to_string());
+            } else {
+                if !changes.is_empty() {
+                    let mut rules = state.domain_rules.clone();
+                    for (domain, route) in &changes {
+                        rules.retain(|rule| {
+                            !(rule.domain_suffix == *domain
+                                && rule.source == "auto_fix")
+                        });
+                        if let Some(route) = route {
+                            rules.push(DomainRouteRule {
+                                domain_suffix: domain.clone(),
+                                route: route.clone(),
+                                source: "auto_fix".to_string(),
+                            });
+                        }
+                    }
+                    match crate::combined::validate_domain_rules(rules) {
+                        Ok(rules) => {
+                            if let Err(err) = self.mutate_and_persist(|st| {
+                                st.domain_rules = rules;
+                                if st.mode != "off" {
+                                    st.combined_pending = true;
+                                }
+                            }) {
+                                error = Some(err.to_string());
+                            }
+                        }
+                        Err(err) => error = Some(err.to_string()),
+                    }
+                }
+                if error.is_none() {
+                    let switch_res = if needs_combined {
+                        self.switch_unlocked("combined", switch_profile.as_deref())
+                            .await
+                            .map(|_| ())
+                    } else if state.mode == "zapret" && self.scan_proxy().is_some() {
+                        self.switch_unlocked("zapret", None).await.map(|_| ())
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(err) = switch_res {
+                        error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some(error) = error {
+            return AutoFixRoutePhase {
+                pinned,
+                error: Some(error),
+                ..Default::default()
+            };
+        }
+
+        let items: Vec<ServiceCatalogItem> = active_targets
+            .iter()
+            .map(|target| target.item.clone())
+            .collect();
+        let probed = probe::probe_services_parallel(&items, None).await;
+        let mut verified = Vec::new();
+        for target in active_targets {
+            if probed
+                .get(&target.item.id)
+                .is_some_and(|results| site_results_reachable(results))
+            {
+                verified.push(target.watch_id.clone());
+            }
+        }
+        AutoFixRoutePhase {
+            verified,
+            pinned,
+            error: None,
+        }
+    }
+
+    /// Caller holds op_lock.
+    async fn run_auto_fix_strategy_trial(
+        &self,
+        targets: &[AutoFixTarget],
+        monitored: &[ServiceCatalogItem],
+        baseline: &HashMap<String, Vec<ProbeResult>>,
+    ) -> ZhubResult<engine::AutoFixTrialOutcome> {
+        let state = self.get_state();
+        let prev_strategy = state.active_strategy.clone();
+        let prev_raw = self.read_current_raw_config(None).unwrap_or_default();
+        let strategies: Vec<StrategyItem> = state
+            .strategies
+            .iter()
+            .filter(|strategy| strategy.engine == state.zapret_engine)
+            .cloned()
+            .collect();
+        let mut services: Vec<ServiceCatalogItem> =
+            targets.iter().map(|target| target.item.clone()).collect();
+        services.extend(monitored.iter().cloned());
+        let target_ids: Vec<String> =
+            targets.iter().map(|target| target.item.id.clone()).collect();
+        let monitored_ids: Vec<String> =
+            monitored.iter().map(|item| item.id.clone()).collect();
+        let favorite_services = target_ids.clone();
+        let favorites = state.favorite_strategies.clone();
+        let ratings = state.ratings.clone();
+
+        let cancel = CancellationToken::new();
+        *self.scan_cancel.lock().await = Some(cancel.clone());
+        let expected_total = strategies.len().min(10) as u32;
+        let started_at = now_unix_secs();
+        self.emit_ephemeral(|st| {
+            st.busy = "failover".to_string();
+            st.scan = ScanProgress {
+                running: true,
+                done: 0,
+                total: expected_total,
+                current: String::new(),
+                current_id: String::new(),
+                started_at: Some(started_at),
+                finished_at: None,
+                phase: "control".to_string(),
+                quick: true,
+                best_strategy_id: None,
+                best_strategy_name: None,
+                best_ok: 0,
+                best_total: 0,
+                best_avg_ms: 0,
+                entries: Vec::new(),
+            };
+        });
+
+        let (scan_game_settings, scan_custom_domains, scan_engine) = {
+            let st = self.state.read().expect("state lock");
+            (
+                st.game_settings.clone(),
+                st.custom_domains.clone(),
+                st.zapret_engine.clone(),
+            )
+        };
+        let scan_exclude_domains = platform::read_hostlist_file(
+            &self.paths.lists_dir.join("zapret-hosts-user-exclude.txt"),
+        );
+        let _ = game_fixes::apply_game_settings_to_disk(
+            &self.paths,
+            &scan_game_settings,
+            &scan_custom_domains,
+            &scan_exclude_domains,
+        );
+        let scan_install =
+            platform::detect_zapret_install_for_engine(&self.paths, &scan_engine);
+        let applier = ManagerApplier {
+            manager: self,
+            game_settings: scan_game_settings,
+            hoisted_install: Some((scan_install.v2_installed, scan_install.v1_installed)),
+        };
+        let combined_scan = self.scan_proxy().is_some();
+        let trial = engine::run_auto_fix_trial(
+            &applier,
+            &prev_strategy,
+            baseline,
+            &strategies,
+            &services,
+            &target_ids,
+            &monitored_ids,
+            &favorites,
+            &favorite_services,
+            &ratings,
+            true,
+            cancel,
+            |progress| {
+                {
+                    let mut st = self.state.write().expect("state lock");
+                    if let Some(last) = progress.entries.last() {
+                        if matches!(
+                            last.status.as_str(),
+                            "passed" | "best" | "pruned" | "error"
+                        ) {
+                            st.ratings.insert(
+                                last.strategy_id.clone(),
+                                StrategyRating {
+                                    ok: last.ok,
+                                    total: last.total,
+                                    score: last.score,
+                                    avg_ms: last.avg_ms,
+                                    tested_at: now_unix_secs(),
+                                },
+                            );
+                        }
+                    }
+                    st.scan = progress.clone();
+                }
+                let _ = self.events.send(AppEvent::ScanProgress(progress));
+            },
+        );
+        tokio::pin!(trial);
+        let mut outcome_res = loop {
+            tokio::select! {
+                result = &mut trial => break result,
+                _ = tokio::time::sleep(Duration::from_secs(1)), if combined_scan => {
+                    if self.vpn_guard.lock().await.as_mut().is_none_or(|p| p.exited()) {
+                        break Err(ZhubError::Platform(
+                            "sing-box exited during auto-fix scan".into(),
+                        ));
+                    }
+                }
+            }
+        };
+        *self.scan_cancel.lock().await = None;
+        if combined_scan {
+            if let Some(name) = self.reconcile_combined_unlocked().await? {
+                outcome_res = Err(ZhubError::Platform(format!(
+                    "Combined mode stopped: {name} exited"
+                )));
+            }
+        }
+
+        match outcome_res {
+            Ok(outcome) => {
+                let kept = outcome.kept_strategy.clone();
+                let restored = outcome.restored_strategy.clone();
+                let regressed = outcome.regressed;
+                let aborted = outcome.aborted_control_down;
+                let catalog_ids: HashSet<String> =
+                    state.catalog.iter().map(|item| item.id.clone()).collect();
+                if let Some(winner) = &kept {
+                    if winner != &prev_strategy {
+                        let mut undo = self.undo_snapshot.write().expect("undo lock");
+                        *undo = Some((prev_strategy.clone(), prev_raw));
+                    }
+                }
+                self.mutate_and_persist(|st| {
+                    st.scan.running = false;
+                    st.scan.finished_at = Some(now_unix_secs());
+                    st.busy = String::new();
+                    st.checked_at = Some(now_unix_secs());
+                    for (strategy_id, rating) in &outcome.ratings {
+                        st.ratings.insert(strategy_id.clone(), rating.clone());
+                    }
+                    for (service_id, results) in &outcome.results {
+                        if catalog_ids.contains(service_id) {
+                            st.results.insert(service_id.clone(), results.clone());
+                        }
+                    }
+                    if let Some(winner) = &kept {
+                        st.active_strategy = winner.clone();
+                        st.undo_available = true;
+                    }
+                    let detail = if aborted {
+                        "Auto-fix strategy trial aborted: control endpoints unreachable"
+                            .to_string()
+                    } else if let Some(winner) = &kept {
+                        format!("Auto-fix kept strategy {winner}")
+                    } else if regressed {
+                        format!(
+                            "Auto-fix restored strategy {} after monitored regression",
+                            restored.as_deref().unwrap_or(&prev_strategy)
+                        )
+                    } else {
+                        format!(
+                            "Auto-fix restored strategy {}; no strategy fixed the target",
+                            restored.as_deref().unwrap_or(&prev_strategy)
+                        )
+                    };
+                    push_history(st, "auto_fix", detail, kept.is_some());
+                })?;
+                Ok(outcome)
+            }
+            Err(err) => {
+                let _ = self.mutate_and_persist(|st| {
+                    st.scan.running = false;
+                    st.scan.finished_at = Some(now_unix_secs());
+                    st.busy = String::new();
+                    push_history(
+                        st,
+                        "auto_fix",
+                        format!("Auto-fix strategy trial failed: {err}"),
+                        false,
+                    );
+                });
+                Err(err)
+            }
+        }
+    }
+
+    fn next_auto_fix_entry(&self, state: &AppState) -> Option<WatchEntry> {
+        let now = now_unix_secs();
+        let mut decisions: Vec<&SiteFixDecision> = state
+            .site_fix_decisions
+            .iter()
+            .filter(|decision| {
+                !decision.manual_pin
+                    && match decision.status.as_str() {
+                        "broken" => decision
+                            .cooldown_until
+                            .is_none_or(|until| until <= now),
+                        "degraded" => {
+                            decision.route.as_deref() == Some("vpn")
+                                && decision
+                                    .next_recheck_at
+                                    .is_none_or(|at| at <= now)
+                        }
+                        "fixed" => decision
+                            .next_recheck_at
+                            .is_some_and(|at| at <= now),
+                        _ => false,
+                    }
+            })
+            .collect();
+        decisions.sort_by_key(|decision| {
+            decision
+                .next_recheck_at
+                .or(decision.cooldown_until)
+                .unwrap_or(0)
+        });
+        decisions.into_iter().find_map(|decision| {
+            state.watchlist.iter().find(|e| e.id == decision.watch_id
+                && !e.excluded && e.pinned_route.is_none()).cloned()
+        })
+    }
+
+    pub async fn auto_fix_site(
+        &self,
+        entry: &WatchEntry,
+    ) -> ZhubResult<SiteFixOutcome> {
+        let _op = self.op_lock.lock().await;
+        // The user may have paused or removed this site while we waited for the lock.
+        let current = self.get_state();
+        let entry = current.watchlist.iter().find(|e| e.id == entry.id)
+            .ok_or_else(|| ZhubError::validation("watch_id", "site no longer watched"))?;
+        self.auto_fix_site_unlocked(entry, false).await
+    }
+
+    /// Caller holds op_lock. One repair at a time; all currently broken
+    /// domains share one strategy trial so they cannot cycle the global
+    /// strategy against each other.
+    async fn auto_fix_site_unlocked(
+        &self,
+        entry: &WatchEntry,
+        manual: bool,
+    ) -> ZhubResult<SiteFixOutcome> {
+        let now = now_unix_secs();
+        let mut state = self.get_state();
+        let domain = watch_entry_domain(entry, &state.catalog);
+        if domain.is_empty() {
+            return Err(ZhubError::validation(
+                "watchlist",
+                "watch entry has no valid domain",
+            ));
+        }
+        let mut decision = auto_fix_decision_for_entry(&state, entry, &domain);
+        if entry.excluded || entry.pinned_route.is_some() {
+            return Ok(auto_fix_outcome(
+                &decision,
+                "pinned",
+                "Manual pin or exclusion wins over auto-fix",
+            ));
+        }
+        if decision.manual_pin && !manual {
+            return Ok(auto_fix_outcome(
+                &decision,
+                "cooldown",
+                "Domain is manually pinned after rollback",
+            ));
+        }
+        if !manual && decision.cooldown_until.is_some_and(|until| until > now) {
+            return Ok(auto_fix_outcome(&decision, "cooldown", ""));
+        }
+        if normalize_boot_suppression(state.boot_suppression.clone(), &current_boot_id())
+            .is_some()
+        {
+            return Ok(auto_fix_outcome(
+                &decision,
+                "blocked_manual_off",
+                "Protection was turned off manually in this boot",
+            ));
+        }
+        if !manual && !state.auto_fix_sites {
+            return Ok(auto_fix_outcome(
+                &decision,
+                "disabled",
+                "Site auto-fix is disabled",
+            ));
+        }
+
+        if decision.status == "fixed" {
+            if !manual && decision.next_recheck_at.is_some_and(|at| at > now) {
+                return Ok(auto_fix_outcome(&decision, "fixed", ""));
+            }
+            let Some(target) =
+                auto_fix_target_for_decision(&state, decision.clone(), Some(entry))
+            else {
+                return Ok(auto_fix_outcome(&decision, "pinned", ""));
+            };
+            if decision.route.as_deref() == Some("vpn") {
+                if matches!(state.mode.as_str(), "combined" | "zapret") {
+                    let probed =
+                        self.probe_while_locked(std::slice::from_ref(&target.item)).await?;
+                    let zapret_reachable = probed
+                        .get(&target.item.id)
+                        .is_some_and(|results| site_results_reachable(results));
+                    if zapret_reachable {
+                        let profile = self.auto_fix_profile_id(&state, None);
+                        let phase = self
+                            .apply_and_verify_auto_fix_route(
+                                std::slice::from_ref(&target),
+                                AutoFixDesiredRoute::Default,
+                                profile.as_deref(),
+                            )
+                            .await;
+                        if phase.verified.contains(&target.watch_id) {
+                            mark_auto_fix_fixed(
+                                &mut decision,
+                                "zapret",
+                                (!state.active_strategy.is_empty())
+                                    .then(|| state.active_strategy.clone()),
+                                if state.mode == "combined" {
+                                    profile.clone()
+                                } else {
+                                    None
+                                },
+                                now,
+                                "Zapret works again; VPN domain rule removed".into(),
+                            );
+                            self.record_auto_fix_decisions(
+                                vec![decision.clone()],
+                                vec![(
+                                    format!(
+                                        "Auto-fix removed VPN rule for {}",
+                                        decision.domain
+                                    ),
+                                    true,
+                                )],
+                            )?;
+                            return Ok(auto_fix_outcome(&decision, "fixed", ""));
+                        }
+                        decision = mark_auto_fix_vpn_disconnected(decision, now);
+                        decision.reason = phase.error.unwrap_or_else(|| {
+                            "Zapret recheck passed but route verification failed".into()
+                        });
+                        self.record_auto_fix_decisions(
+                            vec![decision.clone()],
+                            vec![(
+                                format!(
+                                    "Auto-fix could not remove VPN rule for {}",
+                                    decision.domain
+                                ),
+                                false,
+                            )],
+                        )?;
+                        return Ok(auto_fix_outcome(&decision, "degraded", ""));
+                    }
+                    decision.last_checked_at = Some(now);
+                    decision.next_recheck_at =
+                        Some(now.saturating_add(AUTO_FIX_RECHECK_SECS));
+                    decision.reason =
+                        "Zapret still cannot reach the site; VPN rule kept".into();
+                    self.record_auto_fix_decisions(vec![decision.clone()], Vec::new())?;
+                    return Ok(auto_fix_outcome(&decision, "fixed", ""));
+                }
+                decision.next_recheck_at =
+                    Some(now.saturating_add(AUTO_FIX_RECHECK_SECS));
+                self.record_auto_fix_decisions(vec![decision.clone()], Vec::new())?;
+                return Ok(auto_fix_outcome(&decision, "fixed", ""));
+            }
+            if decision.route.as_deref() == Some("zapret") {
+                let probed =
+                    self.probe_while_locked(std::slice::from_ref(&target.item)).await?;
+                if probed
+                    .get(&target.item.id)
+                    .is_some_and(|results| site_results_reachable(results))
+                {
+                    decision.last_checked_at = Some(now);
+                    decision.next_recheck_at =
+                        Some(now.saturating_add(AUTO_FIX_RECHECK_SECS));
+                    self.record_auto_fix_decisions(vec![decision.clone()], Vec::new())?;
+                    return Ok(auto_fix_outcome(&decision, "fixed", ""));
+                }
+                decision.status = "broken".to_string();
+                decision.consecutive_failures = 2;
+                decision.reason = "Site broke again on Zapret recheck".into();
+                self.record_auto_fix_decisions(vec![decision.clone()], Vec::new())?;
+                state = self.get_state();
+                decision = auto_fix_decision_for_entry(&state, entry, &domain);
+            } else {
+                return Ok(auto_fix_outcome(&decision, "fixed", ""));
+            }
+        }
+
+        if decision.status == "degraded"
+            && decision.route.as_deref() == Some("vpn")
+            && decision.consecutive_failures < 2
+        {
+            if !manual && decision.next_recheck_at.is_some_and(|at| at > now) {
+                return Ok(auto_fix_outcome(&decision, "degraded", ""));
+            }
+            if matches!(state.mode.as_str(), "combined" | "off") {
+                let Some(target) =
+                    auto_fix_target_for_decision(&state, decision.clone(), Some(entry))
+                else {
+                    return Ok(auto_fix_outcome(&decision, "pinned", ""));
+                };
+                let profile = self
+                    .auto_fix_profile_id(&state, decision.profile_id.as_deref());
+                let Some(profile) = profile else {
+                    decision.status = "needs_profile".to_string();
+                    decision.cooldown_until =
+                        Some(now.saturating_add(AUTO_FIX_COOLDOWN_SECS));
+                    decision.next_recheck_at = decision.cooldown_until;
+                    decision.reason =
+                        "Choose a suitable sing-box VPN profile for auto-fix".into();
+                    self.record_auto_fix_decisions(
+                        vec![decision.clone()],
+                        vec![(
+                            format!("Auto-fix needs a VPN profile for {}", decision.domain),
+                            false,
+                        )],
+                    )?;
+                    return Ok(auto_fix_outcome(&decision, "needs_profile", ""));
+                };
+                let phase = self
+                    .apply_and_verify_auto_fix_route(
+                        std::slice::from_ref(&target),
+                        AutoFixDesiredRoute::Vpn,
+                        Some(&profile),
+                    )
+                    .await;
+                if phase.verified.contains(&target.watch_id) {
+                    mark_auto_fix_fixed(
+                        &mut decision,
+                        "vpn",
+                        (!state.active_strategy.is_empty())
+                            .then(|| state.active_strategy.clone()),
+                        Some(profile),
+                        now,
+                        "VPN domain route restored".into(),
+                    );
+                    self.record_auto_fix_decisions(
+                        vec![decision.clone()],
+                        vec![(
+                            format!("Auto-fix restored VPN route for {}", decision.domain),
+                            true,
+                        )],
+                    )?;
+                    return Ok(auto_fix_outcome(&decision, "fixed", ""));
+                }
+                decision = mark_auto_fix_vpn_disconnected(decision, now);
+                if let Some(error) = phase.error {
+                    decision.reason = error;
+                }
+                self.record_auto_fix_decisions(
+                    vec![decision.clone()],
+                    vec![(
+                        format!("Auto-fix VPN retry failed for {}", decision.domain),
+                        false,
+                    )],
+                )?;
+                return Ok(auto_fix_outcome(&decision, "degraded", ""));
+            }
+            decision.next_recheck_at = Some(now.saturating_add(3_600));
+            self.record_auto_fix_decisions(vec![decision.clone()], Vec::new())?;
+            return Ok(auto_fix_outcome(&decision, "degraded", ""));
+        }
+
+        if decision.status == "offered" {
+            if !manual {
+                return Ok(auto_fix_outcome(&decision, "offered", ""));
+            }
+            if state.mode == "off" {
+                return Ok(auto_fix_outcome(
+                    &decision,
+                    "blocked_off",
+                    "Protection is off; fix-now will not enable it",
+                ));
+            }
+            if state.mode == "vpn" {
+                let Some(target) =
+                    auto_fix_target_for_decision(&state, decision.clone(), Some(entry))
+                else {
+                    return Ok(auto_fix_outcome(&decision, "pinned", ""));
+                };
+                let profile =
+                    self.auto_fix_profile_id(&state, decision.profile_id.as_deref());
+                let Some(profile) = profile else {
+                    decision.status = "needs_profile".to_string();
+                    decision.cooldown_until =
+                        Some(now.saturating_add(AUTO_FIX_COOLDOWN_SECS));
+                    decision.next_recheck_at = decision.cooldown_until;
+                    decision.reason =
+                        "Choose a suitable sing-box VPN profile for combined mode".into();
+                    self.record_auto_fix_decisions(
+                        vec![decision.clone()],
+                        vec![(
+                            format!("Fix-now needs a VPN profile for {}", decision.domain),
+                            false,
+                        )],
+                    )?;
+                    return Ok(auto_fix_outcome(&decision, "needs_profile", ""));
+                };
+                let phase = self
+                    .apply_and_verify_auto_fix_route(
+                        std::slice::from_ref(&target),
+                        AutoFixDesiredRoute::Vpn,
+                        Some(&profile),
+                    )
+                    .await;
+                if phase.verified.contains(&target.watch_id) {
+                    mark_auto_fix_fixed(
+                        &mut decision,
+                        "vpn",
+                        None,
+                        Some(profile),
+                        now,
+                        "Combined mode accepted; domain routed via VPN".into(),
+                    );
+                    self.record_auto_fix_decisions(
+                        vec![decision.clone()],
+                        vec![(
+                            format!("Fix-now accepted combined mode for {}", decision.domain),
+                            true,
+                        )],
+                    )?;
+                    return Ok(auto_fix_outcome(&decision, "fixed", ""));
+                }
+                if phase.pinned.contains(&target.watch_id) {
+                    decision.status = "cooldown".to_string();
+                    decision.manual_pin = true;
+                    decision.reason = "Manual domain rule preserved".to_string();
+                    decision.cooldown_until =
+                        Some(now.saturating_add(AUTO_FIX_COOLDOWN_SECS));
+                    decision.next_recheck_at = decision.cooldown_until;
+                    self.record_auto_fix_decisions(
+                        vec![decision.clone()],
+                        vec![(
+                            format!("Fix-now preserved manual rule for {}", decision.domain),
+                            true,
+                        )],
+                    )?;
+                    return Ok(auto_fix_outcome(&decision, "cooldown", ""));
+                }
+                decision.profile_id = Some(profile);
+                mark_auto_fix_cooldown(
+                    &mut decision,
+                    Some("vpn".to_string()),
+                    now,
+                    phase.error.unwrap_or_else(|| {
+                        "Combined mode switch could not reach the site".into()
+                    }),
+                );
+                self.record_auto_fix_decisions(
+                    vec![decision.clone()],
+                    vec![(
+                        format!("Fix-now combined switch failed for {}", decision.domain),
+                        false,
+                    )],
+                )?;
+                return Ok(auto_fix_outcome(&decision, "cooldown", ""));
+            }
+            decision.status = "broken".to_string();
+            decision.consecutive_failures = decision.consecutive_failures.max(2);
+            decision.manual_pin = false;
+            decision.cooldown_until = None;
+        }
+        if matches!(decision.status.as_str(), "cooldown" | "needs_profile") {
+            decision.status = "broken".to_string();
+            decision.consecutive_failures = decision.consecutive_failures.max(2);
+            decision.cooldown_until = None;
+        }
+        if manual && decision.status != "broken" && decision.status != "fixed" {
+            decision.status = "broken".to_string();
+            decision.consecutive_failures = decision.consecutive_failures.max(2);
+            decision.manual_pin = false;
+            decision.cooldown_until = None;
+        }
+        if !(decision.status == "broken"
+            || (decision.status == "degraded"
+                && decision.consecutive_failures >= 2))
+        {
+            let status = decision.status.clone();
+            return Ok(auto_fix_outcome(&decision, &status, ""));
+        }
+
+        if state.mode == "vpn" {
+            if manual {
+                if let Some(target) =
+                    auto_fix_target_for_decision(&state, decision.clone(), Some(entry))
+                {
+                    let probed = probe::probe_services_parallel(
+                        std::slice::from_ref(&target.item),
+                        None,
+                    )
+                    .await;
+                    if probed
+                        .get(&target.item.id)
+                        .is_some_and(|results| site_results_reachable(results))
+                    {
+                        mark_auto_fix_fixed(
+                            &mut decision,
+                            "vpn",
+                            None,
+                            state.active_profile.clone(),
+                            now,
+                            "Site is reachable via VPN".into(),
+                        );
+                        self.record_auto_fix_decisions(
+                            vec![decision.clone()],
+                            vec![(
+                                format!("Fix-now verified {} via VPN", decision.domain),
+                                true,
+                            )],
+                        )?;
+                        return Ok(auto_fix_outcome(&decision, "fixed", ""));
+                    }
+                }
+            }
+            let targets = collect_auto_fix_targets(&state, entry, &decision);
+            let mut decisions = Vec::new();
+            let mut histories = Vec::new();
+            for target in targets {
+                let mut offered = target.decision;
+                offered.status = "offered".to_string();
+                offered.route = Some("vpn".to_string());
+                offered.source = "auto_fix".to_string();
+                offered.reason =
+                    "Combined mode offer: Zapret default with this domain via VPN"
+                        .to_string();
+                offered.decided_at = Some(now);
+                offered.last_checked_at = Some(now);
+                offered.next_recheck_at =
+                    Some(now.saturating_add(AUTO_FIX_RECHECK_SECS));
+                offered.cooldown_until = None;
+                histories.push((
+                    format!("Auto-fix offered combined mode for {}", offered.domain),
+                    true,
+                ));
+                decisions.push(offered);
+            }
+            if decisions.is_empty() {
+                decision.status = "offered".to_string();
+                decision.route = Some("vpn".to_string());
+                decision.reason =
+                    "Combined mode offer: Zapret default with this domain via VPN"
+                        .to_string();
+                decision.next_recheck_at =
+                    Some(now.saturating_add(AUTO_FIX_RECHECK_SECS));
+                decisions.push(decision.clone());
+            }
+            let final_decision = decisions
+                .iter()
+                .find(|item| item.watch_id == decision.watch_id)
+                .cloned()
+                .unwrap_or_else(|| decision.clone());
+            self.record_auto_fix_decisions(decisions, histories)?;
+            return Ok(auto_fix_outcome(&final_decision, "offered", ""));
+        }
+        if state.mode == "off" {
+            return Ok(auto_fix_outcome(
+                &decision,
+                "blocked_off",
+                "Protection is off; auto-fix will not enable it",
+            ));
+        }
+        if !matches!(state.mode.as_str(), "zapret" | "combined") {
+            return Ok(auto_fix_outcome(&decision, "blocked", ""));
+        }
+
+        let targets = collect_auto_fix_targets(&state, entry, &decision);
+        if targets.is_empty() {
+            return Ok(auto_fix_outcome(&decision, "pinned", ""));
+        }
+        let target_item_ids: HashSet<String> =
+            targets.iter().map(|target| target.item.id.clone()).collect();
+        let monitored_set: HashSet<&String> =
+            state.monitored_services.iter().collect();
+        let monitored: Vec<ServiceCatalogItem> = state
+            .catalog
+            .iter()
+            .filter(|item| {
+                (monitored_set.is_empty() || monitored_set.contains(&item.id))
+                    && !target_item_ids.contains(&item.id)
+            })
+            .cloned()
+            .collect();
+        let mut probe_items: Vec<ServiceCatalogItem> = Vec::new();
+        let mut seen_items = HashSet::new();
+        for item in targets
+            .iter()
+            .map(|target| target.item.clone())
+            .chain(monitored.iter().cloned())
+        {
+            if seen_items.insert(item.id.clone()) {
+                probe_items.push(item);
+            }
+        }
+        let baseline = self.probe_while_locked(&probe_items).await?;
+
+        let mut decisions: HashMap<String, SiteFixDecision> = targets
+            .iter()
+            .map(|target| (target.watch_id.clone(), target.decision.clone()))
+            .collect();
+        let mut histories: Vec<(String, bool)> = Vec::new();
+        let mut fixed_zapret: Vec<AutoFixTarget> = Vec::new();
+        let mut unresolved: Vec<AutoFixTarget> = Vec::new();
+        for target in &targets {
+            if baseline
+                .get(&target.item.id)
+                .is_some_and(|results| site_results_reachable(results))
+            {
+                fixed_zapret.push(target.clone());
+            } else {
+                unresolved.push(target.clone());
+            }
+        }
+
+        let mut trial_strategy: Option<String> =
+            (!state.active_strategy.is_empty()).then(|| state.active_strategy.clone());
+        let mut aborted = false;
+        let mut cancelled = false;
+        let has_strategies = state
+            .strategies
+            .iter()
+            .any(|strategy| strategy.engine == state.zapret_engine);
+        if !unresolved.is_empty()
+            && state.zapret_active
+            && !state.active_strategy.is_empty()
+            && has_strategies
+        {
+            match self
+                .run_auto_fix_strategy_trial(&unresolved, &monitored, &baseline)
+                .await
+            {
+                Ok(outcome) => {
+                    aborted = outcome.aborted_control_down;
+                    trial_strategy = outcome
+                        .kept_strategy
+                        .clone()
+                        .or_else(|| outcome.restored_strategy.clone())
+                        .or(trial_strategy);
+                    if !aborted {
+                        let fixed_ids: HashSet<String> =
+                            outcome.fixed_targets.into_iter().collect();
+                        let mut still_unresolved = Vec::new();
+                        for target in unresolved {
+                            if fixed_ids.contains(&target.item.id) {
+                                fixed_zapret.push(target);
+                            } else {
+                                still_unresolved.push(target);
+                            }
+                        }
+                        unresolved = still_unresolved;
+                    }
+                }
+                Err(err) => {
+                    cancelled = matches!(err, ZhubError::Cancelled);
+                    histories.push((
+                        format!("Auto-fix strategy trial failed: {err}"),
+                        false,
+                    ));
+                }
+            }
+        } else if !unresolved.is_empty() {
+            histories.push((
+                "Auto-fix skipped strategy trial: Zapret strategy unavailable".into(),
+                false,
+            ));
+        }
+
+        if !fixed_zapret.is_empty() {
+            let current = self.get_state();
+            let manual_routes: HashMap<String, String> = current
+                .domain_rules
+                .iter()
+                .filter(|rule| rule.source != "auto_fix")
+                .map(|rule| (rule.domain_suffix.clone(), rule.route.clone()))
+                .collect();
+            let profile = self.auto_fix_profile_id(&current, None);
+            let phase = self
+                .apply_and_verify_auto_fix_route(
+                    &fixed_zapret,
+                    AutoFixDesiredRoute::Zapret,
+                    profile.as_deref(),
+                )
+                .await;
+            for target in fixed_zapret {
+                let target_decision = decisions
+                    .get_mut(&target.watch_id)
+                    .expect("target decision");
+                if phase.verified.contains(&target.watch_id) {
+                    mark_auto_fix_fixed(
+                        target_decision,
+                        "zapret",
+                        trial_strategy.clone(),
+                        if current.mode == "combined" {
+                            profile.clone()
+                        } else {
+                            None
+                        },
+                        now,
+                        "Fixed via Zapret strategy".into(),
+                    );
+                    histories.push((
+                        format!("Auto-fix fixed {} via Zapret", target.domain),
+                        true,
+                    ));
+                } else if phase.pinned.contains(&target.watch_id) {
+                    target_decision.status = "cooldown".to_string();
+                    target_decision.manual_pin = true;
+                    target_decision.route =
+                        manual_routes.get(&target.domain).cloned();
+                    target_decision.reason =
+                        "Manual domain rule preserved".to_string();
+                    target_decision.cooldown_until =
+                        Some(now.saturating_add(AUTO_FIX_COOLDOWN_SECS));
+                    target_decision.next_recheck_at = target_decision.cooldown_until;
+                    histories.push((
+                        format!("Auto-fix preserved manual rule for {}", target.domain),
+                        true,
+                    ));
+                } else {
+                    target_decision.reason = phase.error.clone().unwrap_or_else(|| {
+                        "Zapret route verification failed".to_string()
+                    });
+                    unresolved.push(target);
+                }
+            }
+        }
+
+        if aborted || cancelled {
+            for target in &unresolved {
+                let target_decision = decisions
+                    .get_mut(&target.watch_id)
+                    .expect("target decision");
+                if aborted {
+                    target_decision.status = "network_down".to_string();
+                    target_decision.reason =
+                        "Control probe failed; network appears down".to_string();
+                    target_decision.last_checked_at = Some(now);
+                    target_decision.next_recheck_at = Some(now.saturating_add(60));
+                    target_decision.cooldown_until = None;
+                } else {
+                    let route = target_decision.route.clone();
+                    mark_auto_fix_cooldown(
+                        target_decision,
+                        route,
+                        now,
+                        "Auto-fix strategy trial cancelled".into(),
+                    );
+                }
+            }
+        } else if !unresolved.is_empty() {
+            let current = self.get_state();
+            let manual_routes: HashMap<String, String> = current
+                .domain_rules
+                .iter()
+                .filter(|rule| rule.source != "auto_fix")
+                .map(|rule| (rule.domain_suffix.clone(), rule.route.clone()))
+                .collect();
+            if current.mode == "combined"
+                && current.combined_default_route == "vpn"
+            {
+                let profile = self.auto_fix_profile_id(&current, None);
+                let phase = self
+                    .apply_and_verify_auto_fix_route(
+                        &unresolved,
+                        AutoFixDesiredRoute::Default,
+                        profile.as_deref(),
+                    )
+                    .await;
+                for target in &unresolved {
+                    let target_decision = decisions
+                        .get_mut(&target.watch_id)
+                        .expect("target decision");
+                    if phase.verified.contains(&target.watch_id) {
+                        mark_auto_fix_fixed(
+                            target_decision,
+                            "vpn",
+                            trial_strategy.clone(),
+                            profile.clone(),
+                            now,
+                            "Fixed via VPN default route".into(),
+                        );
+                        histories.push((
+                            format!("Auto-fix fixed {} via VPN", target.domain),
+                            true,
+                        ));
+                    } else if phase.pinned.contains(&target.watch_id) {
+                        target_decision.status = "cooldown".to_string();
+                        target_decision.manual_pin = true;
+                        target_decision.route =
+                            manual_routes.get(&target.domain).cloned();
+                        target_decision.reason =
+                            "Manual domain rule preserved".to_string();
+                        target_decision.cooldown_until =
+                            Some(now.saturating_add(AUTO_FIX_COOLDOWN_SECS));
+                        target_decision.next_recheck_at =
+                            target_decision.cooldown_until;
+                    } else {
+                        target_decision.retry_count =
+                            target_decision.retry_count.saturating_add(1).min(10);
+                        mark_auto_fix_cooldown(
+                            target_decision,
+                            Some("vpn".to_string()),
+                            now,
+                            phase.error.clone().unwrap_or_else(|| {
+                                "Zapret and VPN routes could not reach the site".into()
+                            }),
+                        );
+                        histories.push((
+                            format!(
+                                "Auto-fix could not fix {} via Zapret or VPN",
+                                target.domain
+                            ),
+                            false,
+                        ));
+                    }
+                }
+            } else {
+                let profile = self.auto_fix_profile_id(&current, None);
+                if let Some(profile) = profile {
+                    let phase = self
+                        .apply_and_verify_auto_fix_route(
+                            &unresolved,
+                            AutoFixDesiredRoute::Vpn,
+                            Some(&profile),
+                        )
+                        .await;
+                    for target in &unresolved {
+                        let target_decision = decisions
+                            .get_mut(&target.watch_id)
+                            .expect("target decision");
+                        if phase.verified.contains(&target.watch_id) {
+                            mark_auto_fix_fixed(
+                                target_decision,
+                                "vpn",
+                                trial_strategy.clone(),
+                                Some(profile.clone()),
+                                now,
+                                "Fixed via VPN domain rule".into(),
+                            );
+                            histories.push((
+                                format!(
+                                    "Auto-fix fixed {} via VPN domain rule",
+                                    target.domain
+                                ),
+                                true,
+                            ));
+                        } else if phase.pinned.contains(&target.watch_id) {
+                            target_decision.status = "cooldown".to_string();
+                            target_decision.manual_pin = true;
+                            target_decision.route =
+                                manual_routes.get(&target.domain).cloned();
+                            target_decision.reason =
+                                "Manual domain rule preserved".to_string();
+                            target_decision.cooldown_until =
+                                Some(now.saturating_add(AUTO_FIX_COOLDOWN_SECS));
+                            target_decision.next_recheck_at =
+                                target_decision.cooldown_until;
+                        } else {
+                            target_decision.profile_id = Some(profile.clone());
+                            target_decision.retry_count =
+                                target_decision.retry_count.saturating_add(1).min(10);
+                            mark_auto_fix_cooldown(
+                                target_decision,
+                                Some("vpn".to_string()),
+                                now,
+                                phase.error.clone().unwrap_or_else(|| {
+                                    "VPN domain route could not reach the site".into()
+                                }),
+                            );
+                            histories.push((
+                                format!(
+                                    "Auto-fix VPN fallback failed for {}",
+                                    target.domain
+                                ),
+                                false,
+                            ));
+                        }
+                    }
+                } else {
+                    for target in &unresolved {
+                        let target_decision = decisions
+                            .get_mut(&target.watch_id)
+                            .expect("target decision");
+                        target_decision.status = "needs_profile".to_string();
+                        target_decision.route = Some("vpn".to_string());
+                        target_decision.source = "auto_fix".to_string();
+                        target_decision.reason =
+                            "Choose a suitable sing-box VPN profile for auto-fix"
+                                .to_string();
+                        target_decision.decided_at = Some(now);
+                        target_decision.last_checked_at = Some(now);
+                        target_decision.cooldown_until =
+                            Some(now.saturating_add(AUTO_FIX_COOLDOWN_SECS));
+                        target_decision.next_recheck_at =
+                            target_decision.cooldown_until;
+                        histories.push((
+                            format!(
+                                "Auto-fix needs a VPN profile for {}",
+                                target.domain
+                            ),
+                            false,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let final_decision = decisions
+            .get(&decision.watch_id)
+            .cloned()
+            .unwrap_or_else(|| decision.clone());
+        self.record_auto_fix_decisions(
+            decisions.into_values().collect(),
+            histories,
+        )?;
+        let status = if aborted
+            && unresolved
+                .iter()
+                .any(|target| target.watch_id == final_decision.watch_id)
+        {
+            "network_down"
+        } else if cancelled
+            && unresolved
+                .iter()
+                .any(|target| target.watch_id == final_decision.watch_id)
+        {
+            "cancelled"
+        } else {
+            final_decision.status.as_str()
+        };
+        Ok(auto_fix_outcome(&final_decision, status, ""))
+    }
+
+    pub async fn rollback_site_fix(
+        &self,
+        watch_id: &str,
+    ) -> ZhubResult<AppState> {
+        let _op = self.op_lock.lock().await;
+        let now = now_unix_secs();
+        let state = self.get_state();
+        let mut decision = state
+            .site_fix_decisions
+            .iter()
+            .find(|decision| decision.watch_id == watch_id)
+            .cloned()
+            .ok_or_else(|| {
+                ZhubError::validation("watch_id", "unknown site-fix decision")
+            })?;
+        let domain = decision.domain.clone();
+        let had_auto_rule = state.domain_rules.iter().any(|rule| {
+            rule.domain_suffix == domain && rule.source == "auto_fix"
+        });
+        let rules: Vec<DomainRouteRule> = state
+            .domain_rules
+            .iter()
+            .filter(|rule| {
+                !(rule.domain_suffix == domain && rule.source == "auto_fix")
+            })
+            .cloned()
+            .collect();
+        decision.status = "cooldown".to_string();
+        decision.manual_pin = true;
+        decision.route = None;
+        decision.reason = "Auto-fix rolled back by user".to_string();
+        decision.decided_at = Some(now);
+        decision.last_checked_at = Some(now);
+        decision.cooldown_until = Some(now.saturating_add(AUTO_FIX_COOLDOWN_SECS));
+        decision.next_recheck_at = decision.cooldown_until;
+        decision.retry_count = 0;
+        let decision_for_state = decision.clone();
+        let mut snapshot = self.mutate_and_persist(|st| {
+            st.domain_rules = rules;
+            if let Some(existing) = st
+                .site_fix_decisions
+                .iter_mut()
+                .find(|existing| existing.watch_id == decision_for_state.watch_id)
+            {
+                *existing = decision_for_state;
+            } else {
+                st.site_fix_decisions.push(decision_for_state);
+            }
+            if st.mode != "off" && had_auto_rule {
+                st.combined_pending = true;
+            }
+            push_history(
+                st,
+                "auto_fix",
+                format!("Auto-fix rolled back for {domain}"),
+                true,
+            );
+        })?;
+        if had_auto_rule {
+            let switch_res = match state.mode.as_str() {
+                "combined" => {
+                    self.switch_unlocked(
+                        "combined",
+                        state
+                            .active_profile
+                            .as_deref()
+                            .or(state.combined_profile.as_deref()),
+                    )
+                    .await
+                }
+                "zapret" if self.scan_proxy().is_some() => {
+                    self.switch_unlocked("zapret", None).await
+                }
+                _ => Ok(snapshot.clone()),
+            };
+            match switch_res {
+                Ok(next) => snapshot = next,
+                Err(err) => {
+                    let _ = self.mutate_and_persist(|st| {
+                        push_history(
+                            st,
+                            "auto_fix",
+                            format!(
+                                "Auto-fix rollback could not restart routing for {domain}: {err}"
+                            ),
+                            false,
+                        );
+                    });
+                    return Err(err);
+                }
+            }
+        }
+        Ok(snapshot)
+    }
+
+
+    fn auto_fix_entry_for_watch_id(state: &AppState, watch_id: &str) -> Option<WatchEntry> {
+        if let Some(entry) = state.watchlist.iter().find(|entry| entry.id == watch_id) {
+            return Some(entry.clone());
+        }
+        let decision = state
+            .site_fix_decisions
+            .iter()
+            .find(|decision| decision.watch_id == watch_id)?;
+        if let Some(catalog_id) = decision.watch_id.strip_prefix("catalog:") {
+            if let Some(item) = state.catalog.iter().find(|item| item.id == catalog_id) {
+                return Some(WatchEntry {
+                    id: decision.watch_id.clone(),
+                    label: item.name.clone(),
+                    url: item.checks.first().cloned().unwrap_or_else(|| {
+                        format!("https://{}/", decision.domain)
+                    }),
+                    catalog_id: Some(catalog_id.to_string()),
+                    pinned_route: None,
+                    excluded: false,
+                });
+            }
+        }
+        Some(WatchEntry {
+            id: decision.watch_id.clone(),
+            label: decision.domain.clone(),
+            url: format!("https://{}/", decision.domain),
+            catalog_id: None,
+            pinned_route: None,
+            excluded: false,
+        })
+    }
+
+    pub async fn fix_site_now(&self, watch_id: &str) -> ZhubResult<AppState> {
+        let _op = self.op_lock.lock().await;
+        let state = self.get_state();
+        let entry = Self::auto_fix_entry_for_watch_id(&state, watch_id).ok_or_else(|| {
+            ZhubError::validation("watch_id", "unknown watchlist entry")
+        })?;
+        let _outcome = self.auto_fix_site_unlocked(&entry, true).await?;
+        Ok(self.get_state())
+    }
+
+    // Publish one state change only after the config and derived Zapret list are saved.
+    fn commit_watchlist(&self, remove: &[String], change: impl FnOnce(&mut AppState)) -> ZhubResult<AppState> {
+        let _save = self.save_lock.lock().expect("save lock");
+        let mut state = self.state.write().expect("state lock");
+        let mut next = state.clone();
+        change(&mut next);
+        next.custom_domains.retain(|d| !remove.contains(d));
+        normalize_site_state(&mut next);
+        next.revision = next.revision.saturating_add(1);
+        let bytes = serde_json::to_vec_pretty(&PersistedState::from_app_state(&next))?;
+        let changed = next.custom_domains != state.custom_domains;
+        let write_list = |domains: &[String]| platform::atomic_write_bytes(
+            &self.paths.lists_dir.join("zapret-hosts-user.txt"),
+            platform::format_hostlist(domains).as_bytes(), false,
+        );
+        if changed {
+            write_list(&next.custom_domains)?;
+        }
+        if let Err(err) = platform::atomic_write_bytes(&self.paths.state_file, &bytes, true) {
+            if changed { write_list(&state.custom_domains)?; }
+            return Err(err);
+        }
+        *state = next.clone();
+        drop(state);
+        let _ = self.events.send(AppEvent::StateChanged(next.clone()));
+        Ok(next)
+    }
+
+    pub async fn save_watchlist(&self, entries: Vec<WatchEntry>) -> ZhubResult<AppState> {
+        self.save_watchlist_and_remove(entries, Vec::new()).await
+    }
+
+    pub async fn save_watchlist_and_remove(
+        &self, entries: Vec<WatchEntry>, remove_domains: Vec<String>,
+    ) -> ZhubResult<AppState> {
+        let _op = self.op_lock.lock().await;
+        let state = self.get_state();
+        let normalized = normalize_watchlist(entries, &state.catalog)?;
+        let entry_domains: HashMap<String, String> = normalized
+            .iter()
+            .map(|entry| {
+                (
+                    entry.id.clone(),
+                    watch_entry_domain(entry, &state.catalog),
+                )
+            })
+            .collect();
+        let pinned_or_excluded_domains: HashSet<String> = normalized
+            .iter()
+            .filter(|entry| entry.excluded || entry.pinned_route.is_some())
+            .map(|entry| watch_entry_domain(entry, &state.catalog))
+            .collect();
+        let mut decisions: Vec<SiteFixDecision> = state
+            .site_fix_decisions
+            .iter()
+            .filter(|decision| {
+                entry_domains
+                        .get(&decision.watch_id)
+                        .is_some_and(|domain| domain == &decision.domain)
+            })
+            .cloned()
+            .collect();
+        for decision in &mut decisions {
+            if pinned_or_excluded_domains.contains(&decision.domain)
+                && matches!(
+                    decision.status.as_str(),
+                    "fixed" | "offered" | "degraded"
+                )
+            {
+                decision.status = "cooldown".to_string();
+                decision.reason =
+                    "Manual watchlist pin or exclusion wins over auto-fix".to_string();
+                decision.cooldown_until = None;
+                decision.next_recheck_at = None;
+            }
+        }
+        let decision_domains: HashSet<String> =
+            decisions.iter().map(|decision| decision.domain.clone()).collect();
+        let mut rules: Vec<DomainRouteRule> = state
+            .domain_rules
+            .iter()
+            .filter(|rule| {
+                if rule.source == "watchlist_pin" {
+                    return false;
+                }
+                if rule.source == "auto_fix" {
+                    return decision_domains.contains(&rule.domain_suffix)
+                        && !pinned_or_excluded_domains.contains(&rule.domain_suffix);
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        for entry in &normalized {
+            if entry.excluded {
+                continue;
+            }
+            if let Some(route) = &entry.pinned_route {
+                let domain = watch_entry_domain(entry, &state.catalog);
+                if let Some(existing) =
+                    rules.iter().find(|rule| rule.domain_suffix == domain)
+                {
+                    if existing.route == *route {
+                        continue;
+                    }
+                    return Err(ZhubError::validation(
+                        "pinned_route",
+                        format!(
+                            "manual domain rule for {domain} already routes via {}",
+                            existing.route
+                        ),
+                    ));
+                }
+                rules.push(DomainRouteRule {
+                    domain_suffix: domain,
+                    route: route.clone(),
+                    source: "watchlist_pin".to_string(),
+                });
+            }
+        }
+        let rules = crate::combined::validate_domain_rules(rules)?;
+        let needs_combined = normalized.iter().any(|entry| {
+            !entry.excluded
+                && matches!(
+                    (state.mode.as_str(), entry.pinned_route.as_deref()),
+                    ("zapret", Some("vpn")) | ("vpn", Some("zapret" | "direct"))
+                )
+        });
+        let profile = self.auto_fix_profile_id(&state, None);
+        let rules_changed = rules != state.domain_rules;
+        if remove_domains.is_empty() && normalized == state.watchlist
+            && !rules_changed
+            && decisions == state.site_fix_decisions
+            && !needs_combined
+        {
+            return Ok(state);
+        }
+        let normalized_for_state = normalized.clone();
+        let rules_for_state = rules.clone();
+        let decisions_for_state = decisions.clone();
+        let mut snapshot = self.commit_watchlist(&remove_domains, |st| {
+            st.watchlist = normalized_for_state;
+            st.domain_rules = rules_for_state;
+            st.site_fix_decisions = decisions_for_state;
+            if rules_changed && st.mode != "off" {
+                st.combined_pending = true;
+            }
+            push_history(
+                st,
+                "watchlist",
+                format!("Saved {} watchlist entries", normalized.len()),
+                true,
+            );
+        })?;
+        if (!rules_changed && !needs_combined) || state.mode == "off" {
+            return Ok(snapshot);
+        }
+        let switch_res = match state.mode.as_str() {
+            "combined" => {
+                self.switch_unlocked(
+                    "combined",
+                    state
+                        .active_profile
+                        .as_deref()
+                        .or(state.combined_profile.as_deref()),
+                )
+                .await
+            }
+            "zapret" if needs_combined && profile.is_some() => {
+                self.switch_unlocked("combined", profile.as_deref()).await
+            }
+            "zapret" if needs_combined => Ok(snapshot.clone()),
+            "zapret" if state.zapret_active || self.scan_proxy().is_some() => {
+                self.switch_unlocked("zapret", None).await
+            }
+            "vpn" if needs_combined && profile.is_some() => {
+                self.switch_unlocked("combined", profile.as_deref()).await
+            }
+            "vpn" if needs_combined => Ok(snapshot.clone()),
+            _ => Ok(snapshot.clone()),
+        };
+        match switch_res {
+            Ok(next) => {
+                snapshot = next;
+                Ok(snapshot)
+            }
+            Err(err) => {
+                let _ = self.mutate_and_persist(|st| {
+                    push_history(
+                        st,
+                        "watchlist",
+                        format!("Watchlist routing restart failed: {err}"),
+                        false,
+                    );
+                });
+                Err(err)
+            }
+        }
     }
 
     pub async fn run_failover(
@@ -1584,10 +4689,7 @@ impl AppManager {
                 let (cfg, _) = zapret_config::parse_config(&prepared)?;
                 zapret_config::validate_config(&cfg)?;
 
-                let rendered = zapret_config::render_linux_config(
-                    &cfg,
-                    &self.paths.zapret_dir.to_string_lossy(),
-                )?;
+                let rendered = render_strategy_config(&cfg, &self.paths)?;
                 platform::atomic_write_bytes(
                     &self.current_config_path(),
                     rendered.as_bytes(),
@@ -1605,7 +4707,7 @@ impl AppManager {
                     }
                     let mut guard = self.winws_guard.lock().await;
                     platform::stop_zapret_process(&mut guard, &self.paths)?;
-                    *guard = platform::start_zapret_scoped(&self.paths, &cfg, self.capture_scope().as_ref())?;
+                    *guard = platform::start_zapret_scoped(&self.paths, &cfg, self.capture_scope().as_ref(), Some((&target_id, &game_settings)))?;
                 }
                 Ok(())
             }
@@ -1971,16 +5073,13 @@ impl AppManager {
             }
         } else {
             let (cfg, _) = zapret_config::parse_config(&prev_raw)?;
-            let rendered = zapret_config::render_linux_config(
-                &cfg,
-                &self.paths.zapret_dir.to_string_lossy(),
-            )?;
+            let rendered = render_strategy_config(&cfg, &self.paths)?;
             platform::atomic_write_bytes(&self.current_config_path(), rendered.as_bytes(), false)?;
 
             if should_restart {
                 let mut guard = self.winws_guard.lock().await;
                 platform::stop_zapret_process(&mut guard, &self.paths)?;
-                *guard = platform::start_zapret_scoped(&self.paths, &cfg, self.capture_scope().as_ref())?;
+                *guard = platform::start_zapret_scoped(&self.paths, &cfg, self.capture_scope().as_ref(), Some((&prev_id, &game_settings)))?;
             }
         }
 
@@ -2052,18 +5151,18 @@ impl AppManager {
         }
 
         let (config, raw_warning) = zapret_config::parse_config(&raw)?;
-        let linux_preview = zapret_config::render_linux_config(
-            &config,
-            &self.paths.zapret_dir.to_string_lossy(),
-        )
-        .unwrap_or_default();
-        let winws_preview = zapret_config::preview_winws_command(
-            &config,
-            &self.paths.zapret_dir,
-            &self.paths.lists_dir,
-            &self.paths.fake_dir,
-        )
-        .unwrap_or_default();
+        let linux_preview = render_strategy_config(&config, &self.paths).unwrap_or_default();
+        let active_id = strategy_id.clone().unwrap_or_else(|| self.get_state().active_strategy);
+        let builtin = if cfg!(windows) {
+            catalog::classic_args(&active_id, &config, &self.paths, &game_settings)?
+        } else { None };
+        let winws_preview = if let Some(args) = builtin {
+            zapret_config::format_winws_command(&args)
+        } else {
+            zapret_config::preview_winws_command(
+                &config, &self.paths.zapret_dir, &self.paths.lists_dir, &self.paths.fake_dir,
+            ).unwrap_or_default()
+        };
 
         Ok(ZapretConfigPayload {
             config,
@@ -2080,10 +5179,7 @@ impl AppManager {
         zapret_config::validate_config(&req.config)?;
         let _op = self.op_lock.lock().await;
 
-        let rendered = zapret_config::render_linux_config(
-            &req.config,
-            &self.paths.zapret_dir.to_string_lossy(),
-        )?;
+        let rendered = render_strategy_config(&req.config, &self.paths)?;
         platform::write_hostlists(&self.paths, &req.custom_domains, &req.exclude_domains)?;
         platform::atomic_write_bytes(&self.current_config_path(), rendered.as_bytes(), false)?;
 
@@ -2091,7 +5187,11 @@ impl AppManager {
         if should_restart {
             let mut guard = self.winws_guard.lock().await;
             platform::stop_zapret_process(&mut guard, &self.paths)?;
-            *guard = platform::start_zapret_scoped(&self.paths, &req.config, self.capture_scope().as_ref())?;
+            *guard = {
+                let st = self.get_state();
+                platform::start_zapret_scoped(&self.paths, &req.config, self.capture_scope().as_ref(),
+                    Some((&st.active_strategy, &st.game_settings)))?
+            };
         }
 
         let custom_domains = dedup_strings(req.custom_domains);
@@ -2117,10 +5217,7 @@ impl AppManager {
         }
         zapret_config::validate_config(&config)?;
 
-        let rendered = zapret_config::render_linux_config(
-            &config,
-            &self.paths.zapret_dir.to_string_lossy(),
-        )?;
+        let rendered = render_strategy_config(&config, &self.paths)?;
         let target = self
             .paths
             .custom_strategies_dir
@@ -2368,8 +5465,33 @@ impl AppManager {
     }
 
     pub async fn diagnose_installation(&self) -> ZhubResult<DiagnosticReport> {
-        let engine = self.state.read().expect("state lock").zapret_engine.clone();
-        Ok(platform::diagnose_installation_for_engine(&self.paths, &engine).await)
+        let (engine, autostart, report) = {
+            let st = self.state.read().expect("state lock");
+            (
+                st.zapret_engine.clone(),
+                st.autostart,
+                st.autostart_report.clone(),
+            )
+        };
+        let mut diagnostic =
+            platform::diagnose_installation_for_engine(&self.paths, &engine).await;
+        let ok = !autostart
+            || (report.xdg_entry
+                && (report.session_entry.is_some()
+                    || matches!(report.environment.as_str(), "xdg" | "windows")));
+        diagnostic.items.retain(|item| item.id != "autostart");
+        diagnostic.items.push(DiagnosticItem {
+            id: "autostart".to_string(),
+            label: "Autostart".to_string(),
+            ok,
+            detail: match &report.session_entry {
+                Some(path) => format!("{} ({})", report.detail, path),
+                None => report.detail.clone(),
+            },
+            severity: if ok { "info".to_string() } else { "warning".to_string() },
+        });
+        diagnostic.ok = diagnostic.ok && ok;
+        Ok(diagnostic)
     }
 
     async fn restart_zapret_if_active(&self) -> ZhubResult<()> {
@@ -2996,6 +6118,7 @@ impl AppManager {
 
         let host = settings.host.clone();
         let port = settings.port;
+        self.refresh_tele2drive_status(&settings);
         self.mutate_and_persist(|st| {
             st.tg_proxy.settings = settings;
             push_history(
@@ -3048,15 +6171,28 @@ impl AppManager {
         if let Some(domains) = patch.custom_cf_domains {
             next.custom_cf_domains = tg_proxy::validate_custom_cf_domains(domains);
         }
+        if let Some(tele2drive_bridge) = patch.tele2drive_bridge {
+            next.tele2drive_bridge = tele2drive_bridge;
+        }
 
         if next.enabled {
-            self.tg_proxy.start(&next).await?;
+            let was_running = self.tg_proxy.is_running();
+            if let Err(err) = self.tg_proxy.start(&next).await {
+                // A wildcard-to-loopback change on the same port may require
+                // releasing the old socket first. Restore it if that failed.
+                if was_running && !self.tg_proxy.is_running() {
+                    let previous = self.get_state().tg_proxy.settings;
+                    self.tg_proxy.start(&previous).await?;
+                }
+                return Err(err);
+            }
         } else {
             self.tg_proxy.stop().await;
         }
 
         let host = next.host.clone();
         let port = next.port;
+        self.refresh_tele2drive_status(&next);
         self.mutate_and_persist(|st| {
             st.tg_proxy.settings = next;
             push_history(
@@ -3083,6 +6219,7 @@ impl AppManager {
             self.tg_proxy.start(&next).await?;
         }
 
+        self.refresh_tele2drive_status(&next);
         self.mutate_and_persist(|st| {
             st.tg_proxy.settings = next;
             push_history(st, "tg_proxy", "Regenerated TG WS Proxy secret", true);
@@ -3104,6 +6241,370 @@ impl AppManager {
         Ok(platform::diagnose_network().await)
     }
 
+    pub async fn diagnose_site(&self, raw_url: String) -> ZhubResult<SiteDoctorReport> {
+        let state = self.get_state();
+        let entry = normalize_watch_entry(
+            WatchEntry {
+                id: String::new(),
+                label: String::new(),
+                url: raw_url,
+                catalog_id: None,
+                pinned_route: None,
+                excluded: false,
+            },
+            &state.catalog,
+        )?;
+        let mut domain = watch_entry_domain(&entry, &state.catalog);
+        if domain.is_empty() {
+            domain = url::Url::parse(&entry.url)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(str::to_string))
+                .unwrap_or_default();
+        }
+        let proxy = self.scan_proxy();
+        let service = catalog::site_check_plan(&domain, &entry.url, &state.custom_domains);
+        let known = service.as_ref().map(|s| s.checks.as_slice()).unwrap_or_default();
+        let (resources, probe, control, mut related) = tokio::join!(
+            probe::check_page_resources(&entry.url, known, proxy.as_deref()),
+            probe::probe_url("site_doctor", &entry.url, 6_000, proxy.as_deref()),
+            probe::probe_control_via(proxy.as_deref()),
+            async {
+                match &service {
+                    Some(item) => probe::probe_service(item, proxy.as_deref()).await,
+                    None => Vec::new(),
+                }
+            }
+        );
+        let classification = probe::classify_site_failure(std::slice::from_ref(&probe), &control);
+        let verdict = match classification {
+            SiteFailure::Healthy => "healthy",
+            SiteFailure::Degraded => "degraded",
+            SiteFailure::Broken => "broken",
+            SiteFailure::NetworkDown => "network_down",
+            SiteFailure::Inconclusive => "inconclusive",
+        }
+        .to_string();
+        let failure_stage = if probe.ok && !probe::probe_is_plain_http_error(&probe) {
+            String::new()
+        } else if !probe.failure_stage.trim().is_empty() {
+            probe.failure_stage.clone()
+        } else if probe.status.is_some() {
+            "http".to_string()
+        } else {
+            "unknown".to_string()
+        };
+        let suggested_route = match verdict.as_str() {
+            "healthy" | "network_down" => "none",
+            "inconclusive" => "recheck",
+            _ if state.mode == "vpn" => "combined",
+            _ => "zapret_then_vpn",
+        }
+        .to_string();
+        let suggested_domains = service.as_ref()
+            .map(|item| {
+                item.domains
+                    .iter()
+                    .filter_map(|candidate| normalize_domain_value(candidate))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|domains| !domains.is_empty())
+            .unwrap_or_else(|| vec![domain.clone()]);
+        let stage_item = |id: &str, label: &str, ms: Option<u32>, stage: &str| {
+            let failed = failure_stage == stage;
+            // A proxy or redirect can return HTTP without individual timings.
+            // Plain HTTP never performs a TLS handshake.
+            let applicable = id != "tls" || entry.url.starts_with("https://");
+            let ok = !failed && applicable && match id {
+                "http" => probe.status.is_some() && !probe::probe_is_plain_http_error(&probe),
+                _ => ms.is_some() || probe.ok || probe.status.is_some(),
+            };
+            let detail = if failed {
+                if !probe.error.trim().is_empty() {
+                    probe.error.clone()
+                } else {
+                    probe.detail.clone()
+                }
+            } else if id == "http" {
+                match probe.status {
+                    Some(status) => format!("HTTP {status}"),
+                    None => "No HTTP response".to_string(),
+                }
+            } else if let Some(ms) = ms {
+                format!("{ms} ms")
+            } else if ok {
+                "Timing unavailable".to_string()
+            } else {
+                "Not reached".to_string()
+            };
+            DiagnosticItem {
+                id: id.to_string(),
+                label: label.to_string(),
+                ok,
+                detail,
+                severity: if failed {
+                    "error"
+                } else if ok {
+                    "ok"
+                } else {
+                    "info"
+                }
+                .to_string(),
+            }
+        };
+        let mut items = vec![
+            stage_item("dns", "DNS", probe.dns_ms, "dns"),
+            stage_item("tcp", "TCP", probe.tcp_ms, "tcp"),
+            stage_item("tls", "TLS", probe.tls_ms, "tls"),
+            stage_item("http", "HTTP", probe.ttfb_ms, "http"),
+        ];
+        items.push(DiagnosticItem {
+            id: "control".to_string(),
+            label: "Control".to_string(),
+            ok: control.ok,
+            detail: if control.ok {
+                format!("{} ms", control.ms)
+            } else {
+                control.error.clone()
+            },
+            severity: if control.ok { "ok" } else { "warning" }.to_string(),
+        });
+        let detail = if !probe.detail.trim().is_empty() {
+            probe.detail.clone()
+        } else {
+            probe.error.clone()
+        };
+        related.extend(resources);
+        Ok(SiteDoctorReport {
+            service_name: service.map(|item| item.name),
+            related,
+            url: entry.url,
+            domain,
+            verdict,
+            failure_stage,
+            suggested_route,
+            suggested_domains,
+            items,
+            probe: Some(probe),
+            control_ok: control.ok,
+            checked_at: now_unix_secs(),
+            detail,
+        })
+    }
+
+    pub async fn recover_network(&self) -> ZhubResult<AppState> {
+        let _op = self.op_lock.lock().await;
+        {
+            let slot = self.scan_cancel.lock().await;
+            if let Some(token) = slot.as_ref() {
+                token.cancel();
+            }
+        }
+        let before = self.get_state();
+        let mut removed: Vec<&str> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        match self.stop_zapret_internal().await {
+            Ok(()) => {
+                if before.zapret_active || matches!(before.mode.as_str(), "zapret" | "combined") {
+                    removed.push("Zapret");
+                }
+            }
+            Err(err) => errors.push(format!("Zapret stop failed: {err}")),
+        }
+        match self.stop_vpn_internal().await {
+            Ok(()) => {
+                if before.active_profile.is_some()
+                    || matches!(before.mode.as_str(), "vpn" | "combined")
+                {
+                    removed.push("VPN tunnel, routes and tunnel DNS");
+                }
+            }
+            Err(err) => errors.push(format!("VPN stop failed: {err}")),
+        }
+        *self.running_vpn.write().expect("runtime lock") = None;
+        crate::linux_fw::cleanup_stale_firewall();
+        removed.push("ZHub firewall rules");
+        let ok = errors.is_empty();
+        let removed_text = if removed.is_empty() {
+            "nothing active".to_string()
+        } else {
+            removed.join(", ")
+        };
+        let detail = if ok {
+            format!("Network recovery: stopped {removed_text}; system DNS and routes restored")
+        } else {
+            format!(
+                "Network recovery: stopped {removed_text}; {}",
+                errors.join("; ")
+            )
+        };
+        self.mutate_and_persist(|st| {
+            if ok {
+                clear_session(st);
+                st.combined_pending = false;
+            }
+            st.busy = String::new();
+            st.scan.running = false;
+            st.boot_suppression = Some(BootSuppression {
+                boot_id: current_boot_id(),
+                manual_off: true,
+            });
+            push_history(st, "recover", detail, ok);
+        })
+    }
+
+    async fn refresh_due_subscriptions(&self) {
+        #[cfg(all(not(windows), not(test)))]
+        if !platform::is_elevated() {
+            return;
+        }
+        let now = now_unix_secs();
+        let (due, has_orphans) = {
+            let st = self.state.read().expect("state lock");
+            let live: HashSet<String> = st
+                .profiles
+                .iter()
+                .filter_map(|profile| profile.subscription_id.clone())
+                .collect();
+            let due = st
+                .subscriptions
+                .values()
+                .filter(|meta| {
+                    live.contains(&meta.subscription_id)
+                        && meta.next_refresh_at.map(|at| at <= now).unwrap_or(false)
+                })
+                .map(|meta| meta.subscription_id.clone())
+                .collect::<Vec<_>>();
+            let has_orphans = st.subscriptions.keys().any(|id| !live.contains(id));
+            (due, has_orphans)
+        };
+        if has_orphans {
+            let _ = self.mutate_and_persist(|st| {
+                let live: HashSet<String> = st
+                    .profiles
+                    .iter()
+                    .filter_map(|profile| profile.subscription_id.clone())
+                    .collect();
+                st.subscriptions.retain(|id, _| live.contains(id));
+            });
+        }
+        for subscription_id in due {
+            if let Err(err) = self
+                .refresh_vpn_subscription(subscription_id.clone())
+                .await
+            {
+                let _ = self.mutate_and_persist(|st| {
+                    if let Some(meta) = st.subscriptions.get_mut(&subscription_id) {
+                        meta.retry_count = meta.retry_count.saturating_add(1);
+                        meta.last_error = err.to_string();
+                        let delay = (15 * 60_u64)
+                            .saturating_mul(1_u64 << meta.retry_count.min(6));
+                        meta.next_refresh_at = Some(
+                            now_unix_secs().saturating_add(delay.min(24 * 60 * 60)),
+                        );
+                    }
+                    push_history(
+                        st,
+                        "vpn",
+                        format!("Subscription auto-refresh failed: {err}"),
+                        false,
+                    );
+                });
+            }
+        }
+    }
+
+    fn record_boot_report(&self) {
+        #[cfg(all(not(windows), not(test)))]
+        if !platform::is_elevated() {
+            return;
+        }
+        let state = self.get_state();
+        let boot_id = current_boot_id();
+        let monitored_ids = if state.monitored_services.is_empty() {
+            state.catalog.iter().map(|item| item.id.clone()).collect::<Vec<_>>()
+        } else {
+            state.monitored_services.clone()
+        };
+        let monitored_total = monitored_ids.len() as u32;
+        let monitored_ok = monitored_ids
+            .iter()
+            .filter(|id| {
+                state.results.get(*id).is_some_and(|probes| {
+                    probes
+                        .iter()
+                        .any(|probe| probe.ok && !probe::probe_is_plain_http_error(probe))
+                })
+            })
+            .count() as u32;
+        let detail = if state.mode == "combined" {
+            "Zapret + VPN started"
+        } else if state.mode == "vpn" {
+            "VPN started"
+        } else if !state.startup_vpn_profile.is_empty() {
+            if normalize_boot_suppression(state.boot_suppression.clone(), &boot_id).is_some() {
+                "Startup suppressed by manual off"
+            } else {
+                "VPN startup failed"
+            }
+        } else if state.zapret_active {
+            "Zapret raised on boot"
+        } else if !state.zapret_on_boot {
+            "Zapret on boot is disabled"
+        } else if state
+            .boot_suppression
+            .as_ref()
+            .is_some_and(|suppression| suppression.manual_off && suppression.boot_id == boot_id)
+        {
+            "Zapret suppressed by manual off this boot"
+        } else {
+            "Zapret was not raised on boot"
+        }
+        .to_string();
+        let report = BootReport {
+            boot_id: boot_id.clone(),
+            zapret_raised: state.zapret_active,
+            strategy: state
+                .strategies
+                .iter()
+                .find(|strategy| strategy.id == state.active_strategy)
+                .map(|strategy| strategy.name.clone())
+                .unwrap_or_else(|| state.active_strategy.clone()),
+            tg_proxy_ok: !state.tg_proxy.settings.tele2drive_bridge
+                || matches!(
+                    state.tg_proxy.tele2drive.state.as_str(),
+                    "published" | "off"
+                ),
+            auto_fixes: state
+                .site_fix_decisions
+                .iter()
+                .filter(|decision| decision.status == "fixed")
+                .count() as u32,
+            detail,
+            created_at: now_unix_secs(),
+            mode: state.mode.clone(),
+            monitored_ok,
+            monitored_total,
+            vpn_domains: state
+                .domain_rules
+                .iter()
+                .filter(|rule| rule.route == "vpn")
+                .map(|rule| rule.domain_suffix.clone())
+                .collect(),
+        };
+        let _ = self.mutate_and_persist(|st| {
+            let created_at = st
+                .boot_report
+                .as_ref()
+                .filter(|existing| existing.boot_id == boot_id)
+                .map(|existing| existing.created_at)
+                .unwrap_or(report.created_at);
+            st.boot_report = Some(BootReport {
+                created_at,
+                ..report
+            });
+        });
+    }
+
     pub fn list_installed_apps(&self) -> ZhubResult<Vec<InstalledApp>> {
         Ok(platform::list_installed_apps())
     }
@@ -3117,15 +6618,63 @@ impl AppManager {
         let _op = self.op_lock.lock().await;
         let count = rules.len();
         let running = self.running_vpn.read().expect("runtime lock").clone();
-        let pending = running.as_ref().and_then(|v| v.policy.as_ref())
-            .is_some_and(|active| active != &CombinedPolicy::new(&default_route, &rules));
+        let domains = self.state.read().expect("state lock").domain_rules.clone();
+        let direct = domains.iter().any(|r| r.route == "direct") || default_route == "direct" || rules.iter().any(|r| r.route == "direct");
+        let update = match running.as_deref() {
+            Some(session) => match &session.live_routes {
+                Some(routes) => Some(routes.stage(&self.paths, &session.bytes, &default_route, &rules)?),
+                None if direct => return Err(ZhubError::Config(
+                    "Direct routes require a sing-box profile, not OpenVPN or AmneziaWG".into(),
+                )),
+                None => None,
+            },
+            None => None,
+        };
+        // Match persist_state's lock order. Publish neither the revision nor the
+        // new rules to the UI until both the files and settings are committed.
+        let snapshot = {
+            let _save = self.save_lock.lock().expect("save lock");
+            let mut current = self.state.write().expect("state lock");
+            let mut next = current.clone();
+            next.combined_pending = (next.mode == "zapret" && running.is_none() && direct)
+                || running.as_ref().is_some_and(|session| session.domains != domains);
+            next.combined_rules = rules;
+            next.combined_default_route = default_route;
+            next.revision = next.revision.saturating_add(1);
+            push_history(&mut next, "rules", format!("Saved {count} application routes"), true);
+            let bytes = serde_json::to_vec_pretty(&PersistedState::from_app_state(&next))?;
+            let save = || crate::live_routes::replace(&self.paths.state_file, &bytes);
+            match update {
+                Some(changes) => changes.commit(save)?,
+                None => save()?,
+            }
+            *current = next.clone();
+            next
+        };
+        let _ = self.events.send(AppEvent::StateChanged(snapshot.clone()));
+        Ok(snapshot)
+    }
+
+    pub async fn save_domain_rules(
+        &self,
+        domain_rules: Vec<DomainRouteRule>,
+    ) -> ZhubResult<AppState> {
+        let domain_rules = crate::combined::validate_domain_rules(domain_rules)?;
+        let _op = self.op_lock.lock().await;
+        let count = domain_rules.len();
+        let running = self.running_vpn.read().expect("runtime lock").clone();
+        if running.as_ref().is_some_and(|v| v.live_routes.is_none()) && !domain_rules.is_empty() {
+            return Err(ZhubError::Config("Domain routing requires a sing-box profile".into()));
+        }
+        let pending = running.as_ref().is_some_and(|active| active.domains != domain_rules);
         self.mutate_and_persist(|st| {
             st.combined_pending = st.mode != "off" && (pending ||
-                (st.mode == "zapret" && running.is_none() &&
-                    (default_route == "direct" || rules.iter().any(|r| r.route == "direct"))));
-            st.combined_rules = rules;
-            st.combined_default_route = default_route;
-            push_history(st, "rules", format!("Saved {count} combined routing rules"), true);
+                (st.mode == "zapret" && running.is_none()
+                    && (st.combined_default_route == "direct"
+                        || st.combined_rules.iter().any(|r| r.route == "direct")
+                        || domain_rules.iter().any(|r| r.route == "direct"))));
+            st.domain_rules = domain_rules;
+            push_history(st, "rules", format!("Saved {count} domain routing rules"), true);
         })
     }
 
@@ -3184,6 +6733,15 @@ impl AppManager {
         &self,
         imported: Vec<VpnProfileSecret>,
         rejected: Vec<String>,
+    ) -> ZhubResult<ImportVpnResult> {
+        self.merge_vpn_profiles_with_meta(imported, rejected, Vec::new())
+    }
+
+    fn merge_vpn_profiles_with_meta(
+        &self,
+        imported: Vec<VpnProfileSecret>,
+        rejected: Vec<String>,
+        metas: Vec<SubscriptionMeta>,
     ) -> ZhubResult<ImportVpnResult> {
         let _op = self.op_lock.try_lock().map_err(|_| ZhubError::Busy("Another operation is in progress".into()))?;
         let running = self.state.read().expect("state lock").active_profile.clone();
@@ -3376,6 +6934,29 @@ impl AppManager {
 
         let state = self.mutate_and_persist(|st| {
             st.profiles = summaries;
+            let live_subscriptions: HashSet<String> = st
+                .profiles
+                .iter()
+                .filter_map(|profile| profile.subscription_id.clone())
+                .collect();
+            st.subscriptions
+                .retain(|id, _| live_subscriptions.contains(id));
+            for meta in metas {
+                if live_subscriptions.contains(&meta.subscription_id) {
+                    st.subscriptions
+                        .insert(meta.subscription_id.clone(), meta);
+                }
+            }
+            let subscription_now = now_unix_secs();
+            for id in live_subscriptions {
+                st.subscriptions.entry(id.clone()).or_insert_with(|| {
+                    SubscriptionMeta {
+                        subscription_id: id,
+                        next_refresh_at: Some(subscription_now.saturating_add(24 * 60 * 60)),
+                        ..Default::default()
+                    }
+                });
+            }
             if st.combined_profile.as_ref().is_some_and(|id| !st.profiles.iter().any(|p| &p.id == id)) {
                 st.combined_profile = None;
             }
@@ -3413,8 +6994,8 @@ impl AppManager {
         text: String,
         name: Option<String>,
     ) -> ZhubResult<ImportVpnResult> {
-        let (imported, rejected) = vpn::import_smart(&text, name.as_deref()).await?;
-        self.merge_vpn_profiles(imported, rejected)
+        let (imported, rejected, metas) = vpn::import_smart_with_meta(&text, name.as_deref()).await?;
+        self.merge_vpn_profiles_with_meta(imported, rejected, metas)
     }
 
     pub async fn install_singbox(&self) -> ZhubResult<AppState> {
@@ -3449,8 +7030,8 @@ impl AppManager {
     }
 
     pub async fn fetch_vpn_subscription(&self, url: String) -> ZhubResult<ImportVpnResult> {
-        let (imported, rejected) = vpn::fetch_subscription(&url).await?;
-        self.merge_vpn_profiles(imported, rejected)
+        let (imported, rejected, meta) = vpn::fetch_subscription_with_meta(&url).await?;
+        self.merge_vpn_profiles_with_meta(imported, rejected, vec![meta])
     }
 
     pub async fn refresh_vpn_subscription(
@@ -3482,7 +7063,8 @@ impl AppManager {
                 })?
         };
 
-        let (mut imported, rejected) = vpn::fetch_subscription(&source_url).await?;
+        let (mut imported, rejected, meta) =
+            vpn::fetch_subscription_with_meta(&source_url).await?;
         if imported.is_empty() {
             return Err(ZhubError::validation(
                 "subscription",
@@ -3501,7 +7083,7 @@ impl AppManager {
                 item.source_group = existing_group.clone();
             }
         }
-        self.merge_vpn_profiles(imported, rejected)
+        self.merge_vpn_profiles_with_meta(imported, rejected, vec![meta])
     }
 
     pub async fn delete_vpn_group(&self, group_key: String) -> ZhubResult<AppState> {
@@ -3582,6 +7164,8 @@ impl AppManager {
 
         self.mutate_and_persist(|st| {
             st.profiles.retain(|p| !removed_ids.contains(&p.id));
+            let live: HashSet<String> = st.profiles.iter().filter_map(|p| p.subscription_id.clone()).collect();
+            st.subscriptions.retain(|id, _| live.contains(id));
             if active_was_removed { clear_session(st); }
             if st.combined_profile.as_ref().is_some_and(|id| removed_ids.contains(id)) {
                 st.combined_profile = None;
@@ -3606,54 +7190,65 @@ impl AppManager {
     }
 
     pub async fn ping_vpn(&self, id: String) -> ZhubResult<AppState> {
-        let summary = {
-            let secrets = self.secrets.read().expect("secrets lock");
-            let profile = secrets
-                .iter()
-                .find(|p| p.id == id)
-                .ok_or_else(|| ZhubError::NotFound(format!("VPN profile '{id}' not found")))?;
-            profile.to_summary(None)
-        };
+        self.ping_vpn_batch(vec![id]).await
+    }
 
-        if summary.server.is_empty() {
-            return Err(ZhubError::validation(
-                "server",
-                "VPN profile has no server address",
-            ));
+    pub async fn ping_vpn_batch(&self, ids: Vec<String>) -> ZhubResult<AppState> {
+        use futures_util::{stream, StreamExt};
+        if ids.is_empty() || ids.len() > 32 {
+            return Err(ZhubError::validation("ids", "Expected 1 to 32 profile IDs"));
         }
+        let wanted: HashSet<_> = ids.into_iter().collect();
+        let profiles: Vec<_> = self.secrets.read().expect("secrets lock").iter()
+            .filter(|p| wanted.contains(&p.id)).map(|p| p.to_summary(None)).collect();
+        if profiles.is_empty() {
+            return Err(ZhubError::NotFound("VPN profile not found".into()));
+        }
+        if profiles.len()==1 && profiles[0].server.is_empty() {
+            return Err(ZhubError::validation("server","VPN profile has no server address"));
+        }
+        let mut results: HashMap<_,_> = stream::iter(profiles)
+            .map(|summary| async move {
+                let port = summary.port.unwrap_or(443);
+                let addr = (summary.server.trim_matches(&['[', ']'][..]), port);
+                let started = Instant::now();
+                let ping_res = match tokio::time::timeout(
+                    Duration::from_secs(VPN_PING_TIMEOUT_SECS),
+                    TcpStream::connect(addr),
+                )
+                .await
+                {
+                    Ok(Ok(_stream)) => PingResult {
+                        ok: true,
+                        ms: Some(started.elapsed().as_millis().min(u32::MAX as u128) as u32),
+                        error: String::new(),
+                        tested_at: now_unix_secs(),
+                    },
+                    Ok(Err(err)) => PingResult {
+                        ok: false,
+                        ms: None,
+                        error: err.to_string(),
+                        tested_at: now_unix_secs(),
+                    },
+                    Err(_) => PingResult {
+                        ok: false,
+                        ms: None,
+                        error: format!("timeout after {VPN_PING_TIMEOUT_SECS}s"),
+                        tested_at: now_unix_secs(),
+                    },
+                };
 
-        let port = summary.port.unwrap_or(443);
-        let addr = format!("{}:{port}", summary.server);
-        let started = Instant::now();
-        let ping_res = match tokio::time::timeout(
-            Duration::from_secs(VPN_PING_TIMEOUT_SECS),
-            TcpStream::connect(&addr),
-        )
-        .await
-        {
-            Ok(Ok(_stream)) => PingResult {
-                ok: true,
-                ms: Some(started.elapsed().as_millis().min(u32::MAX as u128) as u32),
-                error: String::new(),
-                tested_at: now_unix_secs(),
-            },
-            Ok(Err(err)) => PingResult {
-                ok: false,
-                ms: None,
-                error: err.to_string(),
-                tested_at: now_unix_secs(),
-            },
-            Err(_) => PingResult {
-                ok: false,
-                ms: None,
-                error: format!("timeout after {VPN_PING_TIMEOUT_SECS}s"),
-                tested_at: now_unix_secs(),
-            },
-        };
-
+                (summary.id, (summary.server, summary.port, ping_res))
+            })
+            .buffer_unordered(8)
+            .collect().await;
         self.mutate_and_persist(|st| {
-            if let Some(p) = st.profiles.iter_mut().find(|p| p.id == id) {
-                p.ping = Some(ping_res);
+            for p in &mut st.profiles {
+                if let Some((server,port,ping)) = results.remove(&p.id) {
+                    if p.server == server && p.port == port {
+                        p.ping = Some(ping);
+                    }
+                }
             }
         })
     }
@@ -3677,6 +7272,8 @@ impl AppManager {
         if removed_active { self.stop_stack().await?; }
         self.mutate_and_persist(|st| {
             st.profiles.retain(|p| p.id != id);
+            let live: HashSet<String> = st.profiles.iter().filter_map(|p| p.subscription_id.clone()).collect();
+            st.subscriptions.retain(|sub_id, _| live.contains(sub_id));
             if removed_active { clear_session(st); }
             if st.combined_profile.as_ref() == Some(&id) { st.combined_profile = None; }
             push_history(
@@ -3707,12 +7304,20 @@ impl AppManager {
             "auto_strategy": state.auto_strategy,
             "notifications": state.notifications,
             "simple_mode": state.simple_mode,
+            "zapret_on_boot": state.zapret_on_boot,
+            "startup_vpn_profile": state.startup_vpn_profile,
+            "site_hosts": state.site_hosts,
+            "auto_fix_sites": state.auto_fix_sites,
+            "tele2drive_bridge": state.tg_proxy.settings.tele2drive_bridge,
             "monitored_services": state.monitored_services,
             "services": state.monitored_services,
             "favorite_services": state.favorite_services,
             "favorite_strategies": state.favorite_strategies,
             "favorites": state.favorite_strategies,
             "custom_domains": state.custom_domains,
+            "watchlist": state.watchlist,
+            "site_fix_decisions": state.site_fix_decisions,
+            "domain_rules": state.domain_rules,
             "rules": state.rules,
             "default_route": state.default_route,
             "unified_routes": true,
@@ -3720,6 +7325,7 @@ impl AppManager {
             "combined_rules": state.combined_rules,
             "combined_profile": state.combined_profile,
             "ui_prefs": state.ui_prefs,
+            "subscriptions": state.subscriptions,
             "profiles": secrets,
         });
 
@@ -3773,6 +7379,11 @@ impl AppManager {
         let auto_strategy = obj.get("auto_strategy").and_then(|v| v.as_bool());
         let notifications = obj.get("notifications").and_then(|v| v.as_bool());
         let simple_mode = obj.get("simple_mode").and_then(|v| v.as_bool());
+        let startup_vpn_profile = obj.get("startup_vpn_profile").and_then(|v| v.as_str()).map(str::to_owned);
+        let site_hosts = obj.get("site_hosts").and_then(|v| serde_json::from_value(v.clone()).ok());
+        let zapret_on_boot = obj.get("zapret_on_boot").and_then(|v| v.as_bool());
+        let auto_fix_sites = obj.get("auto_fix_sites").and_then(|v| v.as_bool());
+        let tele2drive_bridge = obj.get("tele2drive_bridge").and_then(|v| v.as_bool());
 
         let monitored_services = obj
             .get("monitored_services")
@@ -3788,6 +7399,21 @@ impl AppManager {
         let custom_domains = obj
             .get("custom_domains")
             .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
+        let watchlist = obj
+            .get("watchlist")
+            .and_then(|v| serde_json::from_value::<Vec<WatchEntry>>(v.clone()).ok());
+        let site_fix_decisions = obj
+            .get("site_fix_decisions")
+            .and_then(|v| serde_json::from_value::<Vec<SiteFixDecision>>(v.clone()).ok());
+        let restored_subscriptions = obj.get("subscriptions").and_then(|v| {
+            serde_json::from_value::<HashMap<String, SubscriptionMeta>>(v.clone()).ok()
+        });
+        let domain_rules = match obj.get("domain_rules") {
+            Some(v) => Some(crate::combined::restore_domain_rules(
+                serde_json::from_value::<Vec<DomainRouteRule>>(v.clone())?,
+            )?),
+            None => None,
+        };
         let rules = obj
             .get("rules")
             .and_then(|v| serde_json::from_value::<Vec<AppRouteRule>>(v.clone()).ok());
@@ -3854,6 +7480,21 @@ impl AppManager {
             if let Some(v) = simple_mode {
                 st.simple_mode = v;
             }
+            if let Some(v) = startup_vpn_profile {
+                st.startup_vpn_profile = v;
+            }
+            if let Some(v) = site_hosts {
+                st.site_hosts = v;
+            }
+            if let Some(v) = zapret_on_boot {
+                st.zapret_on_boot = v;
+            }
+            if let Some(v) = auto_fix_sites {
+                st.auto_fix_sites = v;
+            }
+            if let Some(v) = tele2drive_bridge {
+                st.tg_proxy.settings.tele2drive_bridge = v;
+            }
             if let Some(v) = monitored_services {
                 st.monitored_services = dedup_strings(v);
             }
@@ -3865,6 +7506,15 @@ impl AppManager {
             }
             if let Some(v) = custom_domains {
                 st.custom_domains = dedup_strings(v);
+            }
+            if let Some(v) = watchlist {
+                st.watchlist = v;
+            }
+            if let Some(v) = site_fix_decisions {
+                st.site_fix_decisions = v;
+            }
+            if let Some(v) = domain_rules {
+                st.domain_rules = v;
             }
             if let Some(v) = rules {
                 st.rules = v;
@@ -3886,6 +7536,13 @@ impl AppManager {
             }
             if let Some(p) = summaries {
                 st.profiles = p;
+                let live: HashSet<String> = st.profiles.iter().filter_map(|x| x.subscription_id.clone()).collect();
+                st.subscriptions = restored_subscriptions.unwrap_or_default();
+                st.subscriptions.retain(|id, _| live.contains(id));
+                let now = now_unix_secs();
+                for id in live {
+                    st.subscriptions.entry(id.clone()).or_insert_with(|| SubscriptionMeta { subscription_id: id, next_refresh_at: Some(now.saturating_add(60 * 60)), ..Default::default() });
+                }
                 if let Some(ref active) = st.active_profile {
                     if !st.profiles.iter().any(|item| &item.id == active) {
                         st.active_profile = None;
@@ -4083,6 +7740,33 @@ fn load_initial_state(
     if let Some(v) = obj.get("autostart").and_then(|v| v.as_bool()) {
         state.autostart = v;
     }
+    if let Some(v) = obj.get("zapret_on_boot").and_then(|v| v.as_bool()) {
+        state.zapret_on_boot = v;
+    }
+    if let Some(v) = obj.get("startup_vpn_profile").and_then(|v| v.as_str()) {
+        state.startup_vpn_profile = v.to_owned();
+    }
+    if let Some(v) = obj.get("site_hosts").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        state.site_hosts = v;
+    }
+    if let Some(v) = obj.get("auto_fix_sites").and_then(|v| v.as_bool()) {
+        state.auto_fix_sites = v;
+    }
+    if let Some(v) = obj.get("boot_suppression") {
+        state.boot_suppression =
+            serde_json::from_value::<BootSuppression>(v.clone()).ok();
+    }
+    if let Some(v) = obj.get("boot_rise_done_boot_id").and_then(|v| v.as_str()) {
+        state.boot_rise_done_boot_id = Some(v.to_string());
+    }
+    if let Some(v) = obj.get("boot_report") {
+        state.boot_report = serde_json::from_value::<BootReport>(v.clone()).ok();
+    }
+    if let Some(v) = obj.get("subscriptions").and_then(|v| {
+        serde_json::from_value::<HashMap<String, SubscriptionMeta>>(v.clone()).ok()
+    }) {
+        state.subscriptions = v;
+    }
     if let Some(v) = obj.get("start_minimized").and_then(|v| v.as_bool()) {
         state.start_minimized = v;
     }
@@ -4134,6 +7818,24 @@ fn load_initial_state(
         .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
     {
         state.custom_domains = dedup_strings(v);
+    }
+    if let Some(v) = obj
+        .get("watchlist")
+        .and_then(|v| serde_json::from_value::<Vec<WatchEntry>>(v.clone()).ok())
+    {
+        state.watchlist = v;
+    }
+    if let Some(v) = obj
+        .get("site_fix_decisions")
+        .and_then(|v| serde_json::from_value::<Vec<SiteFixDecision>>(v.clone()).ok())
+    {
+        state.site_fix_decisions = v;
+    }
+    if let Some(v) = obj
+        .get("domain_rules")
+        .and_then(|v| serde_json::from_value::<Vec<DomainRouteRule>>(v.clone()).ok())
+    {
+        state.domain_rules = v;
     }
     if let Some(v) = obj
         .get("results")
@@ -4239,10 +7941,40 @@ fn load_initial_state(
     (state, migrated_secrets, profile_pings)
 }
 
+// V1 strategy files use Linux syntax even on Windows. WinWS gets native
+// list and fake paths separately when compiling its command line.
+fn render_strategy_config(cfg: &ZapretConfig, paths: &AppPaths) -> ZhubResult<String> {
+    if cfg!(windows) {
+        zapret_config::render_linux_config(cfg, "/opt/zapret")
+    } else {
+        zapret_config::render_linux_config(cfg, &paths.zapret_dir.to_string_lossy())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn strategy_config_uses_platform_appropriate_root() {
+        let mut paths = test_paths(std::path::Path::new("/srv/zhub"));
+        let cfg = ZapretConfig::default();
+        let expected_root = if cfg!(windows) {
+            paths.zapret_dir = PathBuf::from(r"C:\Users\dimon\AppData\Local\zhub\zapret");
+            "/opt/zapret"
+        } else {
+            "/srv/zhub/data/zapret"
+        };
+        assert_eq!(
+            render_strategy_config(&cfg, &paths).unwrap(),
+            zapret_config::render_linux_config(&cfg, expected_root).unwrap()
+        );
+        if !cfg!(windows) {
+            paths.zapret_dir = PathBuf::from("/srv/../zapret");
+            assert!(render_strategy_config(&cfg, &paths).is_err());
+        }
+    }
 
     fn test_paths(root: &std::path::Path) -> AppPaths {
         AppPaths {
@@ -4258,6 +7990,586 @@ mod tests {
             fake_dir: root.join("data").join("fake"),
             backup_dir: root.join("data").join("backups"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persisted_state_file_is_owner_only_because_it_contains_tg_proxy_secret() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+        mgr.update_settings(SettingsPatch {
+            notifications: Some(false),
+            ..Default::default()
+        })
+        .expect("persist state");
+
+        let mode = std::fs::metadata(&paths.state_file)
+            .expect("state file metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn zapret_boot_missing_setting_defaults_true_even_after_vpn_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        paths.ensure_dirs().unwrap();
+        std::fs::write(
+            &paths.state_file,
+            serde_json::json!({
+                "mode": "vpn",
+                "last_mode": "vpn",
+                "auto_check": true,
+                "check_interval_minutes": 60,
+                "auto_strategy": true,
+                "notifications": true,
+                "simple_mode": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let state = AppManager::new(paths).get_state();
+        assert!(state.zapret_on_boot);
+        assert_eq!(state.mode, "off");
+        assert_eq!(
+            zapret_boot_decision(state.zapret_on_boot, "boot-1", None, true),
+            BootDecision::Rise
+        );
+    }
+
+    #[test]
+    fn zapret_boot_decision_covers_disabled_suppressed_new_boot_and_missing_install() {
+        let suppression = BootSuppression {
+            boot_id: "boot-1".to_string(),
+            manual_off: true,
+        };
+
+        assert_eq!(
+            zapret_boot_decision(false, "boot-1", None, true),
+            BootDecision::Disabled
+        );
+        assert_eq!(
+            zapret_boot_decision(true, "boot-1", Some(&suppression), true),
+            BootDecision::SuppressedManualOff
+        );
+        assert_eq!(
+            zapret_boot_decision(true, "boot-2", Some(&suppression), true),
+            BootDecision::Rise
+        );
+        assert_eq!(
+            normalize_boot_suppression(Some(suppression.clone()), "boot-2"),
+            None
+        );
+        assert_eq!(
+            normalize_boot_suppression(Some(suppression.clone()), "boot-1"),
+            Some(suppression)
+        );
+        assert_eq!(
+            zapret_boot_decision(true, "boot-1", None, false),
+            BootDecision::NotInstalled
+        );
+        assert_eq!(
+            zapret_boot_retry_delays(),
+            vec![
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                Duration::from_secs(20),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn zapret_boot_manual_off_suppresses_same_boot_after_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+
+        let state = mgr.set_mode("off".to_string()).await.unwrap();
+        let suppression = state
+            .boot_suppression
+            .clone()
+            .expect("manual off must record boot suppression");
+        assert!(suppression.manual_off);
+        assert_eq!(suppression.boot_id, current_boot_id());
+
+        let reloaded = AppManager::new(paths).get_state();
+        assert_eq!(reloaded.boot_suppression, Some(suppression.clone()));
+        assert_eq!(
+            zapret_boot_decision(
+                true,
+                &suppression.boot_id,
+                reloaded.boot_suppression.as_ref(),
+                true,
+            ),
+            BootDecision::SuppressedManualOff
+        );
+    }
+
+    #[test]
+    fn vpn_boot_modes_respect_manual_stop_and_active_session() {
+        let mut st = AppState::default();
+        assert_eq!(vpn_startup_mode(&st, "boot"), None);
+        st.startup_vpn_profile = "chosen".into();
+        assert_eq!(vpn_startup_mode(&st, "boot"), Some("combined"));
+        st.zapret_on_boot = false;
+        assert_eq!(vpn_startup_mode(&st, "boot"), Some("vpn"));
+        st.boot_suppression = Some(BootSuppression { boot_id: "boot".into(), manual_off: true });
+        assert_eq!(vpn_startup_mode(&st, "boot"), None);
+        assert_eq!(vpn_startup_mode(&st, "next"), Some("vpn"));
+        st.mode = "zapret".into();
+        assert_eq!(vpn_startup_mode(&st, "next"), None);
+    }
+
+    #[test]
+    fn site_watch_and_startup_survive_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+        let id = "user-virustotal.com";
+        mgr.update_settings(SettingsPatch {
+            custom_domains: Some(vec!["virustotal.com".into()]),
+            site_hosts: Some(HashMap::from([("virustotal.com".into(), vec!["api.virustotal.com".into()])])),
+            monitored_services: Some(vec![id.into()]),
+            startup_vpn_profile: Some("selected".into()),
+            ..Default::default()
+        }).unwrap();
+        mgr.update_settings(SettingsPatch {
+            watchlist: Some(vec![WatchEntry {
+                id: format!("catalog:{id}"), catalog_id: Some(id.into()), label: "VirusTotal".into(),
+                url: "https://virustotal.com/".into(), pinned_route: None, excluded: false,
+            }]),
+            ..Default::default()
+        }).unwrap();
+        let st = AppManager::new(paths).get_state();
+        assert_eq!(st.watchlist.len(), 1);
+        assert_eq!(st.monitored_services, [id]);
+        assert_eq!(st.startup_vpn_profile, "selected");
+        assert_eq!(st.catalog.iter().find(|c| c.id == id).unwrap().domains.len(), 3);
+    }
+
+    #[test]
+    fn zapret_boot_disabling_setting_persists_and_cancels_rise() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+        assert!(mgr.get_state().zapret_on_boot);
+
+        let state = mgr
+            .update_settings(SettingsPatch {
+                zapret_on_boot: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!state.zapret_on_boot);
+        assert_eq!(
+            zapret_boot_decision(state.zapret_on_boot, "boot-1", None, true),
+            BootDecision::Disabled
+        );
+        assert!(!AppManager::new(paths).get_state().zapret_on_boot);
+    }
+
+    #[tokio::test]
+    async fn zapret_boot_missing_zapret_records_history_without_mode_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+
+        let outcome = mgr.run_zapret_boot_rise_for_boot("boot-1", false).await;
+
+        assert_eq!(outcome, BootDecision::NotInstalled);
+        let state = mgr.get_state();
+        assert_eq!(state.mode, "off");
+        assert_eq!(
+            state
+                .history
+                .iter()
+                .filter(|entry| entry.event == "boot")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn auto_fix_profile_choice_prefers_active_then_combined_then_last_then_single() {
+        let profiles = vec![
+            ("active".to_string(), "vless".to_string()),
+            ("combined".to_string(), "trojan".to_string()),
+            ("last".to_string(), "wireguard".to_string()),
+        ];
+        assert_eq!(
+            choose_auto_fix_profile_id(Some("active"), Some("combined"), Some("last"), &profiles).as_deref(),
+            Some("active")
+        );
+        let profiles = vec![
+            ("active".to_string(), "openvpn".to_string()),
+            ("combined".to_string(), "trojan".to_string()),
+            ("last".to_string(), "wireguard".to_string()),
+        ];
+        assert_eq!(
+            choose_auto_fix_profile_id(Some("active"), Some("combined"), Some("last"), &profiles).as_deref(),
+            Some("combined")
+        );
+        assert_eq!(
+            choose_auto_fix_profile_id(None, None, Some("last"), &profiles).as_deref(),
+            Some("last")
+        );
+        let single = vec![
+            ("only".to_string(), "vless".to_string()),
+            ("bad".to_string(), "amneziawg".to_string()),
+        ];
+        assert_eq!(choose_auto_fix_profile_id(None, None, None, &single).as_deref(), Some("only"));
+        assert_eq!(choose_auto_fix_profile_id(None, None, None, &profiles), None);
+    }
+
+    #[test]
+    fn auto_fix_vpn_disconnect_keeps_rule_and_backs_off() {
+        assert_eq!(AUTO_FIX_COOLDOWN_SECS, 30 * 60);
+        assert_eq!(AUTO_FIX_RECHECK_SECS, 6 * 60 * 60);
+        let decision = SiteFixDecision {
+            watch_id: "watch-1".into(),
+            domain: "example.org".into(),
+            route: Some("vpn".into()),
+            status: "fixed".into(),
+            next_recheck_at: Some(999),
+            ..Default::default()
+        };
+        let first = mark_auto_fix_vpn_disconnected(decision, 1_000);
+        assert_eq!(first.status, "degraded");
+        assert_eq!(first.route.as_deref(), Some("vpn"));
+        assert_eq!(first.retry_count, 1);
+        assert_eq!(first.next_recheck_at, Some(1_060));
+        let second = mark_auto_fix_vpn_disconnected(first, 1_060);
+        assert_eq!(second.retry_count, 2);
+        assert_eq!(second.next_recheck_at, Some(1_360));
+    }
+
+    #[tokio::test]
+    async fn watch_only_repair_and_atomic_site_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+        let domain = "example.org";
+        let id = "catalog:user-example.org";
+        let decision = SiteFixDecision { watch_id:id.into(), domain:domain.into(),
+            status:"broken".into(), consecutive_failures:2, ..Default::default() };
+        mgr.update_settings(SettingsPatch { custom_domains:Some(vec![domain.into()]), ..Default::default() }).unwrap();
+        let mut st = mgr.get_state();
+        st.site_fix_decisions = vec![decision.clone()];
+        assert!(mgr.next_auto_fix_entry(&st).is_none());
+        let entry = WatchEntry { id:id.into(), label:"Example".into(), url:"https://example.org/".into(),
+            catalog_id: Some("user-example.org".into()), excluded:false, pinned_route:None };
+        st.watchlist.push(entry.clone());
+        st.site_fix_decisions.push(SiteFixDecision { watch_id:"catalog:youtube".into(), domain:"youtube.com".into(), ..decision.clone() });
+        assert_eq!(mgr.next_auto_fix_entry(&st).unwrap().id, id);
+        assert_eq!(collect_auto_fix_targets(&st, &entry, &decision).len(), 1);
+        st.watchlist[0].excluded = true;
+        assert!(mgr.next_auto_fix_entry(&st).is_none());
+        mgr.save_watchlist(vec![entry.clone()]).await.unwrap();
+        std::fs::remove_file(&paths.state_file).unwrap();
+        std::fs::create_dir(&paths.state_file).unwrap();
+        assert!(mgr.save_watchlist_and_remove(vec![], vec![domain.into()]).await.is_err());
+        assert_eq!(mgr.get_state().watchlist.len(), 1);
+        assert_eq!(mgr.get_state().custom_domains, [domain]);
+        assert!(platform::read_hostlist_file(&paths.lists_dir.join("zapret-hosts-user.txt")).contains(&domain.to_owned()));
+        std::fs::remove_dir(&paths.state_file).unwrap();
+        mgr.save_watchlist_and_remove(vec![], vec![domain.into()]).await.unwrap();
+        assert!(mgr.auto_fix_site(&entry).await.is_err());
+        let restored = AppManager::new(paths).get_state();
+        assert!(restored.watchlist.is_empty() && restored.custom_domains.is_empty());
+        assert!(!restored.catalog.iter().any(|c| c.id=="user-example.org"));
+    }
+
+    #[tokio::test]
+    async fn auto_fix_vpn_only_records_combined_offer_without_switching() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        let entry = WatchEntry {
+            id: "watch-1".into(),
+            label: "Example".into(),
+            url: "https://example.org/".into(),
+            catalog_id: None,
+            pinned_route: None,
+            excluded: false,
+        };
+        mgr.mutate_and_persist(|st| {
+            st.mode = "vpn".into();
+            st.watchlist = vec![entry.clone()];
+            st.site_fix_decisions = vec![SiteFixDecision {
+                watch_id: entry.id.clone(),
+                domain: "example.org".into(),
+                status: "broken".into(),
+                consecutive_failures: 2,
+                ..Default::default()
+            }];
+        })
+        .unwrap();
+        let outcome = mgr.auto_fix_site(&entry).await.unwrap();
+        assert_eq!(outcome.status, "offered");
+        let state = mgr.get_state();
+        assert_eq!(state.mode, "vpn");
+        assert_eq!(state.site_fix_decisions[0].status, "offered");
+        assert_eq!(state.site_fix_decisions[0].route.as_deref(), Some("vpn"));
+    }
+
+    #[tokio::test]
+    async fn auto_fix_manual_off_this_boot_blocks_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        let entry = WatchEntry {
+            id: "watch-1".into(),
+            label: "Example".into(),
+            url: "https://example.org/".into(),
+            catalog_id: None,
+            pinned_route: None,
+            excluded: false,
+        };
+        mgr.mutate_and_persist(|st| {
+            st.mode = "zapret".into();
+            st.boot_suppression = Some(BootSuppression {
+                boot_id: current_boot_id(),
+                manual_off: true,
+            });
+            st.watchlist = vec![entry.clone()];
+            st.site_fix_decisions = vec![SiteFixDecision {
+                watch_id: entry.id.clone(),
+                domain: "example.org".into(),
+                status: "broken".into(),
+                consecutive_failures: 2,
+                ..Default::default()
+            }];
+        })
+        .unwrap();
+        let outcome = mgr.auto_fix_site(&entry).await.unwrap();
+        assert_eq!(outcome.status, "blocked_manual_off");
+        assert_eq!(mgr.get_state().site_fix_decisions[0].status, "broken");
+    }
+
+    #[tokio::test]
+    async fn auto_fix_rollback_pins_only_that_domain_with_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        mgr.mutate_and_persist(|st| {
+            st.mode = "off".into();
+            st.auto_fix_sites = true;
+            st.domain_rules = vec![DomainRouteRule {
+                domain_suffix: "example.org".into(),
+                route: "vpn".into(),
+                source: "auto_fix".into(),
+            }];
+            st.site_fix_decisions = vec![SiteFixDecision {
+                watch_id: "watch-1".into(),
+                domain: "example.org".into(),
+                route: Some("vpn".into()),
+                source: "auto_fix".into(),
+                status: "fixed".into(),
+                strategy_id: Some("s2".into()),
+                profile_id: Some("p1".into()),
+                manual_pin: false,
+                retry_count: 0,
+                ..Default::default()
+            }];
+        })
+        .unwrap();
+        mgr.rollback_site_fix("watch-1").await.unwrap();
+        let state = mgr.get_state();
+        assert!(state.auto_fix_sites);
+        assert!(state.domain_rules.is_empty());
+        assert_eq!(state.site_fix_decisions[0].status, "cooldown");
+        assert!(state.site_fix_decisions[0].manual_pin);
+        assert!(state.site_fix_decisions[0].cooldown_until.unwrap() >= now_unix_secs() + 1_700);
+    }
+
+    #[test]
+    fn watchlist_auto_fix_defaults_persist_and_backup_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+        assert!(mgr.get_state().auto_fix_sites);
+
+        let state = mgr
+            .update_settings(SettingsPatch {
+                auto_fix_sites: Some(false),
+                watchlist: Some(vec![
+                    WatchEntry {
+                        url: "example.com/path".to_string(),
+                        ..Default::default()
+                    },
+                    WatchEntry {
+                        catalog_id: Some("youtube".to_string()),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!state.auto_fix_sites);
+        assert_eq!(state.watchlist.len(), 2);
+
+        let duplicate = mgr.update_settings(SettingsPatch {
+            auto_fix_sites: Some(true),
+            watchlist: Some(vec![
+                WatchEntry {
+                    url: "example.com/path".to_string(),
+                    ..Default::default()
+                },
+                WatchEntry {
+                    url: "https://example.com/path".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        });
+        assert!(duplicate.is_err());
+        assert!(!mgr.get_state().auto_fix_sites);
+        assert_eq!(mgr.get_state().watchlist.len(), 2);
+
+        let invalid = mgr.update_settings(SettingsPatch {
+            watchlist: Some(vec![WatchEntry {
+                url: "ftp://example.net/".to_string(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        assert!(invalid.is_err());
+        assert_eq!(mgr.get_state().watchlist.len(), 2);
+        assert!(state
+            .watchlist
+            .iter()
+            .any(|entry| entry.url == "https://example.com/path"));
+        assert!(state
+            .watchlist
+            .iter()
+            .any(|entry| entry.id == "catalog:youtube"));
+
+        mgr.mutate_and_persist(|st| {
+            st.site_fix_decisions = vec![SiteFixDecision {
+                watch_id: "catalog:youtube".to_string(),
+                domain: "YouTube.COM.".to_string(),
+                route: Some("vpn".to_string()),
+                source: "auto_fix".to_string(),
+                reason: "TLS reset".to_string(),
+                status: "broken".to_string(),
+                consecutive_failures: 2,
+                ..Default::default()
+            }];
+            st.domain_rules = vec![DomainRouteRule {
+                domain_suffix: "*.Example.org".to_string(),
+                route: "vpn".to_string(),
+                source: "auto_fix".to_string(),
+            }];
+        })
+        .unwrap();
+
+        let reloaded = AppManager::new(paths).get_state();
+        assert!(!reloaded.auto_fix_sites);
+        assert_eq!(reloaded.watchlist.len(), 2);
+        assert_eq!(reloaded.site_fix_decisions[0].domain, "youtube.com");
+        assert_eq!(reloaded.domain_rules[0].domain_suffix, "example.org");
+
+        let blob = mgr
+            .export_encrypted_backup("watchlist-test-passphrase".to_string())
+            .unwrap();
+        let restored_dir = tempfile::tempdir().unwrap();
+        let restored_mgr = AppManager::new(test_paths(restored_dir.path()));
+        let restored = restored_mgr
+            .import_encrypted_backup(blob, "watchlist-test-passphrase".to_string())
+            .unwrap();
+        assert!(!restored.auto_fix_sites);
+        assert_eq!(restored.watchlist.len(), 2);
+        assert_eq!(restored.site_fix_decisions.len(), 1);
+        assert_eq!(restored.domain_rules.len(), 1);
+    }
+
+    #[test]
+    fn site_recheck_threshold_and_accelerated_schedule() {
+        let mut state = AppState::default();
+        state.check_interval_minutes = 60;
+        let control = ProbeResult {
+            service_id: "control".to_string(),
+            ok: true,
+            status: Some(204),
+            ..Default::default()
+        };
+        let failed = ProbeResult {
+            service_id: "watch:test".to_string(),
+            url: "https://example.com/".to_string(),
+            ok: false,
+            failure_stage: "tls".to_string(),
+            error: "connection reset".to_string(),
+            ..Default::default()
+        };
+        let observation = |results: Vec<ProbeResult>| SiteObservation {
+            watch_id: "watch:test".to_string(),
+            domain: "example.com".to_string(),
+            results,
+            control: control.clone(),
+        };
+
+        assert!(apply_site_observations(
+            &mut state,
+            vec![observation(vec![failed.clone()])],
+            1_000,
+        ));
+        assert_eq!(state.site_fix_decisions[0].status, "degraded");
+        assert_eq!(state.site_fix_decisions[0].consecutive_failures, 1);
+        assert_eq!(state.site_fix_decisions[0].next_recheck_at, Some(1_060));
+
+        assert!(apply_site_observations(
+            &mut state,
+            vec![observation(vec![failed])],
+            1_060,
+        ));
+        assert_eq!(state.site_fix_decisions[0].status, "broken");
+        assert_eq!(state.site_fix_decisions[0].consecutive_failures, 2);
+        assert_eq!(state.site_fix_decisions[0].next_recheck_at, Some(1_120));
+
+        let plain = ProbeResult {
+            service_id: "watch:test".to_string(),
+            url: "https://example.com/".to_string(),
+            ok: true,
+            status: Some(404),
+            ms: 120,
+            ..Default::default()
+        };
+        assert!(!apply_site_observations(
+            &mut state,
+            vec![observation(vec![plain])],
+            1_120,
+        ));
+        assert_eq!(state.site_fix_decisions[0].status, "inconclusive");
+        assert_eq!(state.site_fix_decisions[0].consecutive_failures, 0);
+        assert_eq!(state.site_fix_decisions[0].next_recheck_at, Some(4_720));
+        assert_eq!(site_next_check_at(1_000, 60, true), 1_060);
+        assert_eq!(site_next_check_at(1_000, 60, false), 4_600);
+    }
+
+    #[tokio::test]
+    async fn tele2drive_bridge_defaults_true_and_patch_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+        assert!(mgr.get_state().tg_proxy.settings.tele2drive_bridge);
+
+        let state = mgr
+            .update_tg_proxy_settings(TgProxySettingsPatch {
+                tele2drive_bridge: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!state.tg_proxy.settings.tele2drive_bridge);
+        assert_eq!(state.tg_proxy.tele2drive.state, "off");
+        assert!(!AppManager::new(paths)
+            .get_state()
+            .tg_proxy
+            .settings
+            .tele2drive_bridge);
     }
 
     #[test]
@@ -4390,7 +8702,7 @@ mod tests {
         let st=mgr.get_state();
         assert_eq!(st.combined_rules.len(),2);
         assert_eq!(st.combined_rules[0].route,"vpn");
-        let (fallback,rules)=crate::combined::effective("zapret","vpn",&st.combined_rules);
+        let (fallback,rules,_domains)=crate::combined::effective("zapret","vpn",&st.combined_rules,&st.domain_rules);
         assert_eq!(fallback,"zapret");
         assert_eq!(rules[0].route,"zapret");
         assert_eq!(rules[1].route,"direct");
@@ -5021,6 +9333,14 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         assert!(updated.tg_proxy.running);
         assert_eq!(updated.tg_proxy.port, port);
 
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_port = occupied.local_addr().unwrap().port();
+        assert!(mgr.update_tg_proxy_settings(TgProxySettingsPatch {
+            host: Some("127.0.0.1".into()), port: Some(bad_port), ..Default::default()
+        }).await.is_err());
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok());
+        assert_eq!(mgr.get_state().tg_proxy.port, port);
+
         let old_secret = updated.tg_proxy.secret.clone();
         let regen = mgr
             .regenerate_tg_proxy_secret()
@@ -5087,7 +9407,226 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
     }
 
     #[tokio::test]
-    async fn combined_mode_transitions_preserve_previous_session_and_reapply_pending_rules() {
+    async fn vpn_route_edit_keeps_session_and_restores_rules_on_save_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+        let res = mgr.import_vpn_profiles(
+            "vless://11111111-2222-3333-4444-555555555555@192.0.2.1:443?security=tls&sni=example.com#Lab".into(), None,
+        ).unwrap();
+        mgr.connect_vpn(res.state.profiles[0].id.clone()).await.unwrap();
+        let session = || mgr.running_vpn.read().unwrap().clone().unwrap();
+        let before = session();
+        let rule = AppRouteRule { process: "browser.exe".into(), route: "vpn".into() };
+        let saved = mgr.save_combined_rules(vec![rule], "direct".into()).await.unwrap();
+        assert!(!saved.combined_pending);
+        assert!(Arc::ptr_eq(&before, &session()));
+        let cfg: serde_json::Value = serde_json::from_slice(&before.bytes).unwrap();
+        let vpn = cfg["route"]["rule_set"].as_array().unwrap().iter()
+            .find(|entry| entry["tag"] == "apps-name-vpn").unwrap()["path"].as_str().unwrap();
+        let previous = std::fs::read(vpn).unwrap();
+        std::fs::remove_file(&paths.state_file).unwrap();
+        std::fs::create_dir(&paths.state_file).unwrap();
+        assert!(mgr.save_combined_rules(vec![], "vpn".into()).await.is_err());
+        assert_eq!(std::fs::read(vpn).unwrap(), previous);
+        assert_eq!(mgr.get_state().combined_rules, saved.combined_rules);
+        assert_eq!(mgr.get_state().combined_default_route, "direct");
+        assert!(Arc::ptr_eq(&before, &session()));
+    }
+
+    #[tokio::test]
+    async fn game_scenarios_rules_and_ip_changes_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+        assert!(mgr.apply_game_scenario("other".into()).await.is_err());
+        for scenario in ["all_games", "faceit_eu", "low_ping", "games_bypass", "normal"] {
+            let state = mgr.apply_game_scenario(scenario.into()).await.unwrap();
+            assert_eq!(state.game_settings.enabled_fixes.is_empty(), scenario == "normal");
+        }
+        let cidr = "198.51.100.0/24";
+        for mode in ["bypass", "exclude"] {
+            let added = mgr.add_custom_game_ip(cidr.into(), mode.into()).await.unwrap().game_settings;
+            let contains = |s: &GameSettings| s.custom_game_ips.iter()
+                .chain(&s.custom_game_exclude_ips).any(|x| x == cidr);
+            assert!(contains(&added));
+            let removed = mgr.remove_custom_game_ip(cidr.into(), mode.into()).await.unwrap().game_settings;
+            assert!(!contains(&removed));
+        }
+        assert!(mgr.add_custom_game_ip(cidr.into(), "other".into()).await.is_err());
+        assert!(mgr.probe_custom_endpoint("".into(), None).await.is_err());
+        let rule = |name: &str| AppRouteRule { process: name.into(), route: "direct".into() };
+        assert!(mgr.save_app_rules(vec![rule("")], "vpn".into()).is_err());
+        let st = mgr.save_app_rules(vec![rule("Lab.exe"), rule("lab.EXE")], "vpn".into()).unwrap();
+        assert_eq!(st.rules.len(), 1);
+        assert!(mgr.save_app_rules(vec![], "other".into()).is_err());
+        drop(mgr);
+        let reopened = AppManager::new(paths).get_state();
+        assert_eq!(reopened.rules, st.rules);
+        assert_eq!(reopened.default_route, "vpn");
+    }
+
+    #[tokio::test]
+    async fn manager_import_rules_games_and_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        let report = mgr.diagnose_installation().await.unwrap();
+        assert!(!report.items.is_empty());
+        assert!(mgr.connect_vpn("missing".into()).await.is_err());
+        assert!(mgr.ping_vpn("missing".into()).await.is_err());
+        assert!(mgr.ping_vpn_batch(vec![]).await.is_err());
+        assert!(mgr.ping_vpn_batch(vec!["missing".into(); 33]).await.is_err());
+        assert!(mgr.delete_vpn_group("".into()).await.is_err());
+        let res = mgr.import_vpn_smart(
+            "vless://11111111-2222-3333-4444-555555555555@192.0.2.1:443?security=tls&sni=example.com#Lab".into(),
+            None,
+        ).await.unwrap();
+        assert_eq!(res.added, 1);
+        assert!(mgr.probe_custom_game_server("".into()).await.is_err());
+        let before = mgr.get_state().game_settings.custom_game_ips;
+        assert!(mgr.update_game_settings(GameSettingsPatch {
+            custom_game_ips: Some(vec!["invalid".into()]), ..Default::default()
+        }).await.is_err());
+        assert_eq!(mgr.get_state().game_settings.custom_game_ips, before);
+        let patched = mgr.update_game_settings(GameSettingsPatch {
+            custom_game_ips: Some(vec!["192.0.2.7".into(); 2]),
+            custom_game_exclude_ips: Some(vec!["198.51.100.0/24".into()]),
+            ..Default::default()
+        }).await.unwrap();
+        assert_eq!(patched.game_settings.custom_game_ips.len(), 1);
+        assert!(mgr.apply_game_fix("unknown".into(), true, false).await.is_err());
+        for enabled in [true, false] {
+            let state = mgr.apply_game_fix("faceit_eu_bypass".into(), enabled, false).await.unwrap();
+            assert_eq!(state.game_settings.enabled_fixes.iter().any(|id| id == "faceit_eu_bypass"), enabled);
+        }
+        assert!(!mgr.cancel_scan().await.unwrap().scan.running);
+        let cleared = mgr.clear_history().unwrap();
+        assert!(cleared.history.is_empty());
+        assert_eq!(cleared.profiles.len(), 1);
+        assert!(mgr.delete_vpn_group("manual".into()).await.unwrap().profiles.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "downloads official Zapret packages to temporary storage without loading drivers"]
+    async fn live_zapret_packages_and_updates() {
+        crate::init_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        for engine in ["zapret2", "zapret1"] {
+            mgr.update_settings(SettingsPatch { zapret_engine: Some(engine.into()), ..Default::default() }).unwrap();
+            let st = mgr.install_official_zapret().await.unwrap();
+            assert!(st.zapret_install.installed && st.busy.is_empty());
+            assert!(!st.zapret_active);
+        }
+        let status = mgr.check_updates().await.unwrap().updates;
+        assert!(status.zapret_installed.is_some() && status.zapret2_installed.is_some());
+        assert!(status.zapret_latest.is_some() && status.zapret2_latest.is_some(), "{}", status.error);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires online network diagnostics"]
+    async fn live_diagnostics_and_ipset() {
+        crate::init_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        let network = mgr.diagnose_network().await.unwrap();
+        assert!(!network.items.is_empty());
+        let ips = mgr.update_flowseal_ipset().await.unwrap();
+        assert!(ips.busy.is_empty());
+        let games = mgr.test_game_fixes().await.unwrap();
+        assert!(games.total_count > 0 && games.ok_count <= games.total_count);
+        eprintln!("Game diagnostics {}/{} reachable", games.ok_count, games.total_count);
+        let telegram = mgr.test_tg_proxy().await.unwrap();
+        assert!(telegram.dc2_ws_ok || telegram.dc4_ws_ok);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "downloads official sing-box into a temporary directory"]
+    async fn live_singbox_install_and_detect() {
+        crate::init_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+        let state = mgr.install_singbox().await.unwrap();
+        assert!(state.capabilities.singbox_found);
+        assert!(state.busy.is_empty() && state.tunnel_started_at.is_none());
+        assert_eq!(platform::find_singbox(&paths).unwrap(), paths.data_dir.join("bin/sing-box.exe"));
+        let v = crate::components::versions(&paths, false).await.unwrap();
+        assert!(v["singbox"]["current"].is_string(), "{v}");
+    }
+
+    #[tokio::test]
+    async fn late_vpn_exit_preserves_zapret_without_leaving_stale_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        mgr.emit_ephemeral(|st| {
+            st.mode = "combined".into();
+            st.zapret_active = true;
+            st.active_profile = Some("failed".into());
+            st.tunnel_started_at = Some(42);
+        });
+        let paths = mgr.paths();
+        #[cfg(windows)]
+        for file in ["winws2.exe","WinDivert.dll","WinDivert64.sys","cygwin1.dll"] {
+            std::fs::write(paths.zapret2_dir.join(file), "stub").unwrap();
+        }
+        #[cfg(not(windows))]
+        platform::atomic_write_executable_bytes(&paths.zapret2_dir.join("nfqws2"), b"stub").unwrap();
+        // The official Zapret 2 release supplies these two scripts in addition to the bundled assets.
+        for file in ["zapret-lib.lua", "zapret-antidpi.lua"] {
+            std::fs::write(paths.lua_dir.join(file), "-- stub").unwrap();
+        }
+        // The test platform simulates a dropped VPN guard. The manager must
+        // re-prepare standalone Zapret from the bundled preset.
+        mgr.reconcile_combined_session().await.unwrap();
+        let st = mgr.get_state();
+        assert_eq!(st.mode, "zapret");
+        assert!(st.zapret_active);
+        assert!(st.active_profile.is_none());
+        assert!(st.tunnel_started_at.is_none());
+        assert!(mgr.running_vpn.read().unwrap().is_none());
+        let staged = mgr.save_combined_rules(vec![], "direct".into()).await.unwrap();
+        assert!(staged.combined_pending);
+        let active = mgr.set_mode("zapret".into()).await.unwrap();
+        assert!(!active.combined_pending && active.tunnel_started_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn live_process_rules_surround_specific_domains_and_preserve_pending_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+        let domain = |host: &str, route: &str| DomainRouteRule {
+            domain_suffix: host.into(), route: route.into(), source: "manual".into(),
+        };
+        let res = mgr.import_vpn_profiles(
+            "vless://11111111-2222-3333-4444-555555555555@192.0.2.1:443?security=tls&sni=example.com#Lab".into(), None,
+        ).unwrap();
+        let id = res.state.profiles[0].id.clone();
+        let rules = vec![domain("example.org", "vpn"), domain("chat.example.org", "direct")];
+        mgr.save_domain_rules(rules.clone()).await.unwrap();
+        mgr.connect_vpn(id).await.unwrap();
+        let cfg: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(paths.config_dir.join("sing-box.json")).unwrap()
+        ).unwrap();
+        let routes = cfg["route"]["rules"].as_array().unwrap();
+        let process = routes.iter().position(|r| r["rule_set"][0] == "apps-name-vpn").unwrap();
+        let sub = routes.iter().position(|r| r["domain_suffix"][0] == "chat.example.org").unwrap();
+        let parent = routes.iter().position(|r| r["domain_suffix"][0] == "example.org").unwrap();
+        let fallback = routes.iter().position(|r| r["rule_set"][0] == "apps-default-vpn").unwrap();
+        assert!(process < sub && sub < parent && parent < fallback);
+        assert!(cfg["dns"]["rules"].as_array().unwrap().iter().any(|r|
+            r["domain_suffix"][0] == "chat.example.org" && r["server"] == "dns-direct"));
+        assert!(mgr.save_domain_rules(vec![]).await.unwrap().combined_pending);
+        assert!(mgr.save_combined_rules(vec![], "vpn".into()).await.unwrap().combined_pending);
+        assert!(!mgr.save_domain_rules(rules).await.unwrap().combined_pending);
+        mgr.set_mode("off".into()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn combined_mode_transitions_preserve_session_and_apply_live_rules() {
         let dir = tempfile::tempdir().unwrap();
         let paths = test_paths(dir.path());
         let mgr = AppManager::new(paths.clone());
@@ -5127,7 +9666,21 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         let config = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(config()["route"]["final"], "direct");
         let changed = mgr.save_combined_rules(vec![make("chat", "zapret")], "vpn".into()).await.unwrap();
-        assert!(changed.combined_pending);
+        assert!(!changed.combined_pending);
+        assert_eq!(changed.tunnel_started_at, active.tunnel_started_at);
+        let source = |tag: &str| {
+            let cfg = config();
+            let entry = cfg["route"]["rule_set"].as_array().unwrap().iter()
+                .find(|r| r["tag"] == tag).unwrap();
+            let data = std::fs::read(entry["path"].as_str().unwrap()).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&data).unwrap()["rules"].clone()
+        };
+        assert_eq!(source("apps-name-zapret").as_array().unwrap().len(), 1);
+        assert_eq!(source("apps-name-vpn"), serde_json::json!([]));
+        assert_eq!(source("apps-default-vpn")[0]["network"], serde_json::json!(["tcp", "udp"]));
+        let direct = mgr.save_combined_rules(vec![make("chat", "direct")], "vpn".into()).await.unwrap();
+        assert!(!direct.combined_pending);
+        assert_eq!(source("apps-name-direct").as_array().unwrap().len(), 1);
         assert_eq!(config()["route"]["final"], "direct");
         let reverted = mgr.save_combined_rules(vec![make("chat", "vpn")], "zapret".into()).await.unwrap();
         assert!(!reverted.combined_pending, "returning to the running rules requires no restart");
@@ -5136,6 +9689,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         assert!(!reconnected.combined_pending);
         assert_eq!(config()["route"]["final"], "vpn");
         assert_eq!(mgr.set_mode("zapret".into()).await.unwrap().mode, "zapret");
+        assert!(mgr.running_vpn.read().unwrap().is_none());
         // Force a write failure after Zapret starts, without touching any real processes.
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
@@ -5204,34 +9758,34 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
     }
 
     #[test]
-    fn window_tray_settings_default_true_and_persist_across_reloads() {
+    fn window_tray_defaults_and_overrides_persist_across_reloads() {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = test_paths(dir.path());
         let mgr = AppManager::new(paths.clone());
 
         let initial = mgr.get_state();
         assert!(initial.close_to_tray);
-        assert!(initial.minimize_to_tray);
+        assert!(!initial.minimize_to_tray);
         assert_eq!(mgr.window_prefs().0, true);
-        assert_eq!(mgr.window_prefs().1, true);
+        assert!(!mgr.window_prefs().1);
 
         let updated = mgr
             .update_settings(SettingsPatch {
                 close_to_tray: Some(false),
-                minimize_to_tray: Some(false),
+                minimize_to_tray: Some(true),
                 ..Default::default()
             })
             .expect("update window tray settings");
         assert!(!updated.close_to_tray);
-        assert!(!updated.minimize_to_tray);
+        assert!(updated.minimize_to_tray);
         assert_eq!(mgr.window_prefs().0, false);
-        assert_eq!(mgr.window_prefs().1, false);
+        assert!(mgr.window_prefs().1);
 
         // Reload fresh AppManager from state.json and confirm persistence
         let reloaded = AppManager::new(paths);
         let rs = reloaded.get_state();
         assert!(!rs.close_to_tray);
-        assert!(!rs.minimize_to_tray);
+        assert!(rs.minimize_to_tray);
     }
 
     #[test]
@@ -5346,6 +9900,81 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         assert_eq!(after_del.profiles.len(), 1);
         assert_eq!(after_del.profiles[0].id, "id-m");
         assert!(after_del.active_profile.is_none());
+    }
+
+    #[test]
+    fn boot_report_is_recorded_once_per_boot_and_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+        mgr.mutate_and_persist(|st| {
+            st.mode = "zapret".into();
+            st.zapret_active = true;
+            st.domain_rules.push(DomainRouteRule { domain_suffix: "telegram.org".into(), route: "vpn".into(), source: "auto_fix".into() });
+        }).unwrap();
+        mgr.record_boot_report();
+        let first = mgr.get_state().boot_report.expect("boot report");
+        assert!(first.zapret_raised);
+        assert_eq!(first.vpn_domains, vec!["telegram.org".to_string()]);
+        mgr.record_boot_report();
+        assert_eq!(mgr.get_state().boot_report.unwrap().created_at, first.created_at);
+        assert!(AppManager::new(paths).get_state().boot_report.is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live public YouTube service endpoints"]
+    async fn live_site_doctor_youtube_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        let report = mgr.diagnose_site("https://youtube.com/".into()).await.unwrap();
+        assert_eq!(report.service_name.as_deref(), Some("YouTube"));
+        assert!(report.related.len() >= 5);
+        for part in &report.related {
+            println!("{} {:?} {} {}", part.url, part.status, part.failure_stage, part.ms);
+        }
+        assert!(report.related.iter().any(|r| r.url.contains("youtube.googleapis.com") && r.status == Some(200)));
+        assert!(report.related.iter().any(|r| r.url.contains("googlevideo.com") && r.status == Some(204)));
+    }
+
+    #[tokio::test]
+    async fn ping_batch_local_profiles_publishes_once_per_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let accept = tokio::spawn(async move {
+            while server.accept().await.is_ok() {}
+        });
+        let profiles: Vec<VpnProfileSecret> = (0..96).map(|id| serde_json::from_value(serde_json::json!({
+            "id":id.to_string(),"name":"local","kind":"vless",
+            "outbound":{"server":"127.0.0.1","server_port":port}
+        })).unwrap()).collect();
+        let ids: Vec<_> = profiles.iter().map(|p| p.id.clone()).collect();
+        mgr.state.write().unwrap().profiles=profiles.iter().map(|p|p.to_summary(None)).collect();
+        *mgr.secrets.write().unwrap()=profiles;
+        let revision=mgr.get_state().revision;
+        let start=Instant::now();
+        for group in ids.chunks(32) {
+            mgr.ping_vpn_batch(group.to_vec()).await.unwrap();
+        }
+        let state=mgr.get_state();
+        println!("96 loopback TCP probes in {:?}, {} state writes",start.elapsed(),state.revision-revision);
+        assert_eq!(state.revision-revision,3);
+        assert_eq!(state.profiles.len(),96);
+        assert!(state.profiles.iter().all(|p| p.ping.as_ref().is_some_and(|r|r.ok)));
+        accept.abort();
+    }
+
+    #[tokio::test]
+    async fn site_doctor_rejects_garbage_and_recovery_suppresses_this_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        assert!(mgr.diagnose_site("not a url at all".into()).await.is_err());
+        let state = mgr.recover_network().await.expect("recover");
+        assert_eq!(state.mode, "off");
+        assert!(!state.zapret_active);
+        assert!(state.boot_suppression.is_some_and(|s| s.manual_off && s.boot_id == current_boot_id()));
+        assert_eq!(state.history[0].event, "recover");
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 
-Write-Host "[zhub 1.0] Building React/TypeScript UI..." -ForegroundColor Cyan
+Write-Host "[zhub 1.1] Building React/TypeScript UI..." -ForegroundColor Cyan
 Push-Location "$Root\ui"
 try {
     if (-not (Test-Path "node_modules")) {
@@ -14,13 +14,13 @@ try {
     Pop-Location
 }
 
-Write-Host "[zhub 1.0] Running Rust workspace tests..." -ForegroundColor Cyan
+Write-Host "[zhub 1.1] Running Rust workspace tests..." -ForegroundColor Cyan
 Push-Location $Root
 try {
     cargo test --workspace
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "[zhub 1.0] Building native release binaries (zhub.exe + zhub-daemon.exe)..." -ForegroundColor Cyan
+    Write-Host "[zhub 1.1] Building native release binaries (zhub.exe + zhub-daemon.exe)..." -ForegroundColor Cyan
     cargo build --release -p zhub-tauri --features custom-protocol
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     cargo build --release -p zhub-daemon

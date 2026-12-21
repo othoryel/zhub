@@ -321,6 +321,12 @@ pub struct HistoryEntry {
     pub event: String,
     pub detail: String,
     pub ok: bool,
+    #[serde(default)]
+    pub watch_id: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub route: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -499,6 +505,121 @@ pub struct ServiceCatalogItem {
     pub supports_cdn: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "snake_case")]
+pub struct WatchEntry {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+    pub catalog_id: Option<String>,
+    pub pinned_route: Option<String>,
+    pub excluded: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "snake_case")]
+pub struct DomainRouteRule {
+    pub domain_suffix: String,
+    pub route: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "snake_case")]
+pub struct SiteFixDecision {
+    pub watch_id: String,
+    pub domain: String,
+    pub route: Option<String>,
+    pub source: String,
+    pub reason: String,
+    pub status: String,
+    pub consecutive_failures: u32,
+    pub decided_at: Option<u64>,
+    pub last_checked_at: Option<u64>,
+    pub next_recheck_at: Option<u64>,
+    pub cooldown_until: Option<u64>,
+    pub strategy_id: Option<String>,
+    pub profile_id: Option<String>,
+    pub manual_pin: bool,
+    pub retry_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "snake_case")]
+pub struct SiteFixOutcome {
+    pub watch_id: String,
+    pub domain: String,
+    pub status: String,
+    pub route: Option<String>,
+    pub strategy_id: Option<String>,
+    pub profile_id: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "snake_case")]
+pub struct SubscriptionMeta {
+    pub subscription_id: String,
+    pub upload: Option<u64>,
+    pub download: Option<u64>,
+    pub total: Option<u64>,
+    pub expire: Option<u64>,
+    pub updated_at: u64,
+    pub next_refresh_at: Option<u64>,
+    pub retry_count: u32,
+    pub last_error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "snake_case")]
+pub struct SiteDoctorReport {
+    pub service_name: Option<String>,
+    pub related: Vec<ProbeResult>,
+    pub url: String,
+    pub domain: String,
+    pub verdict: String,
+    pub failure_stage: String,
+    pub suggested_route: String,
+    pub suggested_domains: Vec<String>,
+    pub items: Vec<DiagnosticItem>,
+    pub probe: Option<ProbeResult>,
+    pub control_ok: bool,
+    pub checked_at: u64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "snake_case")]
+pub struct BootReport {
+    pub boot_id: String,
+    pub zapret_raised: bool,
+    pub strategy: String,
+    pub tg_proxy_ok: bool,
+    pub auto_fixes: u32,
+    pub detail: String,
+    pub created_at: u64,
+    pub mode: String,
+    pub monitored_ok: u32,
+    pub monitored_total: u32,
+    pub vpn_domains: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteFailure {
+    Healthy,
+    Degraded,
+    Broken,
+    NetworkDown,
+    Inconclusive,
+}
+
+impl Default for SiteFailure {
+    fn default() -> Self {
+        Self::Inconclusive
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub struct StrategyItem {
@@ -643,6 +764,10 @@ pub struct SettingsPatch {
     pub notifications: Option<bool>,
     pub simple_mode: Option<bool>,
     pub autostart: Option<bool>,
+    pub zapret_on_boot: Option<bool>,
+    pub startup_vpn_profile: Option<String>,
+    pub site_hosts: Option<HashMap<String, Vec<String>>>,
+    pub auto_fix_sites: Option<bool>,
     pub start_minimized: Option<bool>,
     pub close_to_tray: Option<bool>,
     pub minimize_to_tray: Option<bool>,
@@ -651,6 +776,7 @@ pub struct SettingsPatch {
     pub favorite_services: Option<Vec<String>>,
     pub favorite_strategies: Option<Vec<String>>,
     pub custom_domains: Option<Vec<String>>,
+    pub watchlist: Option<Vec<WatchEntry>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -661,6 +787,41 @@ pub struct UiPrefsPatch {
     pub accent_source: Option<String>,
     pub custom_accent: Option<String>,
     pub effect_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub struct BootSuppression {
+    pub boot_id: String,
+    pub manual_off: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub struct AutostartReport {
+    #[serde(default = "default_autostart_environment")]
+    pub environment: String,
+    #[serde(default)]
+    pub xdg_entry: bool,
+    #[serde(default)]
+    pub session_entry: Option<String>,
+    #[serde(default)]
+    pub detail: String,
+}
+
+fn default_autostart_environment() -> String {
+    "unknown".to_string()
+}
+
+impl Default for AutostartReport {
+    fn default() -> Self {
+        Self {
+            environment: default_autostart_environment(),
+            xdg_entry: false,
+            session_entry: None,
+            detail: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -851,7 +1012,7 @@ pub struct GameTestReport {
 }
 
 fn default_tg_proxy_host() -> String {
-    "0.0.0.0".to_string()
+    "127.0.0.1".to_string()
 }
 
 fn default_tg_proxy_port() -> u16 {
@@ -877,6 +1038,8 @@ pub struct TgProxySettings {
     pub fallback_cfproxy: bool,
     #[serde(default)]
     pub custom_cf_domains: Vec<String>,
+    #[serde(default = "default_true")]
+    pub tele2drive_bridge: bool,
 }
 
 impl Default for TgProxySettings {
@@ -888,6 +1051,7 @@ impl Default for TgProxySettings {
             secret: String::new(),
             fallback_cfproxy: default_tg_proxy_fallback_cf(),
             custom_cf_domains: Vec::new(),
+            tele2drive_bridge: true,
         }
     }
 }
@@ -901,12 +1065,43 @@ pub struct TgProxySettingsPatch {
     pub secret: Option<String>,
     pub fallback_cfproxy: Option<bool>,
     pub custom_cf_domains: Option<Vec<String>>,
+    pub tele2drive_bridge: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub struct Tele2DriveStatus {
+    #[serde(default = "default_tele2drive_state")]
+    pub state: String,
+    #[serde(default)]
+    pub config_path: String,
+    #[serde(default)]
+    pub listener_ok: bool,
+    #[serde(default)]
+    pub detail: String,
+}
+
+fn default_tele2drive_state() -> String {
+    "off".to_string()
+}
+
+impl Default for Tele2DriveStatus {
+    fn default() -> Self {
+        Self {
+            state: default_tele2drive_state(),
+            config_path: String::new(),
+            listener_ok: false,
+            detail: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub struct TgProxyStatus {
     pub running: bool,
+    #[serde(default)]
+    pub helper_running: bool,
     pub host: String,
     pub port: u16,
     pub secret: String,
@@ -926,6 +1121,8 @@ pub struct TgProxyStatus {
     pub bytes_up: u64,
     pub bytes_down: u64,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub tele2drive: Tele2DriveStatus,
     pub settings: TgProxySettings,
 }
 
@@ -998,10 +1195,28 @@ pub struct AppState {
     pub notifications: bool,
     pub simple_mode: bool,
     pub autostart: bool,
+    #[serde(default = "default_true")]
+    pub zapret_on_boot: bool,
+    #[serde(default)]
+    pub startup_vpn_profile: String,
+    #[serde(default)]
+    pub site_hosts: HashMap<String, Vec<String>>,
+    #[serde(default = "default_true")]
+    pub auto_fix_sites: bool,
+    #[serde(default)]
+    pub boot_suppression: Option<BootSuppression>,
+    #[serde(default)]
+    pub boot_rise_done_boot_id: Option<String>,
+    #[serde(default)]
+    pub boot_report: Option<BootReport>,
+    #[serde(default)]
+    pub subscriptions: HashMap<String, SubscriptionMeta>,
     pub start_minimized: bool,
+    #[serde(default)]
+    pub autostart_report: AutostartReport,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub minimize_to_tray: bool,
     pub next_check_at: Option<u64>,
     pub checked_at: Option<u64>,
@@ -1011,6 +1226,12 @@ pub struct AppState {
     pub favorite_services: Vec<String>,
     pub favorite_strategies: Vec<String>,
     pub custom_domains: Vec<String>,
+    #[serde(default)]
+    pub watchlist: Vec<WatchEntry>,
+    #[serde(default)]
+    pub site_fix_decisions: Vec<SiteFixDecision>,
+    #[serde(default)]
+    pub domain_rules: Vec<DomainRouteRule>,
     pub results: HashMap<String, Vec<ProbeResult>>,
     pub ratings: HashMap<String, StrategyRating>,
     pub scan: ScanProgress,
@@ -1075,9 +1296,18 @@ impl Default for AppState {
             notifications: true,
             simple_mode: false,
             autostart: false,
+            zapret_on_boot: true,
+            startup_vpn_profile: String::new(),
+            site_hosts: HashMap::new(),
+            auto_fix_sites: true,
+            boot_suppression: None,
+            boot_rise_done_boot_id: None,
+            boot_report: None,
+            subscriptions: HashMap::new(),
             start_minimized: false,
+            autostart_report: AutostartReport::default(),
             close_to_tray: true,
-            minimize_to_tray: true,
+            minimize_to_tray: false,
             next_check_at: None,
             checked_at: None,
             active_strategy: String::new(),
@@ -1091,6 +1321,9 @@ impl Default for AppState {
             favorite_services: vec!["youtube".to_string(), "discord".to_string()],
             favorite_strategies: Vec::new(),
             custom_domains: Vec::new(),
+            watchlist: Vec::new(),
+            site_fix_decisions: Vec::new(),
+            domain_rules: Vec::new(),
             results: HashMap::new(),
             ratings: HashMap::new(),
             scan: ScanProgress::default(),

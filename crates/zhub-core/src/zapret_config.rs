@@ -1021,7 +1021,12 @@ where
             } else {
                 rule.hostlist_file.as_str()
             };
-            tokens.push(format!("--hostlist={}", list_path(name)));
+            if expand_placeholders && name == ALT_GENERAL {
+                tokens.push(format!("--hostlist={}", list_path("list-general.txt")));
+                tokens.push(format!("--hostlist={}", list_path("zapret-hosts-user.txt")));
+            } else {
+                tokens.push(format!("--hostlist={}", list_path(name)));
+            }
         }
         "auto_hostlist" => {
             let name = if rule.hostlist_file.is_empty() {
@@ -1189,6 +1194,10 @@ pub fn render_linux_config(cfg: &ZapretConfig, zapret_root: &str) -> ZhubResult<
     Ok(lines.join("\n"))
 }
 
+// V1 persists a single filename per rule. Expand this internal marker only
+// when building runtime arguments, so saving cannot discard either list.
+pub(crate) const ALT_GENERAL: &str = "zhub-alt-general.txt";
+
 pub fn compile_winws_args(
     cfg: &ZapretConfig,
     _zapret_dir: &Path,
@@ -1330,12 +1339,16 @@ pub fn preview_winws_command(
     fake_dir: &Path,
 ) -> ZhubResult<String> {
     let args = compile_winws_args(cfg, zapret_dir, lists_dir, fake_dir)?;
+    Ok(format_winws_command(&args))
+}
+
+pub(crate) fn format_winws_command(args: &[String]) -> String {
     let mut parts = Vec::with_capacity(args.len() + 1);
     parts.push(quote_win_arg("winws.exe"));
-    for arg in &args {
+    for arg in args {
         parts.push(quote_win_arg(arg));
     }
-    Ok(parts.join(" "))
+    parts.join(" ")
 }
 
 pub fn encode_strategy_link(name: &str, cfg: &ZapretConfig) -> ZhubResult<String> {
@@ -2048,9 +2061,17 @@ fn validate_path_inside_dir(raw_path: &str, allowed_dir: &Path, flag: &str) -> Z
         ));
     }
 
+    // Windows presets use backslash separators even when preview-compiled on
+    // Linux. Normalize only for host filesystem checks; the emitted token
+    // keeps the target-OS form.
+    #[cfg(windows)]
+    let target_for_fs = raw_path.to_string();
+    #[cfg(not(windows))]
+    let target_for_fs = raw_path.replace('\\', "/");
+
     // Check canonical containment when both target (or its parent) and allowed_dir exist on disk
     if let Ok(canon_dir) = std::fs::canonicalize(allowed_dir) {
-        let target_path = Path::new(raw_path);
+        let target_path = Path::new(&target_for_fs);
         if let Ok(meta) = std::fs::symlink_metadata(target_path) {
             if meta.file_type().is_symlink() {
                 return Err(ZhubError::Security(format!(
@@ -3430,7 +3451,7 @@ mod tests {
             .into_iter()
             .filter(|s| s.engine == "zapret1")
             .collect();
-        assert_eq!(strategies.len(), 18);
+        assert_eq!(strategies.len(), if cfg!(windows) { 24 } else { 18 });
         let mut clean_roundtrip_count = 0usize;
 
         for item in &strategies {

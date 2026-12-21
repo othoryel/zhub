@@ -1,7 +1,7 @@
 use crate::error::{ZhubError, ZhubResult};
 use crate::types::{
-    Capabilities, DiagnosticItem, DiagnosticReport, InstalledApp, NetworkReport, ZapretConfig,
-    ZapretInstallStatus,
+    AutostartReport, Capabilities, DiagnosticItem, DiagnosticReport, InstalledApp, NetworkReport,
+    ZapretConfig, ZapretInstallStatus,
 };
 use rand::Rng;
 use std::collections::HashSet;
@@ -589,16 +589,22 @@ fn parse_autostart_desktop_entry(content: &str) -> (bool, bool) {
 }
 
 #[cfg(not(windows))]
-fn linux_autostart_desktop_path() -> ZhubResult<PathBuf> {
-    let config_root = std::env::var_os("XDG_CONFIG_HOME")
+fn autostart_config_home() -> ZhubResult<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(dirs::config_dir)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .ok_or_else(|| {
             ZhubError::Platform("Unable to determine XDG config directory for autostart".to_string())
-        })?;
-    Ok(config_root.join("autostart").join("zhub.desktop"))
+        })
+}
+
+#[cfg(not(windows))]
+fn linux_autostart_desktop_path() -> ZhubResult<PathBuf> {
+    Ok(autostart_config_home()?
+        .join("autostart")
+        .join("zhub.desktop"))
 }
 
 pub fn get_autostart_status() -> (bool, bool) {
@@ -622,20 +628,708 @@ pub fn get_autostart_status() -> (bool, bool) {
 
     #[cfg(not(windows))]
     {
-        let Ok(path) = linux_autostart_desktop_path() else {
-            return (false, false);
-        };
-        if !path.is_file() {
-            return (false, false);
-        }
-        match fs::read_to_string(&path) {
-            Ok(content) => parse_autostart_desktop_entry(&content),
+        match detect_autostart_env() {
+            Ok(env) => autostart_status_with_env(&env),
             Err(_) => (false, false),
         }
     }
 }
 
+#[cfg(not(windows))]
+const AUTOSTART_BEGIN: &str = ">>> zhub autostart >>>";
+#[cfg(not(windows))]
+const AUTOSTART_END: &str = "<<< zhub autostart <<<";
+#[cfg(not(windows))]
+const AUTOSTART_SYSTEMD_UNIT: &str = "zhub-autostart.service";
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AutostartEnv {
+    config_home: PathBuf,
+    exe_path: PathBuf,
+    current_desktop: String,
+    session_desktop: String,
+    hyprland: bool,
+    sway: bool,
+    niri: bool,
+    graphical_session: bool,
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutostartKind {
+    Ryoku,
+    Hyprland,
+    SystemdUser,
+    Sway,
+    Niri,
+    Xdg,
+}
+
+#[cfg(not(windows))]
+impl AutostartKind {
+    fn environment(self) -> &'static str {
+        match self {
+            Self::Ryoku => "hyprland-ryoku",
+            Self::Hyprland => "hyprland",
+            Self::SystemdUser => "systemd-user",
+            Self::Sway => "sway",
+            Self::Niri => "niri",
+            Self::Xdg => "xdg",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ryoku => "Ryoku Hyprland",
+            Self::Hyprland => "Hyprland",
+            Self::SystemdUser => "systemd user",
+            Self::Sway => "Sway",
+            Self::Niri => "niri",
+            Self::Xdg => "XDG",
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn autostart_exe_path() -> ZhubResult<PathBuf> {
+    std::env::var_os("APPIMAGE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(std::env::current_exe)
+        .map_err(|e| {
+            ZhubError::Platform(format!("Failed to resolve current executable path: {e}"))
+        })
+}
+
+#[cfg(not(windows))]
+fn systemd_graphical_session_active() -> bool {
+    Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "graphical-session.target"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn detect_autostart_env() -> ZhubResult<AutostartEnv> {
+    let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let session_desktop = std::env::var("XDG_SESSION_DESKTOP").unwrap_or_default();
+    let desktop = format!("{current_desktop} {session_desktop}").to_ascii_lowercase();
+    let env_nonempty = |key: &str| {
+        std::env::var_os(key)
+            .map(|value| !value.is_empty())
+            .unwrap_or(false)
+    };
+    Ok(AutostartEnv {
+        config_home: autostart_config_home()?,
+        exe_path: autostart_exe_path()?,
+        hyprland: env_nonempty("HYPRLAND_INSTANCE_SIGNATURE") || desktop.contains("hyprland"),
+        sway: env_nonempty("SWAYSOCK") || desktop.contains("sway"),
+        niri: env_nonempty("NIRI_SOCKET") || desktop.contains("niri"),
+        graphical_session: systemd_graphical_session_active(),
+        current_desktop,
+        session_desktop,
+    })
+}
+
+#[cfg(not(windows))]
+fn autostart_kind(env: &AutostartEnv) -> AutostartKind {
+    let desktop = format!("{} {}", env.current_desktop, env.session_desktop).to_ascii_lowercase();
+    let xdg_only = desktop.contains("gnome")
+        || desktop.contains("kde")
+        || desktop.contains("plasma")
+        || desktop.contains("xfce");
+    // A native compositor mechanism wins over a merely active
+    // graphical-session.target: Ryoku/Hyprland, Sway and niri sessions can
+    // have that target active without being uwsm-managed, and picking
+    // systemd there would duplicate the compositor entry.
+    if env.hyprland {
+        if env.config_home.join("hypr").join("user.lua").is_file()
+            || env
+                .config_home
+                .join("hypr")
+                .join("modules")
+                .join("autostart.lua")
+                .is_file()
+        {
+            AutostartKind::Ryoku
+        } else {
+            AutostartKind::Hyprland
+        }
+    } else if env.sway {
+        AutostartKind::Sway
+    } else if env.niri {
+        AutostartKind::Niri
+    } else if env.graphical_session && !xdg_only {
+        AutostartKind::SystemdUser
+    } else {
+        AutostartKind::Xdg
+    }
+}
+
+#[cfg(not(windows))]
+fn autostart_xdg_path(env: &AutostartEnv) -> PathBuf {
+    env.config_home.join("autostart").join("zhub.desktop")
+}
+
+#[cfg(not(windows))]
+fn autostart_session_path(env: &AutostartEnv, kind: AutostartKind) -> Option<PathBuf> {
+    match kind {
+        AutostartKind::Ryoku => Some(env.config_home.join("hypr").join("user.lua")),
+        AutostartKind::Hyprland => Some(env.config_home.join("hypr").join("hyprland.conf")),
+        AutostartKind::SystemdUser => Some(systemd_unit_path(env)),
+        AutostartKind::Sway => Some(env.config_home.join("sway").join("config")),
+        AutostartKind::Niri => Some(env.config_home.join("niri").join("config.kdl")),
+        AutostartKind::Xdg => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn systemd_unit_path(env: &AutostartEnv) -> PathBuf {
+    env.config_home
+        .join("systemd")
+        .join("user")
+        .join(AUTOSTART_SYSTEMD_UNIT)
+}
+
+#[cfg(not(windows))]
+fn systemd_wants_path(env: &AutostartEnv) -> PathBuf {
+    env.config_home
+        .join("systemd")
+        .join("user")
+        .join("graphical-session.target.wants")
+        .join(AUTOSTART_SYSTEMD_UNIT)
+}
+
+#[cfg(not(windows))]
+fn comment_prefix(kind: AutostartKind) -> &'static str {
+    match kind {
+        AutostartKind::Ryoku => "--",
+        AutostartKind::Niri => "//",
+        _ => "#",
+    }
+}
+
+#[cfg(not(windows))]
+fn read_autostart_file(path: &Path) -> ZhubResult<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ZhubError::Platform(format!(
+            "Failed to read autostart config {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+#[cfg(not(windows))]
+fn validate_managed_block(content: &str, path: &Path) -> ZhubResult<()> {
+    if content.contains(AUTOSTART_BEGIN) != content.contains(AUTOSTART_END) {
+        return Err(ZhubError::Platform(format!(
+            "Malformed zhub autostart block in {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn read_managed_candidate(path: &Path) -> ZhubResult<Option<String>> {
+    let content = read_autostart_file(path)?;
+    if let Some(text) = &content {
+        validate_managed_block(text, path)?;
+    }
+    Ok(content)
+}
+
+#[cfg(not(windows))]
+fn managed_block_range(content: &str, prefix: &str) -> Option<(usize, usize)> {
+    let begin = format!("{prefix} {AUTOSTART_BEGIN}");
+    let end_marker = format!("{prefix} {AUTOSTART_END}");
+    let begin_pos = content.find(&begin)?;
+    let line_start = content[..begin_pos]
+        .rfind('\n')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let end_pos = content[begin_pos..].find(&end_marker)? + begin_pos + end_marker.len();
+    let line_end = content[end_pos..]
+        .find('\n')
+        .map(|index| end_pos + index + 1)
+        .unwrap_or(content.len());
+    Some((line_start, line_end))
+}
+
+#[cfg(not(windows))]
+fn upsert_managed_block(content: &str, prefix: &str, body: &str) -> String {
+    let block = format!("{prefix} {AUTOSTART_BEGIN}\n{body}\n{prefix} {AUTOSTART_END}\n");
+    if let Some((start, end)) = managed_block_range(content, prefix) {
+        let mut updated = String::with_capacity(content.len() + block.len());
+        updated.push_str(&content[..start]);
+        updated.push_str(&block);
+        updated.push_str(&content[end..]);
+        updated
+    } else {
+        let mut updated = content.to_string();
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(&block);
+        updated
+    }
+}
+
+#[cfg(not(windows))]
+fn remove_managed_block(content: &str, prefix: &str) -> String {
+    match managed_block_range(content, prefix) {
+        Some((start, end)) => format!("{}{}", &content[..start], &content[end..]),
+        None => content.to_string(),
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_quote(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "_@%+=:,./-".contains(ch))
+    {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(not(windows))]
+fn autostart_command(env: &AutostartEnv, minimized: bool) -> String {
+    let mut command = shell_quote(&env.exe_path.to_string_lossy());
+    if minimized {
+        command.push_str(" --minimized");
+    }
+    command
+}
+
+#[cfg(not(windows))]
+fn lua_string(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('\"', "\\\""))
+}
+
+#[cfg(not(windows))]
+fn kdl_string(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('\"', "\\\""))
+}
+
+#[cfg(not(windows))]
+fn session_body(env: &AutostartEnv, kind: AutostartKind, minimized: bool) -> String {
+    match kind {
+        AutostartKind::Ryoku => format!(
+            "hl.on(\"hyprland.start\", function()\n    hl.exec_cmd({})\nend)",
+            lua_string(&autostart_command(env, minimized))
+        ),
+        AutostartKind::Hyprland => format!("exec-once = {}", autostart_command(env, minimized)),
+        AutostartKind::Sway => format!("exec {}", autostart_command(env, minimized)),
+        AutostartKind::Niri => {
+            let exe = kdl_string(&env.exe_path.to_string_lossy());
+            if minimized {
+                format!("spawn-at-startup {exe} \"--minimized\"")
+            } else {
+                format!("spawn-at-startup {exe}")
+            }
+        }
+        AutostartKind::SystemdUser | AutostartKind::Xdg => String::new(),
+    }
+}
+
+#[cfg(not(windows))]
+fn contains_manual_autostart(content: &str, kind: AutostartKind, exe: &str) -> bool {
+    let unmanaged = remove_managed_block(content, comment_prefix(kind));
+    match kind {
+        AutostartKind::Ryoku => {
+            unmanaged.contains("hyprland.start")
+                && unmanaged.contains("hl.exec_cmd")
+                && unmanaged.contains(exe)
+        }
+        AutostartKind::Hyprland => unmanaged.lines().any(|line| {
+            let trimmed = line.trim();
+            trimmed.starts_with("exec-once") && trimmed.contains(exe)
+        }),
+        AutostartKind::Sway => unmanaged.lines().any(|line| {
+            let trimmed = line.trim();
+            (trimmed.starts_with("exec ") || trimmed.starts_with("exec\t"))
+                && trimmed.contains(exe)
+        }),
+        AutostartKind::Niri => unmanaged.contains("spawn-at-startup") && unmanaged.contains(exe),
+        AutostartKind::SystemdUser | AutostartKind::Xdg => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn systemd_exec_start(env: &AutostartEnv, minimized: bool) -> String {
+    let exe = env.exe_path.to_string_lossy();
+    let quoted = format!(
+        "\"{}\"",
+        exe.replace('\\', "\\\\")
+            .replace('\"', "\\\"")
+            .replace('%', "%%")
+    );
+    if minimized {
+        format!("{quoted} --minimized")
+    } else {
+        quoted
+    }
+}
+
+#[cfg(not(windows))]
+fn systemd_unit_content(env: &AutostartEnv, minimized: bool) -> String {
+    format!(
+        "# Managed by zhub autostart\n[Unit]\nDescription=zhub autostart\nAfter=graphical-session.target\nPartOf=graphical-session.target\n\n[Service]\nType=simple\nExecStart={}\nRestart=no\n\n[Install]\nWantedBy=graphical-session.target\n",
+        systemd_exec_start(env, minimized)
+    )
+}
+
+#[cfg(not(windows))]
+fn validate_systemd_autostart(env: &AutostartEnv) -> ZhubResult<()> {
+    let unit = systemd_unit_path(env);
+    if unit.exists() && !unit.is_file() {
+        return Err(ZhubError::Platform(format!(
+            "Autostart unit path is not a file: {}",
+            unit.display()
+        )));
+    }
+    let wants = systemd_wants_path(env);
+    match fs::symlink_metadata(&wants) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Ok(()),
+        Ok(_) => Err(ZhubError::Platform(format!(
+            "Refusing to replace foreign autostart enablement file: {}",
+            wants.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(not(windows))]
+fn write_systemd_autostart(env: &AutostartEnv, minimized: bool) -> ZhubResult<()> {
+    validate_systemd_autostart(env)?;
+    let unit = systemd_unit_path(env);
+    atomic_write_bytes(&unit, systemd_unit_content(env, minimized).as_bytes(), false)?;
+    let wants = systemd_wants_path(env);
+    if let Some(parent) = wants.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::symlink_metadata(&wants) {
+        Ok(metadata) if metadata.file_type().is_symlink() => fs::remove_file(&wants)?,
+        Ok(_) => {
+            return Err(ZhubError::Platform(format!(
+                "Refusing to replace foreign autostart enablement file: {}",
+                wants.display()
+            )))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../zhub-autostart.service", &wants)?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn remove_systemd_autostart(env: &AutostartEnv) -> ZhubResult<()> {
+    for path in [systemd_wants_path(env), systemd_unit_path(env)] {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn systemd_autostart_present(env: &AutostartEnv) -> bool {
+    systemd_unit_path(env).is_file()
+        && fs::symlink_metadata(systemd_wants_path(env))
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn autostart_candidate_paths(env: &AutostartEnv) -> Vec<PathBuf> {
+    vec![
+        env.config_home.join("hypr").join("user.lua"),
+        env.config_home.join("hypr").join("hyprland.conf"),
+        env.config_home.join("sway").join("config"),
+        env.config_home.join("niri").join("config.kdl"),
+    ]
+}
+
+#[cfg(not(windows))]
+fn validate_managed_candidates(env: &AutostartEnv) -> ZhubResult<()> {
+    for path in autostart_candidate_paths(env) {
+        read_managed_candidate(&path)?;
+    }
+    validate_systemd_autostart(env)
+}
+
+#[cfg(not(windows))]
+fn validate_autostart_target(
+    env: &AutostartEnv,
+    kind: AutostartKind,
+) -> ZhubResult<Option<String>> {
+    match kind {
+        AutostartKind::Xdg | AutostartKind::SystemdUser => Ok(None),
+        AutostartKind::Ryoku => {
+            let path = autostart_session_path(env, kind).expect("ryoku path");
+            match read_managed_candidate(&path)? {
+                Some(content) => Ok(Some(content)),
+                None if env
+                    .config_home
+                    .join("hypr")
+                    .join("modules")
+                    .join("autostart.lua")
+                    .is_file() =>
+                {
+                    Ok(None)
+                }
+                None => Err(ZhubError::Platform(format!(
+                    "Ryoku Hyprland user config not found: {}",
+                    path.display()
+                ))),
+            }
+        }
+        AutostartKind::Hyprland | AutostartKind::Sway | AutostartKind::Niri => {
+            let path = autostart_session_path(env, kind).expect("session path");
+            read_managed_candidate(&path)?.ok_or_else(|| {
+                ZhubError::Platform(format!(
+                    "{} config not found: {}",
+                    kind.label(),
+                    path.display()
+                ))
+            }).map(Some)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn remove_managed_session_entries(
+    env: &AutostartEnv,
+    except: Option<AutostartKind>,
+) -> ZhubResult<()> {
+    let candidates = [
+        (AutostartKind::Ryoku, env.config_home.join("hypr").join("user.lua")),
+        (AutostartKind::Hyprland, env.config_home.join("hypr").join("hyprland.conf")),
+        (AutostartKind::Sway, env.config_home.join("sway").join("config")),
+        (AutostartKind::Niri, env.config_home.join("niri").join("config.kdl")),
+    ];
+    for (candidate_kind, path) in candidates {
+        if Some(candidate_kind) == except {
+            continue;
+        }
+        if let Some(content) = read_managed_candidate(&path)? {
+            let cleaned = remove_managed_block(&content, comment_prefix(candidate_kind));
+            if cleaned != content {
+                atomic_write_bytes(&path, cleaned.as_bytes(), false)?;
+            }
+        }
+    }
+    if except != Some(AutostartKind::SystemdUser) {
+        remove_systemd_autostart(env)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn session_entry_status(
+    env: &AutostartEnv,
+    kind: AutostartKind,
+) -> (Option<String>, bool, Option<String>) {
+    match kind {
+        AutostartKind::Xdg => (None, false, None),
+        AutostartKind::SystemdUser => {
+            if systemd_autostart_present(env) {
+                (Some(systemd_unit_path(env).to_string_lossy().to_string()), false, None)
+            } else {
+                (None, false, None)
+            }
+        }
+        AutostartKind::Ryoku | AutostartKind::Hyprland | AutostartKind::Sway | AutostartKind::Niri => {
+            let path = autostart_session_path(env, kind).expect("session path");
+            match read_managed_candidate(&path) {
+                Ok(Some(content)) => {
+                    let exe = env.exe_path.to_string_lossy().into_owned();
+                    let manual = contains_manual_autostart(&content, kind, &exe);
+                    if content.contains(AUTOSTART_BEGIN) || manual {
+                        (Some(path.to_string_lossy().to_string()), manual, None)
+                    } else {
+                        (None, false, None)
+                    }
+                }
+                Ok(None) => (None, false, None),
+                Err(error) => (None, false, Some(error.to_string())),
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn autostart_report_with_env(env: &AutostartEnv) -> AutostartReport {
+    let kind = autostart_kind(env);
+    let xdg_entry = read_autostart_file(&autostart_xdg_path(env))
+        .ok()
+        .flatten()
+        .map(|content| parse_autostart_desktop_entry(&content).0)
+        .unwrap_or(false);
+    let (session_entry, manual, session_error) = session_entry_status(env, kind);
+    let detail = if let Some(error) = session_error {
+        format!("Could not read session autostart config: {error}")
+    } else if manual {
+        format!(
+            "Manual zhub autostart entry found in {}; zhub will not rewrite it",
+            session_entry.as_deref().unwrap_or_default()
+        )
+    } else if xdg_entry && session_entry.is_some() {
+        format!(
+            "XDG autostart entry and {} session entry are present",
+            kind.label()
+        )
+    } else if xdg_entry && kind == AutostartKind::Xdg {
+        "XDG autostart entry is present".to_string()
+    } else if xdg_entry {
+        "XDG autostart entry is present, but the current session entry is missing".to_string()
+    } else if session_entry.is_some() {
+        "Session autostart entry is present, but the XDG entry is missing".to_string()
+    } else {
+        "Autostart is disabled".to_string()
+    };
+    AutostartReport {
+        environment: kind.environment().to_string(),
+        xdg_entry,
+        session_entry,
+        detail,
+    }
+}
+
+#[cfg(not(windows))]
+fn autostart_status_with_env(env: &AutostartEnv) -> (bool, bool) {
+    let report = autostart_report_with_env(env);
+    let enabled = report.xdg_entry || report.session_entry.is_some();
+    let mut minimized = read_autostart_file(&autostart_xdg_path(env))
+        .ok()
+        .flatten()
+        .map(|content| parse_autostart_desktop_entry(&content).1)
+        .unwrap_or(false);
+    if !minimized {
+        if let Some(path) = &report.session_entry {
+            minimized = read_autostart_file(Path::new(path))
+                .ok()
+                .flatten()
+                .map(|content| content.contains("--minimized"))
+                .unwrap_or(false);
+        }
+    }
+    (enabled, minimized)
+}
+
+#[cfg(not(windows))]
+fn reconcile_autostart_with_env(
+    enabled: bool,
+    minimized: bool,
+    env: &AutostartEnv,
+) -> ZhubResult<AutostartReport> {
+    let kind = autostart_kind(env);
+    validate_managed_candidates(env)?;
+    if enabled {
+        let target_content = validate_autostart_target(env, kind)?;
+        let exe = env.exe_path.to_string_lossy().into_owned();
+        let manual = target_content
+            .as_deref()
+            .map(|content| contains_manual_autostart(content, kind, &exe))
+            .unwrap_or(false);
+        match kind {
+            AutostartKind::Xdg => {}
+            AutostartKind::SystemdUser => write_systemd_autostart(env, minimized)?,
+            AutostartKind::Ryoku
+            | AutostartKind::Hyprland
+            | AutostartKind::Sway
+            | AutostartKind::Niri => {
+                if !manual {
+                    let path = autostart_session_path(env, kind).expect("session path");
+                    let existing = target_content.clone().unwrap_or_default();
+                    let updated = upsert_managed_block(
+                        &existing,
+                        comment_prefix(kind),
+                        &session_body(env, kind, minimized),
+                    );
+                    atomic_write_bytes(&path, updated.as_bytes(), false)?;
+                }
+            }
+        }
+        remove_managed_session_entries(env, Some(kind))?;
+        let entry = format_autostart_desktop_entry(&env.exe_path.to_string_lossy(), minimized);
+        atomic_write_bytes(&autostart_xdg_path(env), entry.as_bytes(), false)?;
+    } else {
+        remove_managed_session_entries(env, None)?;
+        match fs::remove_file(autostart_xdg_path(env)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(autostart_report_with_env(env))
+}
+
+pub fn autostart_report() -> AutostartReport {
+    #[cfg(windows)]
+    {
+        let (enabled, _) = get_autostart_status();
+        AutostartReport {
+            environment: "windows".to_string(),
+            xdg_entry: false,
+            session_entry: None,
+            detail: if enabled {
+                "Windows Run registry autostart is enabled".to_string()
+            } else {
+                "Autostart is disabled".to_string()
+            },
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match detect_autostart_env() {
+            Ok(env) => autostart_report_with_env(&env),
+            Err(error) => AutostartReport {
+                environment: "unknown".to_string(),
+                xdg_entry: false,
+                session_entry: None,
+                detail: error.to_string(),
+            },
+        }
+    }
+}
+
+pub fn reconcile_autostart(enabled: bool, minimized: bool) -> ZhubResult<AutostartReport> {
+    #[cfg(windows)]
+    {
+        set_autostart_legacy(enabled, minimized)?;
+        Ok(autostart_report())
+    }
+    #[cfg(not(windows))]
+    {
+        let env = detect_autostart_env()?;
+        reconcile_autostart_with_env(enabled, minimized, &env)
+    }
+}
+
 pub fn set_autostart(enabled: bool, minimized: bool) -> ZhubResult<()> {
+    reconcile_autostart(enabled, minimized).map(|_| ())
+}
+
+#[allow(dead_code)]
+fn set_autostart_legacy(enabled: bool, minimized: bool) -> ZhubResult<()> {
     #[cfg(windows)]
     {
         use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
@@ -653,6 +1347,8 @@ pub fn set_autostart(enabled: bool, minimized: bool) -> ZhubResult<()> {
             let exe = std::env::current_exe().map_err(|e| {
                 ZhubError::Platform(format!("Failed to resolve current executable path: {e}"))
             })?;
+            let launcher = exe.with_file_name("zhub-startup.exe");
+            let exe = if launcher.is_file() { launcher } else { exe };
             let suffix = if minimized { " --minimized" } else { "" };
             let cmd = format!("\"{}\"{}", exe.display(), suffix);
             run_key.set_value("zhub", &cmd).map_err(|e| {
@@ -744,11 +1440,20 @@ fn read_zapret2_version_file(dir: &Path) -> Option<String> {
 }
 
 fn check_lua_ready(paths: &AppPaths) -> (bool, Vec<String>) {
+    check_lua_ready_with_system(paths, true)
+}
+
+fn check_lua_ready_with_system(
+    paths: &AppPaths,
+    include_system_paths: bool,
+) -> (bool, Vec<String>) {
+    let _ = include_system_paths;
     let mut missing = Vec::new();
     for &file in REQUIRED_LUA_FILES {
         let in_local = is_regular_file(&paths.lua_dir.join(file));
         #[cfg(not(windows))]
-        let in_system = is_regular_file(&Path::new("/opt/zapret2/lua").join(file));
+        let in_system =
+            include_system_paths && is_regular_file(&Path::new("/opt/zapret2/lua").join(file));
         #[cfg(windows)]
         let in_system = false;
 
@@ -809,12 +1514,20 @@ pub fn detect_zapret_install(paths: &AppPaths) -> ZapretInstallStatus {
 }
 
 pub fn detect_zapret_install_for_engine(paths: &AppPaths, engine: &str) -> ZapretInstallStatus {
+    detect_zapret_install_for_engine_with_system(paths, engine, true)
+}
+
+fn detect_zapret_install_for_engine_with_system(
+    paths: &AppPaths,
+    engine: &str,
+    include_system_paths: bool,
+) -> ZapretInstallStatus {
     let active_engine = if engine == "zapret1" {
         "zapret1"
     } else {
         "zapret2"
     };
-    let (lua_ready, missing_lua) = check_lua_ready(paths);
+    let (lua_ready, missing_lua) = check_lua_ready_with_system(paths, include_system_paths);
 
     #[cfg(windows)]
     {
@@ -829,7 +1542,7 @@ pub fn detect_zapret_install_for_engine(paths: &AppPaths, engine: &str) -> Zapre
         let has_writable_winws = v1_candidates
             .iter()
             .any(|d| is_regular_file(&d.join("winws.exe")));
-        if !has_writable_winws {
+        if include_system_paths && !has_writable_winws {
             v1_candidates.extend(vendor_zapret_hint_dirs());
         }
         let v1_chosen_dir = v1_candidates
@@ -906,7 +1619,9 @@ pub fn detect_zapret_install_for_engine(paths: &AppPaths, engine: &str) -> Zapre
                     .join("zapret-hosts-user.txt"),
             );
 
-        let service_active = if active_engine == "zapret2" {
+        let service_active = if !include_system_paths {
+            false
+        } else if active_engine == "zapret2" {
             is_winws2_running()
         } else {
             is_winws_running()
@@ -956,13 +1671,17 @@ pub fn detect_zapret_install_for_engine(paths: &AppPaths, engine: &str) -> Zapre
     #[cfg(not(windows))]
     {
         // --- Zapret v1 detection ---
-        let v1_candidates = [
+        let mut v1_candidates = vec![
             paths.zapret_dir.join("nfqws"),
             paths.zapret_dir.join("nfq").join("nfqws"),
-            PathBuf::from("/opt/zapret/nfq/nfqws"),
-            PathBuf::from("/usr/bin/nfqws"),
-            PathBuf::from("/usr/local/bin/nfqws"),
         ];
+        if include_system_paths {
+            v1_candidates.extend([
+                PathBuf::from("/opt/zapret/nfq/nfqws"),
+                PathBuf::from("/usr/bin/nfqws"),
+                PathBuf::from("/usr/local/bin/nfqws"),
+            ]);
+        }
         let v1_found_bin = v1_candidates
             .iter()
             .find(|p| is_executable_file(p))
@@ -977,17 +1696,26 @@ pub fn detect_zapret_install_for_engine(paths: &AppPaths, engine: &str) -> Zapre
             .as_ref()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
-        let v1_version = read_version_file(&paths.zapret_dir)
-            .or_else(|| read_version_file(Path::new("/opt/zapret")));
+        let v1_version = read_version_file(&paths.zapret_dir).or_else(|| {
+            if include_system_paths {
+                read_version_file(Path::new("/opt/zapret"))
+            } else {
+                None
+            }
+        });
 
         // --- Zapret v2 detection ---
-        let v2_candidates = [
+        let mut v2_candidates = vec![
             paths.zapret2_dir.join("nfqws2"),
             paths.zapret2_dir.join("nfq2").join("nfqws2"),
-            PathBuf::from("/opt/zapret2/nfq2/nfqws2"),
-            PathBuf::from("/usr/bin/nfqws2"),
-            PathBuf::from("/usr/local/bin/nfqws2"),
         ];
+        if include_system_paths {
+            v2_candidates.extend([
+                PathBuf::from("/opt/zapret2/nfq2/nfqws2"),
+                PathBuf::from("/usr/bin/nfqws2"),
+                PathBuf::from("/usr/local/bin/nfqws2"),
+            ]);
+        }
         let v2_found_bin = v2_candidates
             .iter()
             .find(|p| is_executable_file(p))
@@ -1004,19 +1732,28 @@ pub fn detect_zapret_install_for_engine(paths: &AppPaths, engine: &str) -> Zapre
             .as_ref()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
-        let v2_version = read_zapret2_version_file(&paths.zapret2_dir)
-            .or_else(|| read_zapret2_version_file(Path::new("/opt/zapret2")));
+        let v2_version = read_zapret2_version_file(&paths.zapret2_dir).or_else(|| {
+            if include_system_paths {
+                read_zapret2_version_file(Path::new("/opt/zapret2"))
+            } else {
+                None
+            }
+        });
 
-        let config_exists = is_nonempty_regular_file(Path::new("/opt/zapret/config"))
+        let config_exists = (include_system_paths
+            && is_nonempty_regular_file(Path::new("/opt/zapret/config")))
             || is_nonempty_regular_file(&paths.zapret_dir.join("config"))
             || is_nonempty_regular_file(&paths.zapret2_dir.join("config"))
             || is_nonempty_regular_file(&paths.config_dir.join("zapret.config"))
             || is_nonempty_regular_file(&paths.config_dir.join("zapret2.preset"));
         let hostlist_exists = is_regular_file(&paths.lists_dir.join("zapret-hosts-user.txt"))
             || is_regular_file(&paths.lists_dir.join("list-general.txt"))
-            || is_regular_file(Path::new("/opt/zapret/ipset/zapret-hosts-user.txt"));
+            || (include_system_paths
+                && is_regular_file(Path::new("/opt/zapret/ipset/zapret-hosts-user.txt")));
 
-        let service_active = if active_engine == "zapret2" {
+        let service_active = if !include_system_paths {
+            false
+        } else if active_engine == "zapret2" {
             Command::new("systemctl")
                 .args(["is-active", "zapret2"])
                 .stdin(Stdio::null())
@@ -1344,14 +2081,17 @@ pub fn start_zapret_process(
     paths: &AppPaths,
     cfg: &ZapretConfig,
 ) -> ZhubResult<Option<WinwsProcessGuard>> {
-    start_zapret_scoped(paths, cfg, None)
+    start_zapret_scoped(paths, cfg, None, None)
 }
 
 pub(crate) fn start_zapret_scoped(
     paths: &AppPaths,
     cfg: &ZapretConfig,
     scope: Option<&crate::combined::CaptureScope>,
+    preset: Option<(&str, &crate::GameSettings)>,
 ) -> ZhubResult<Option<WinwsProcessGuard>> {
+    #[cfg(not(windows))]
+    let _ = preset;
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::HANDLE;
@@ -1394,23 +2134,27 @@ pub(crate) fn start_zapret_scoped(
             ));
         }
 
-        let args = crate::zapret_config::compile_winws_args(
-            cfg,
-            &paths.zapret_dir,
-            &paths.lists_dir,
-            &paths.fake_dir,
-        )?;
+        let builtin = match preset {
+            Some((id, settings)) => crate::catalog::classic_args(id, cfg, paths, settings)?,
+            None => None,
+        };
+        let args = if let Some(args) = builtin {
+            crate::classic::prepare_assets(paths)?;
+            args
+        } else {
+            crate::zapret_config::compile_winws_args(
+                cfg, &paths.zapret_dir, &paths.lists_dir, &paths.fake_dir,
+            )?
+        };
 
         paths.ensure_dirs()?;
         let args = scoped_winws_args(paths, &winws_path, args, scope)?;
         let log_path = paths.data_dir.join("winws.log");
-        let (stdout_cfg, stderr_cfg) = match File::create(&log_path) {
-            Ok(f) => match f.try_clone() {
-                Ok(f2) => (Stdio::from(f), Stdio::from(f2)),
-                Err(_) => (Stdio::from(f), Stdio::null()),
-            },
-            Err(_) => (Stdio::null(), Stdio::null()),
-        };
+        let log = File::create(&log_path).ok();
+        let stderr_cfg = log.as_ref().and_then(|f| f.try_clone().ok())
+            .map(Stdio::from).unwrap_or_else(Stdio::null);
+        let logging = log.is_some();
+        let stdout_cfg = log.map(Stdio::from).unwrap_or_else(Stdio::null);
 
         let job_handle = create_kill_on_close_job()?;
 
@@ -1462,8 +2206,14 @@ pub(crate) fn start_zapret_scoped(
                 unsafe {
                     windows_sys::Win32::Foundation::CloseHandle(job_handle as HANDLE);
                 }
+                drop(cmd);
+                let detail = if logging {
+                    winws_failure_detail(&log_path)
+                } else {
+                    "не удалось создать winws.log".to_owned()
+                };
                 return Err(ZhubError::Platform(format!(
-                    "winws.exe exited immediately with status {status}"
+                    "winws.exe exited immediately with status {status}: {detail}"
                 )));
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -1615,6 +2365,11 @@ pub fn start_zapret2_process_with_settings(
     start_zapret2_scoped(paths, raw_preset, game_settings, None)
 }
 
+#[cfg(any(windows, test))]
+fn retry_winws2_start(code: Option<i32>, retried: bool) -> bool {
+    code == Some(34) && !retried
+}
+
 pub(crate) fn start_zapret2_scoped(
     paths: &AppPaths,
     raw_preset: &str,
@@ -1698,8 +2453,6 @@ pub(crate) fn start_zapret2_scoped(
             Err(_) => (Stdio::null(), Stdio::null()),
         };
 
-        let job_handle = create_kill_on_close_job()?;
-
         let mut cmd = Command::new(&winws2_path);
         cmd.args(&args)
             .current_dir(&paths.fake_dir)
@@ -1716,49 +2469,44 @@ pub(crate) fn start_zapret2_scoped(
             }
         }
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                unsafe {
-                    windows_sys::Win32::Foundation::CloseHandle(job_handle as HANDLE);
-                }
-                return Err(ZhubError::Platform(format!(
-                    "Failed to launch winws2.exe: {e}"
-                )));
-            }
+        let mut guard = WinwsProcessGuard {
+            child: None,
+            job_handle: create_kill_on_close_job()?,
         };
-
-        unsafe {
-            let assigned = AssignProcessToJobObject(
-                job_handle as HANDLE,
-                child.as_raw_handle() as HANDLE,
-            );
-            if assigned == 0 {
-                let _ = child.kill();
-                let _ = child.wait();
-                windows_sys::Win32::Foundation::CloseHandle(job_handle as HANDLE);
+        let mut retried = false;
+        'launch: loop {
+            let child = cmd.spawn().map_err(|e| {
+                ZhubError::Platform(format!("Failed to launch winws2.exe: {e}"))
+            })?;
+            let handle = guard.job_handle as HANDLE;
+            let child = guard.child.insert(child);
+            if unsafe { AssignProcessToJobObject(handle, child.as_raw_handle() as HANDLE) } == 0 {
                 return Err(ZhubError::Platform(
                     "AssignProcessToJobObject failed for winws2.exe".to_string(),
                 ));
             }
-        }
 
-        for _ in 0..5 {
-            if let Ok(Some(status)) = child.try_wait() {
-                unsafe {
-                    windows_sys::Win32::Foundation::CloseHandle(job_handle as HANDLE);
+            for _ in 0..5 {
+                if let Some(status) = child.try_wait()? {
+                    if retry_winws2_start(status.code(), retried) {
+                        retried = true;
+                        std::thread::sleep(Duration::from_millis(750));
+                        continue 'launch;
+                    }
+                    let detail = read_log_tail(&log_path);
+                    let detail = if detail.is_empty() {
+                        format!("see {}", log_path.display())
+                    } else {
+                        detail.chars().take(300).collect()
+                    };
+                    return Err(ZhubError::Platform(format!(
+                        "winws2.exe exited immediately with status {status}: {detail}"
+                    )));
                 }
-                return Err(ZhubError::Platform(format!(
-                    "winws2.exe exited immediately with status {status}"
-                )));
+                std::thread::sleep(Duration::from_millis(50));
             }
-            std::thread::sleep(Duration::from_millis(50));
+            return Ok(Some(guard));
         }
-
-        Ok(Some(WinwsProcessGuard {
-            child: Some(child),
-            job_handle,
-        }))
     }
 
     #[cfg(not(windows))]
@@ -1932,50 +2680,10 @@ pub fn stop_zapret_process(
     _paths: &AppPaths,
 ) -> ZhubResult<()> {
     // Drops guard -> kills managed child & tears down firewall/Job Object
-    let had_guard = guard.is_some();
+    // A missing guard does not imply ownership of other clients or services.
     *guard = None;
-    // Unit tests use isolated managers and must never stop desktop processes or services.
-    if cfg!(test) {
-        return Ok(());
-    }
-
-    #[cfg(windows)]
-    {
-        if !had_guard {
-            for image in ["winws2.exe", "winws.exe"] {
-                if is_image_running(image) {
-                    let _ = Command::new("taskkill")
-                        .args(["/F", "/IM", image])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
-            }
-        }
-    }
-
     #[cfg(not(windows))]
-    {
-        if !had_guard {
-            for svc in ["zapret2.service", "zapret.service"] {
-                let _ = Command::new("systemctl")
-                    .args(["stop", svc])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            for proc_name in ["nfqws2", "nfqws"] {
-                let _ = Command::new("pkill")
-                    .args(["-TERM", "-x", proc_name])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-        }
+    if !cfg!(test) {
         crate::linux_fw::cleanup_stale_firewall();
     }
 
@@ -2000,6 +2708,41 @@ fn strip_ansi_escapes(text: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+// Keep the latest failed start even when a scan immediately starts another preset.
+#[cfg(any(windows, test))]
+fn winws_failure_detail(path: &Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let read_tail = || -> std::io::Result<Vec<u8>> {
+        let mut file = File::open(path)?;
+        let offset = file.metadata()?.len().saturating_sub(8192);
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = Vec::new();
+        file.take(8192).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let Ok(bytes) = read_tail() else {
+        return "не удалось прочитать winws.log".to_owned();
+    };
+    let text = strip_ansi_escapes(&String::from_utf8_lossy(&bytes));
+    let text = text.trim();
+    let _ = atomic_write_bytes(&path.with_file_name("winws-last-error.log"), text.as_bytes(), false);
+    if text.is_empty() {
+        return "winws.log пуст".to_owned();
+    }
+    let mut lines = text.lines().rev().filter(|line| !line.trim().is_empty());
+    let last = lines.next().unwrap_or_default();
+    let detail = lines.find(|line| {
+        let line = line.to_ascii_lowercase();
+        ["error", "failed", "invalid", "cannot", "unknown", "not found"]
+            .iter().any(|word| line.contains(*word))
+    });
+    let summary = match detail {
+        Some(reason) if reason != last => format!("{last} | {reason}"),
+        _ => last.to_owned(),
+    };
+    summary.chars().take(320).collect()
 }
 
 #[cfg_attr(all(windows, test), allow(dead_code))]
@@ -2130,12 +2873,23 @@ pub fn start_vpn_process(
                         format!("AmneziaWG tunnel failed: {err_msg}")
                     }));
                 }
-                return Ok(Some(VpnProcessGuard {
+                let guard = VpnProcessGuard {
                     child: None,
                     job_handle: 0,
                     awg_binary: Some(bin),
                     awg_tunnel: Some("zhub-awg".to_string()),
-                }));
+                };
+                // On error the guard uninstalls only this tunnel. Do not let
+                // a crash or reboot reconnect a previous ZHub profile.
+                let status = Command::new(r"C:\Windows\System32\sc.exe")
+                    .args(["config", "AmneziaWGTunnel$zhub-awg", "start=", "demand"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                    .status()?;
+                if !status.success() {
+                    return Err(ZhubError::Platform(format!("AmneziaWG manual start: {status}")));
+                }
+                return Ok(Some(guard));
             }
             #[cfg(not(windows))]
             {
@@ -2332,7 +3086,7 @@ pub fn stop_vpn_process(guard: &mut Option<VpnProcessGuard>) -> ZhubResult<()> {
     Ok(())
 }
 
-fn format_hostlist(domains: &[String]) -> String {
+pub(crate) fn format_hostlist(domains: &[String]) -> String {
     let mut seen = HashSet::new();
     let mut lines = Vec::new();
     for raw in domains {
@@ -3421,6 +4175,60 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[cfg(windows)]
+    #[test]
+    fn stopping_one_guard_preserves_other_components() {
+        let temp = TempDir::new().unwrap();
+        let paths = test_paths(temp.path());
+        let spawn = || Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+            .args(["-NonInteractive", "-NoProfile", "-Command", "Start-Sleep -Seconds 20"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().unwrap();
+        let mut zapret = Some(WinwsProcessGuard {
+            child: Some(spawn()), job_handle: create_kill_on_close_job().unwrap(),
+        });
+        let mut vpn = Some(VpnProcessGuard {
+            child: Some(spawn()), job_handle: create_kill_on_close_job().unwrap(),
+            awg_binary: None, awg_tunnel: None,
+        });
+        assert!(!vpn.as_mut().unwrap().exited());
+        stop_vpn_process(&mut vpn).unwrap();
+        assert!(vpn.is_none() && !zapret.as_mut().unwrap().exited());
+        stop_zapret_process(&mut None, &paths).unwrap();
+        assert!(!zapret.as_mut().unwrap().exited());
+        stop_zapret_process(&mut zapret, &paths).unwrap();
+        assert!(zapret.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_component_paths_and_log_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let exe = folder.join("My App.exe");
+        for name in ["My App.exe", "uninstall.exe", "notes.txt"] {
+            fs::write(folder.join(name), "stub").unwrap();
+        }
+        assert_eq!(pick_exe_from_install_location(folder.to_str().unwrap(), "My App").as_deref(), exe.to_str());
+        for s in [format!("\"{}\" --flag", exe.display()), format!("{},0", exe.display())] {
+            assert_eq!(clean_win_exe_path(&s).as_deref(), exe.to_str());
+        }
+        assert!(clean_win_exe_path("relative.exe").is_none());
+        let log = folder.join("log");
+        assert_eq!(read_log_tail(&log), "");
+        fs::write(&log, "first\nsecond\nthird\nfourth\n\x1b[31mlast\x1b[0m").unwrap();
+        assert_eq!(read_log_tail(&log), "second | third | fourth | last");
+        let paths = test_paths(folder);
+        paths.ensure_dirs().unwrap();
+        crate::classic::prepare_assets(&paths).unwrap();
+        for file in crate::classic::PRESETS.files() {
+            let args = crate::classic::arguments(file.contents_utf8().unwrap(), &paths, &crate::GameSettings::default());
+            assert!(args.len() > 5);
+            assert!(args.iter().all(|a| !a.contains("%BIN%") && !a.contains("%LISTS%")));
+        }
+    }
+
     fn test_paths(root: &Path) -> AppPaths {
         AppPaths {
             config_dir: root.join("config"),
@@ -3466,7 +4274,7 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let p = crate::vpn::import_profiles_report("vless://11111111-2222-3333-4444-555555555555@192.0.2.9:443?security=tls&sni=example.com#Lab",None).unwrap().0.remove(0);
         let rules = vec![crate::AppRouteRule {process:"firefox.exe".into(),route:"vpn".into()},crate::AppRouteRule {process:"steam.exe".into(),route:"direct".into()}];
-        let (_,scope) = crate::combined::prepare(&p, rules, "zapret").await.unwrap();
+        let (_,scope) = crate::combined::prepare(&p, rules, vec![], "zapret").await.unwrap();
         for (engine, flag) in [("zapret/winws.exe","--wf-tcp=80,443"),("zapret2/winws2.exe","--wf-tcp-out=80,443")] {
             let bin = root.join(engine);
             let args = scoped_winws_args(&paths,&bin,vec![flag.into(),"--filter-tcp=443".into()],Some(&scope)).unwrap();
@@ -3482,8 +4290,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let paths = test_paths(dir.path());
         paths.ensure_dirs().unwrap();
+        let detect = |engine: &str| {
+            detect_zapret_install_for_engine_with_system(&paths, engine, false)
+        };
 
-        let empty_status = detect_zapret_install(&paths);
+        let empty_status = detect("zapret2");
         assert_eq!(empty_status.engine, "zapret2");
         assert!(!empty_status.installed);
         assert!(!empty_status.v2_installed);
@@ -3500,7 +4311,7 @@ mod tests {
             fs::write(paths.zapret_dir.join("config"), "NFQWS_ENABLE=1\n").unwrap();
             fs::write(paths.lists_dir.join("zapret-hosts-user.txt"), "youtube.com\n").unwrap();
 
-            let v1_status = detect_zapret_install_for_engine(&paths, "zapret1");
+            let v1_status = detect("zapret1");
             assert_eq!(v1_status.engine, "zapret1");
             assert!(v1_status.installed);
             assert!(v1_status.v1_installed);
@@ -3522,7 +4333,7 @@ mod tests {
             }
             fs::write(paths.zapret2_dir.join("zapret2_version.txt"), "v0.9.4.5\n").unwrap();
 
-            let v2_status = detect_zapret_install(&paths);
+            let v2_status = detect("zapret2");
             assert_eq!(v2_status.engine, "zapret2");
             assert!(v2_status.installed);
             assert!(v2_status.v2_installed);
@@ -3539,7 +4350,7 @@ mod tests {
         {
             atomic_write_executable_bytes(&paths.zapret_dir.join("nfqws"), b"stub").unwrap();
             fs::write(paths.zapret_dir.join("zapret_version.txt"), "v72.13\n").unwrap();
-            let v1_status = detect_zapret_install_for_engine(&paths, "zapret1");
+            let v1_status = detect("zapret1");
             assert!(v1_status.installed);
             assert!(v1_status.v1_installed);
             assert_eq!(v1_status.installed_version.as_deref(), Some("v72.13"));
@@ -3549,7 +4360,7 @@ mod tests {
                 fs::write(paths.lua_dir.join(lua), b"-- lua").unwrap();
             }
             fs::write(paths.zapret2_dir.join("zapret2_version.txt"), "v0.9.4.5\n").unwrap();
-            let v2_status = detect_zapret_install(&paths);
+            let v2_status = detect("zapret2");
             assert!(v2_status.installed);
             assert!(v2_status.v2_installed);
             assert!(v2_status.lua_ready);
@@ -3595,6 +4406,26 @@ mod tests {
 
         assert_eq!(parse_autostart_desktop_entry(""), (false, false));
         assert_eq!(parse_autostart_desktop_entry("# Exec=/usr/bin/zhub\n"), (false, false));
+    }
+
+    #[test]
+    fn winws_error_survives_subsequent_launch() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("winws.log");
+        fs::write(&path, b"version\xff\n\x1b[31mfile not found\x1b[0m\n").unwrap();
+        assert_eq!(winws_failure_detail(&path), "file not found");
+        fs::write(&path, b"success").unwrap();
+        let saved = fs::read_to_string(tmp.path().join("winws-last-error.log")).unwrap();
+        assert!(saved.ends_with("file not found"));
+        assert!(!saved.contains('\x1b'));
+    }
+
+    #[test]
+    fn winws2_retries_only_the_first_exit_34() {
+        assert!(retry_winws2_start(Some(34), false));
+        assert!(!retry_winws2_start(Some(34), true));
+        assert!(!retry_winws2_start(Some(1), false));
+        assert!(!retry_winws2_start(None, false));
     }
 
     #[test]
@@ -3737,6 +4568,242 @@ Exec=/usr/bin/should-ignore
             let mode = fs::metadata(&bin_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o755);
         }
+    }
+
+    #[cfg(not(windows))]
+    fn autostart_test_env(root: &Path, desktop: &str) -> AutostartEnv {
+        AutostartEnv {
+            config_home: root.join("config"),
+            exe_path: PathBuf::from("/usr/local/bin/zhub"),
+            current_desktop: desktop.to_string(),
+            session_desktop: String::new(),
+            hyprland: false,
+            sway: false,
+            niri: false,
+            graphical_session: false,
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn write_autostart_fixture(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn autostart_ryoku_managed_block_preserves_foreign_lua_and_disable_removes_only_zhub() {
+        let dir = TempDir::new().unwrap();
+        let mut env = autostart_test_env(dir.path(), "Hyprland");
+        env.hyprland = true;
+        let user_lua = env.config_home.join("hypr/user.lua");
+        write_autostart_fixture(&user_lua, "-- foreign\n");
+
+        let report = reconcile_autostart_with_env(true, true, &env).unwrap();
+        assert_eq!(report.environment, "hyprland-ryoku");
+        assert!(report.xdg_entry);
+        assert_eq!(report.session_entry.as_deref(), Some(user_lua.to_str().unwrap()));
+        let content = fs::read_to_string(&user_lua).unwrap();
+        assert!(content.starts_with("-- foreign\n"));
+        assert!(content.contains("hyprland.start"));
+        assert!(content.contains("hl.exec_cmd"));
+        assert!(content.contains("/usr/local/bin/zhub --minimized"));
+
+        let detected = autostart_report_with_env(&env);
+        assert_eq!(detected.environment, "hyprland-ryoku");
+        assert!(detected.xdg_entry);
+        assert_eq!(detected.session_entry.as_deref(), Some(user_lua.to_str().unwrap()));
+
+        let disabled = reconcile_autostart_with_env(false, true, &env).unwrap();
+        assert!(!disabled.xdg_entry);
+        assert_eq!(disabled.session_entry, None);
+        assert_eq!(fs::read_to_string(&user_lua).unwrap(), "-- foreign\n");
+        assert!(!env.config_home.join("autostart/zhub.desktop").exists());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn autostart_ryoku_creates_user_lua_when_ryoku_module_exists() {
+        let dir = TempDir::new().unwrap();
+        let mut env = autostart_test_env(dir.path(), "Hyprland");
+        env.hyprland = true;
+        write_autostart_fixture(
+            &env.config_home.join("hypr/modules/autostart.lua"),
+            "-- ryoku module\n",
+        );
+
+        let report = reconcile_autostart_with_env(true, false, &env).unwrap();
+        assert_eq!(report.environment, "hyprland-ryoku");
+        let user_lua = env.config_home.join("hypr/user.lua");
+        assert_eq!(report.session_entry.as_deref(), Some(user_lua.to_str().unwrap()));
+        assert!(fs::read_to_string(user_lua).unwrap().contains("zhub autostart"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn autostart_hyprland_classic_block_rewrites_minimized_without_touching_foreign_exec_once() {
+        let dir = TempDir::new().unwrap();
+        let mut env = autostart_test_env(dir.path(), "Hyprland");
+        env.hyprland = true;
+        let config = env.config_home.join("hypr/hyprland.conf");
+        write_autostart_fixture(&config, "exec-once = waybar\n");
+
+        let report = reconcile_autostart_with_env(true, false, &env).unwrap();
+        assert_eq!(report.environment, "hyprland");
+        let content = fs::read_to_string(&config).unwrap();
+        assert!(content.contains("exec-once = waybar"));
+        assert!(content.contains("exec-once = /usr/local/bin/zhub"));
+        assert!(!content.contains("--minimized"));
+
+        reconcile_autostart_with_env(true, true, &env).unwrap();
+        let content = fs::read_to_string(&config).unwrap();
+        assert_eq!(content.matches(">>> zhub autostart >>>").count(), 1);
+        assert!(content.contains("exec-once = waybar"));
+        assert!(content.contains("exec-once = /usr/local/bin/zhub --minimized"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn autostart_systemd_user_unit_is_enabled_and_removed_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let mut env = autostart_test_env(dir.path(), "labwc");
+        env.graphical_session = true;
+        env.exe_path = PathBuf::from("/opt/My Apps/zhub");
+
+        let report = reconcile_autostart_with_env(true, true, &env).unwrap();
+        assert_eq!(report.environment, "systemd-user");
+        assert!(report.xdg_entry);
+        let unit = env.config_home.join("systemd/user/zhub-autostart.service");
+        let wants = env
+            .config_home
+            .join("systemd/user/graphical-session.target.wants/zhub-autostart.service");
+        assert_eq!(report.session_entry.as_deref(), Some(unit.to_str().unwrap()));
+        let content = fs::read_to_string(&unit).unwrap();
+        assert!(content.contains("ExecStart="));
+        assert!(content.contains("/opt/My Apps/zhub"));
+        assert!(content.contains("--minimized"));
+        assert!(content.contains("WantedBy=graphical-session.target"));
+        assert!(fs::symlink_metadata(&wants).unwrap().file_type().is_symlink());
+
+        let disabled = reconcile_autostart_with_env(false, true, &env).unwrap();
+        assert!(!disabled.xdg_entry);
+        assert_eq!(disabled.session_entry, None);
+        assert!(!unit.exists());
+        assert!(!wants.exists());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn autostart_reconcile_removes_stale_managed_session_entry_when_environment_changes() {
+        let dir = TempDir::new().unwrap();
+        let mut env = autostart_test_env(dir.path(), "Hyprland");
+        env.hyprland = true;
+        let config = env.config_home.join("hypr/hyprland.conf");
+        write_autostart_fixture(&config, "exec-once = waybar\n");
+        reconcile_autostart_with_env(true, true, &env).unwrap();
+        assert!(fs::read_to_string(&config).unwrap().contains("zhub autostart"));
+
+        env.hyprland = false;
+        env.current_desktop = "labwc".to_string();
+        env.graphical_session = true;
+        let report = reconcile_autostart_with_env(true, true, &env).unwrap();
+        assert_eq!(report.environment, "systemd-user");
+        let content = fs::read_to_string(&config).unwrap();
+        assert!(content.contains("exec-once = waybar"));
+        assert!(!content.contains("zhub autostart"));
+        assert!(env
+            .config_home
+            .join("systemd/user/zhub-autostart.service")
+            .exists());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn autostart_sway_and_niri_managed_entries_preserve_foreign_config() {
+        let dir = TempDir::new().unwrap();
+
+        let mut sway_env = autostart_test_env(&dir.path().join("sway"), "sway");
+        sway_env.sway = true;
+        let sway_config = sway_env.config_home.join("sway/config");
+        write_autostart_fixture(&sway_config, "exec waybar\n");
+        let sway_report = reconcile_autostart_with_env(true, true, &sway_env).unwrap();
+        assert_eq!(sway_report.environment, "sway");
+        let sway_content = fs::read_to_string(&sway_config).unwrap();
+        assert!(sway_content.contains("exec waybar"));
+        assert!(sway_content.contains("exec /usr/local/bin/zhub --minimized"));
+
+        let mut niri_env = autostart_test_env(&dir.path().join("niri"), "niri");
+        niri_env.niri = true;
+        let niri_config = niri_env.config_home.join("niri/config.kdl");
+        write_autostart_fixture(&niri_config, "// foreign\n");
+        let niri_report = reconcile_autostart_with_env(true, true, &niri_env).unwrap();
+        assert_eq!(niri_report.environment, "niri");
+        let niri_content = fs::read_to_string(&niri_config).unwrap();
+        assert!(niri_content.starts_with("// foreign\n"));
+        assert!(niri_content.contains("spawn-at-startup"));
+        assert!(niri_content.contains("/usr/local/bin/zhub"));
+        assert!(niri_content.contains("--minimized"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn autostart_xdg_only_desktops_do_not_write_session_entries() {
+        let dir = TempDir::new().unwrap();
+        for desktop in ["GNOME", "KDE", "XFCE"] {
+            let root = dir.path().join(desktop.to_ascii_lowercase());
+            let env = autostart_test_env(&root, desktop);
+            let report = reconcile_autostart_with_env(true, true, &env).unwrap();
+            assert_eq!(report.environment, "xdg");
+            assert!(report.xdg_entry);
+            assert_eq!(report.session_entry, None);
+            assert!(env.config_home.join("autostart/zhub.desktop").exists());
+            assert!(!env.config_home.join("hypr").exists());
+            assert!(!env.config_home.join("systemd").exists());
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn autostart_manual_ryoku_entry_is_not_duplicated_or_deleted() {
+        let dir = TempDir::new().unwrap();
+        let mut env = autostart_test_env(dir.path(), "Hyprland");
+        env.hyprland = true;
+        env.graphical_session = true;
+        let user_lua = env.config_home.join("hypr/user.lua");
+        let manual = "hl.on('hyprland.start', function()\n    hl.exec_cmd('/usr/local/bin/zhub --minimized')\nend)\n";
+        write_autostart_fixture(&user_lua, manual);
+
+        let report = reconcile_autostart_with_env(true, false, &env).unwrap();
+        assert_eq!(report.session_entry.as_deref(), Some(user_lua.to_str().unwrap()));
+        assert!(report.detail.to_ascii_lowercase().contains("manual"));
+        assert_eq!(fs::read_to_string(&user_lua).unwrap(), manual);
+        assert!(!env
+            .config_home
+            .join("systemd/user/zhub-autostart.service")
+            .exists());
+
+        let disabled = reconcile_autostart_with_env(false, false, &env).unwrap();
+        assert!(!disabled.xdg_entry);
+        assert_eq!(disabled.session_entry.as_deref(), Some(user_lua.to_str().unwrap()));
+        assert!(disabled.detail.to_ascii_lowercase().contains("manual"));
+        assert_eq!(fs::read_to_string(&user_lua).unwrap(), manual);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn autostart_unreadable_or_missing_session_config_fails_without_partial_xdg_write() {
+        let dir = TempDir::new().unwrap();
+
+        let mut hypr_env = autostart_test_env(&dir.path().join("hypr"), "Hyprland");
+        hypr_env.hyprland = true;
+        fs::create_dir_all(hypr_env.config_home.join("hypr/hyprland.conf")).unwrap();
+        assert!(reconcile_autostart_with_env(true, true, &hypr_env).is_err());
+        assert!(!hypr_env.config_home.join("autostart/zhub.desktop").exists());
+
+        let mut sway_env = autostart_test_env(&dir.path().join("sway"), "sway");
+        sway_env.sway = true;
+        assert!(reconcile_autostart_with_env(true, true, &sway_env).is_err());
+        assert!(!sway_env.config_home.join("autostart/zhub.desktop").exists());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 pkgbase = zhub
 	pkgdesc = Zapret 2, VPN & TG WS Proxy Controller
-	pkgver = 1.0
+	pkgver = 1.1
 	pkgrel = 1
 	url = https://github.com/othoryel/zhub
 	install = zhub.install
@@ -25,7 +25,7 @@ pkgbase = zhub
 	optdepends = iptables-nft: fallback firewall
 	optdepends = openresolv: DNS integration for AmneziaWG
 	options = !lto
-	source = zhub-1.0.tar.gz::https://github.com/othoryel/zhub/archive/refs/tags/v1.0.tar.gz
+	source = zhub-1.1.tar.gz::https://github.com/othoryel/zhub/archive/refs/tags/v1.1.tar.gz
 	sha256sums = SKIP
 
 pkgname = zhub

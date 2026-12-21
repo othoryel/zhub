@@ -1,6 +1,7 @@
 //! Combined routing has its own policy. The ordinary VPN's "direct" rules never participate.
-use crate::{vpn, AppRouteRule, ZhubError, ZhubResult};
+use crate::{catalog, vpn, AppRouteRule, DomainRouteRule, ZhubError, ZhubResult};
 use std::collections::HashSet;
+use std::net::IpAddr;
 
 pub(crate) fn validate(
     rules: Vec<AppRouteRule>,
@@ -59,6 +60,90 @@ pub(crate) fn validate(
         });
     }
     Ok(clean)
+}
+
+pub(crate) fn normalize_domain_suffix(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    if value.starts_with('[') && value.ends_with(']') {
+        return value[1..value.len() - 1]
+            .parse::<IpAddr>()
+            .ok()
+            .map(|ip| ip.to_string());
+    }
+    if let Ok(ip) = value.parse::<IpAddr>() {
+        return Some(ip.to_string());
+    }
+    catalog::sanitize_hostname(value)
+}
+
+pub(crate) fn validate_domain_rules(
+    rules: Vec<DomainRouteRule>,
+) -> ZhubResult<Vec<DomainRouteRule>> {
+    if rules.len() > 4096 {
+        return Err(ZhubError::validation("domain_rules", "Too many domain rules"));
+    }
+    let mut seen = HashSet::new();
+    let mut clean = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let route = rule.route.trim().to_ascii_lowercase();
+        let source = rule.source.trim();
+        if !matches!(route.as_str(), "zapret" | "vpn" | "direct")
+            || source.len() > 64
+            || source.chars().any(char::is_control)
+        {
+            return Err(ZhubError::validation(
+                "domain_rules",
+                "Invalid domain route or source",
+            ));
+        }
+        let domain_suffix = normalize_domain_suffix(&rule.domain_suffix).ok_or_else(|| {
+            ZhubError::validation(
+                "domain_rules",
+                "Use a domain suffix or a single IP address, without a scheme or path",
+            )
+        })?;
+        if !seen.insert(domain_suffix.clone()) {
+            return Err(ZhubError::validation(
+                "domain_rules",
+                "Duplicate domain rule",
+            ));
+        }
+        clean.push(DomainRouteRule {
+            domain_suffix,
+            route,
+            source: if source.is_empty() {
+                "manual".to_string()
+            } else {
+                source.to_string()
+            },
+        });
+    }
+    // Exact IPs first, then the most specific domain suffix, so a subdomain
+    // rule wins over its parent when their routes differ.
+    let specificity = |rule: &DomainRouteRule| {
+        if rule.domain_suffix.parse::<IpAddr>().is_ok() {
+            (2usize, usize::MAX, rule.domain_suffix.len())
+        } else {
+            (
+                1usize,
+                rule.domain_suffix.matches('.').count(),
+                rule.domain_suffix.len(),
+            )
+        }
+    };
+    clean.sort_by(|a, b| {
+        specificity(b)
+            .cmp(&specificity(a))
+            .then_with(|| a.domain_suffix.cmp(&b.domain_suffix))
+    });
+    Ok(clean)
+}
+
+/// Domain rules are OS-independent, so backup restore validates them as-is.
+pub(crate) fn restore_domain_rules(
+    rules: Vec<DomainRouteRule>,
+) -> ZhubResult<Vec<DomainRouteRule>> {
+    validate_domain_rules(rules)
 }
 
 /// An absolute path on a different OS is not an executable name. Never broaden
@@ -198,7 +283,8 @@ pub(crate) fn effective(
     mode: &str,
     fallback: &str,
     rules: &[AppRouteRule],
-) -> (String, Vec<AppRouteRule>) {
+    domain_rules: &[DomainRouteRule],
+) -> (String, Vec<AppRouteRule>, Vec<DomainRouteRule>) {
     let pick = |route: &str| match (mode, route) {
         ("vpn", "zapret") => "vpn".to_string(),
         ("zapret", "vpn") => "zapret".to_string(),
@@ -213,15 +299,31 @@ pub(crate) fn effective(
                 route: pick(&r.route),
             })
             .collect(),
+        domain_rules
+            .iter()
+            .map(|r| DomainRouteRule {
+                domain_suffix: r.domain_suffix.clone(),
+                route: pick(&r.route),
+                source: r.source.clone(),
+            })
+            .collect(),
     )
 }
 
 pub(crate) fn vpn_only(
     profile: &VpnProfileSecret,
     rules: Vec<AppRouteRule>,
+    domain_rules: Vec<DomainRouteRule>,
     fallback: &str,
 ) -> ZhubResult<Value> {
+    if matches!(profile.kind.as_str(), "openvpn" | "amneziawg") && !domain_rules.is_empty() {
+        return Err(ZhubError::validation(
+            "combined_profile",
+            "Domain routing requires a sing-box profile",
+        ));
+    }
     let mut routes = validate(rules, fallback)?;
+    let domains = validate_domain_rules(domain_rules)?;
     routes.sort_by_key(|r| !r.process.contains(['/', '\\']));
     let mut cfg = vpn::build_singbox_config(profile, &[], None, fallback)?;
     // A killed auto_redirect process leaves nftables intercepting connections
@@ -230,14 +332,45 @@ pub(crate) fn vpn_only(
     if let Some(tun) = cfg["inbounds"][1].as_object_mut() {
         tun.remove("auto_redirect");
     }
-    add_process_rules(&mut cfg, routes, |r| {
+    let output = |r: &str| if r == "direct" { "direct" } else { "vpn" };
+    add_process_rules(&mut cfg, routes, output);
+    add_domain_rules(&mut cfg, domains, output, |r| {
         if r == "direct" {
-            "direct"
+            "dns-direct"
         } else {
-            "vpn"
+            "dns"
         }
     });
     Ok(cfg)
+}
+
+pub(crate) fn process_match(process: String) -> (&'static str, String) {
+    // sing-box compares process_name and process_path case-sensitively even on
+    // Windows. Match the entire path or just its final component. All user
+    // input is escaped, the user cannot provide executable regular expressions.
+    #[cfg(windows)]
+    let (key, value) = {
+        let path = process.replace('/', "\\");
+        let prefix = if path.contains('\\') {
+            r"(?i)^"
+        } else {
+            r"(?i)(^|[\\/])"
+        };
+        (
+            "process_path_regex",
+            format!("{prefix}{}$", regex::escape(&path)),
+        )
+    };
+    #[cfg(not(windows))]
+    let (key, value) = (
+        if process.starts_with('/') {
+            "process_path"
+        } else {
+            "process_name"
+        },
+        process,
+    );
+    (key, value)
 }
 
 fn add_process_rules(
@@ -250,39 +383,92 @@ fn add_process_rules(
         .expect("sing-box route template");
     for rule in routes {
         let outbound = output(&rule.route);
-        // sing-box compares process_name and process_path case-sensitively even on
-        // Windows. Match the entire path or just its final component. All user
-        // input is escaped, the user cannot provide executable regular expressions.
-        #[cfg(windows)]
-        let (key, value) = {
-            let path = rule.process.replace('/', "\\");
-            let prefix = if path.contains('\\') {
-                r"(?i)^"
-            } else {
-                r"(?i)(^|[\\/])"
-            };
-            (
-                "process_path_regex",
-                format!("{prefix}{}$", regex::escape(&path)),
-            )
-        };
-        #[cfg(not(windows))]
-        let (key, value) = (
-            if rule.process.starts_with('/') {
-                "process_path"
-            } else {
-                "process_name"
-            },
-            rule.process,
-        );
+        let (key, value) = process_match(rule.process);
         generated.push(json!({ (key): [value], "action": "route", "outbound": outbound }));
     }
     cfg["route"]["find_process"] = json!(true);
 }
 
+fn ensure_dns_server(cfg: &mut Value, tag: &str, detour: &str) {
+    let servers = cfg["dns"]["servers"]
+        .as_array_mut()
+        .expect("sing-box DNS template");
+    if servers.iter().any(|s| s["tag"] == tag) {
+        return;
+    }
+    servers.push(json!({
+        "type": "udp", "tag": tag, "server": "1.1.1.1", "detour": detour
+    }));
+}
+
+/// Domain rules are appended after process rules, so an explicit process
+/// rule always wins. No network restriction is set: TCP, UDP and QUIC all
+/// follow the same route wherever sing-box knows the destination domain,
+/// and the DNS rule makes resolution itself follow the route.
+fn add_domain_rules(
+    cfg: &mut Value,
+    routes: Vec<DomainRouteRule>,
+    output: impl Fn(&str) -> &'static str,
+    dns_server: impl Fn(&str) -> &'static str,
+) {
+    if routes.is_empty() {
+        return;
+    }
+    for rule in &routes {
+        match dns_server(&rule.route) {
+            "dns-zapret" => ensure_dns_server(cfg, "dns-zapret", "direct"),
+            "dns-direct" => {
+                let detour = if cfg["outbounds"]
+                    .as_array()
+                    .is_some_and(|outbounds| outbounds.iter().any(|o| o["tag"] == "bypass"))
+                {
+                    "bypass"
+                } else {
+                    "direct"
+                };
+                ensure_dns_server(cfg, "dns-direct", detour);
+            }
+            _ => {}
+        }
+    }
+    let generated = cfg["route"]["rules"]
+        .as_array_mut()
+        .expect("sing-box route template");
+    for rule in &routes {
+        let outbound = output(&rule.route);
+        if let Ok(ip) = rule.domain_suffix.parse::<IpAddr>() {
+            let prefix = if ip.is_ipv4() { 32 } else { 128 };
+            generated.push(json!({
+                "ip_cidr": [format!("{ip}/{prefix}")],
+                "action": "route", "outbound": outbound
+            }));
+        } else {
+            generated.push(json!({
+                "domain_suffix": [rule.domain_suffix.clone()],
+                "action": "route", "outbound": outbound
+            }));
+        }
+    }
+    if cfg["dns"].get("rules").is_none() {
+        cfg["dns"]["rules"] = json!([]);
+    }
+    let dns_rules = cfg["dns"]["rules"]
+        .as_array_mut()
+        .expect("sing-box DNS template");
+    for rule in routes {
+        if rule.domain_suffix.parse::<IpAddr>().is_err() {
+            dns_rules.push(json!({
+                "domain_suffix": [rule.domain_suffix],
+                "server": dns_server(&rule.route)
+            }));
+        }
+    }
+}
+
 pub(crate) async fn prepare(
     profile: &VpnProfileSecret,
     rules: Vec<AppRouteRule>,
+    domain_rules: Vec<DomainRouteRule>,
     default_route: &str,
 ) -> ZhubResult<(Value, CaptureScope)> {
     if matches!(profile.kind.as_str(), "openvpn" | "amneziawg")
@@ -294,6 +480,7 @@ pub(crate) async fn prepare(
         ));
     }
     let mut routes = validate(rules, default_route)?;
+    let domains = validate_domain_rules(domain_rules)?;
     // A precise path wins over the generic process name. Keep LAN and DNS rules first.
     routes.sort_by_key(|r| !r.process.contains(['/', '\\']));
     let output = |route: &str| match route {
@@ -301,16 +488,19 @@ pub(crate) async fn prepare(
         "direct" => "bypass",
         _ => "direct", // The existing marked outbound belongs to Zapret.
     };
-    let bypass = default_route == "direct" || routes.iter().any(|r| r.route == "direct");
+    // Reserve the direct output before starting capture: a later edit must not restart WinWS.
     let mut cfg = vpn::build_singbox_config(profile, &[], None, "direct")?;
     cfg["route"]["final"] = json!(output(default_route));
-    if bypass {
-        cfg["outbounds"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"type":"direct", "tag":"bypass"}));
-    }
+    cfg["outbounds"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"direct", "tag":"bypass"}));
     add_process_rules(&mut cfg, routes, output);
+    add_domain_rules(&mut cfg, domains, output, |r| match r {
+        "vpn" => "dns",
+        "direct" => "dns-direct",
+        _ => "dns-zapret",
+    });
 
     #[cfg(windows)]
     let scope = {
@@ -322,11 +512,9 @@ pub(crate) async fn prepare(
         } else {
             CaptureScope::for_config(&mut cfg).await?
         };
-        if bypass {
-            let (relay, outbound) = crate::direct_relay::start().await?;
-            *cfg["outbounds"].as_array_mut().unwrap().last_mut().unwrap() = outbound;
-            scope.bypass = Some(relay);
-        }
+        let (relay, outbound) = crate::direct_relay::start().await?;
+        *cfg["outbounds"].as_array_mut().unwrap().last_mut().unwrap() = outbound;
+        scope.bypass = Some(relay);
         scope
     };
     #[cfg(not(windows))]
@@ -385,6 +573,113 @@ mod tests {
         vpn::import_profiles_report("vless://11111111-2222-3333-4444-555555555555@192.0.2.1:443?security=tls&sni=example.com#Lab", None).unwrap().0.remove(0)
     }
 
+    fn domain_rule(domain: &str, route: &str) -> crate::DomainRouteRule {
+        crate::DomainRouteRule {
+            domain_suffix: domain.into(),
+            route: route.into(),
+            source: "manual".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn combined_domain_suffix_rules_follow_process_rules_and_dns() {
+        let (cfg, _) = prepare(
+            &sample(),
+            vec![rule("browser", "zapret")],
+            vec![domain_rule("*.Example.org.", "vpn")],
+            "zapret",
+        )
+        .await
+        .unwrap();
+        let routes = cfg["route"]["rules"].as_array().unwrap();
+        let (key, value) = process_match("browser".into());
+        let process_idx = routes
+            .iter()
+            .position(|r| r[key][0] == value)
+            .unwrap();
+        let domain_idx = routes
+            .iter()
+            .position(|r| r["domain_suffix"][0] == "example.org")
+            .unwrap();
+        assert!(process_idx < domain_idx, "process rules must win over domain rules");
+        assert_eq!(routes[domain_idx]["outbound"], "vpn");
+        assert!(cfg["dns"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["domain_suffix"][0] == "example.org" && r["server"] == "dns"));
+    }
+
+    #[tokio::test]
+    async fn combined_domain_ip_literals_become_single_address_cidrs() {
+        let (cfg, _) = prepare(
+            &sample(),
+            vec![],
+            vec![
+                domain_rule("192.0.2.10", "vpn"),
+                domain_rule("2001:db8::1", "direct"),
+            ],
+            "zapret",
+        )
+        .await
+        .unwrap();
+        let routes = cfg["route"]["rules"].as_array().unwrap();
+        assert!(routes.iter().any(|r| {
+            r["ip_cidr"][0] == "192.0.2.10/32" && r["outbound"] == "vpn"
+        }));
+        assert!(routes.iter().any(|r| {
+            r["ip_cidr"][0] == "2001:db8::1/128" && r["outbound"] == "bypass"
+        }));
+    }
+
+    #[test]
+    fn combined_domain_validation_normalizes_punycode_and_rejects_duplicates() {
+        let clean = validate_domain_rules(vec![domain_rule("пример.рф", "vpn")]).unwrap();
+        assert_eq!(clean[0].domain_suffix, "xn--e1afmkfd.xn--p1ai");
+        assert!(validate_domain_rules(vec![
+            domain_rule("*.Example.org", "vpn"),
+            domain_rule("example.org.", "zapret"),
+        ])
+        .is_err());
+        assert!(validate_domain_rules(vec![domain_rule(
+            "https://example.org/path",
+            "vpn",
+        )])
+        .is_err());
+    }
+
+    #[test]
+    fn combined_domain_effective_routes_follow_enabled_component() {
+        let (fallback, processes, domains) = effective(
+            "zapret",
+            "vpn",
+            &[rule("browser", "vpn")],
+            &[
+                domain_rule("example.org", "vpn"),
+                domain_rule("direct.example", "direct"),
+            ],
+        );
+        assert_eq!(fallback, "zapret");
+        assert_eq!(processes[0].route, "zapret");
+        assert_eq!(domains[0].route, "zapret");
+        assert_eq!(domains[1].route, "direct");
+    }
+
+    #[tokio::test]
+    async fn combined_domain_openvpn_profile_is_rejected() {
+        let mut profile = sample();
+        profile.kind = "openvpn".into();
+        let err = prepare(
+            &profile,
+            vec![],
+            vec![domain_rule("example.org", "vpn")],
+            "zapret",
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err}").contains("sing-box"), "{err}");
+    }
+
     #[tokio::test]
     async fn combined_scans_override_vpn_default_and_accept_legacy_chrome() {
         let mut profile = sample();
@@ -395,7 +690,7 @@ mod tests {
             plain["outbounds"][1]["tls"]["utls"]["fingerprint"],
             "chrome"
         );
-        let (mut cfg, _) = prepare(&profile, vec![rule("game", "zapret")], "vpn")
+        let (mut cfg, _) = prepare(&profile, vec![rule("game", "zapret")], vec![], "vpn")
             .await
             .unwrap();
         let proxy = add_scan_listener(&mut cfg).unwrap();
@@ -419,7 +714,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn combined_vpn_only_avoids_persistent_redirects() {
-        let config = vpn_only(&sample(), vec![], "vpn").unwrap();
+        let config = vpn_only(&sample(), vec![], vec![], "vpn").unwrap();
         let tun = &config["inbounds"][1];
         assert_eq!(tun["auto_route"], true);
         assert_eq!(tun["strict_route"], true);
@@ -431,6 +726,7 @@ mod tests {
         let (cfg, _guard) = prepare(
             &sample(),
             vec![rule("browser", "vpn"), rule("chat", "zapret")],
+            vec![],
             "direct",
         )
         .await
@@ -441,7 +737,7 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(cfg["outbounds"][2]["type"], "socks");
         let (local, _local_guard) =
-            prepare(&local_profile(), vec![rule("browser", "direct")], "zapret")
+            prepare(&local_profile(), vec![rule("browser", "direct")], vec![], "zapret")
                 .await
                 .unwrap();
         assert!(!local.to_string().contains("\"vpn\""));
@@ -469,7 +765,7 @@ mod tests {
             "/opt/browser"
         };
         let rules = vec![rule("browser.exe", "vpn"), rule(path, "zapret")];
-        let (cfg, scope) = prepare(&sample(), rules, "zapret").await.unwrap();
+        let (cfg, scope) = prepare(&sample(), rules, vec![], "zapret").await.unwrap();
         assert_eq!(cfg["route"]["final"], "direct");
         let routes = cfg["route"]["rules"].as_array().unwrap();
         #[cfg(windows)]
@@ -526,7 +822,7 @@ mod tests {
             assert_eq!(cfg["outbounds"][0]["routing_mark"], 0x20000000);
             assert_ne!(cfg["inbounds"][1]["auto_redirect"], true);
         }
-        let (reverse, _) = prepare(&sample(), vec![rule("chat", "zapret")], "vpn")
+        let (reverse, _) = prepare(&sample(), vec![rule("chat", "zapret")], vec![], "vpn")
             .await
             .unwrap();
         assert_eq!(reverse["route"]["final"], "vpn");
@@ -557,13 +853,13 @@ mod tests {
     #[tokio::test]
     async fn combined_supports_default_only_and_rejects_external_clients() {
         let mut profile = sample();
-        assert!(prepare(&profile, vec![], "zapret").await.is_ok());
-        assert!(prepare(&profile, vec![rule("chat", "vpn")], "vpn")
+        assert!(prepare(&profile, vec![], vec![], "zapret").await.is_ok());
+        assert!(prepare(&profile, vec![rule("chat", "vpn")], vec![], "vpn")
             .await
             .is_ok());
         for kind in ["amneziawg", "openvpn"] {
             profile.kind = kind.into();
-            assert!(prepare(&profile, vec![rule("chat", "vpn")], "zapret")
+            assert!(prepare(&profile, vec![rule("chat", "vpn")], vec![], "zapret")
                 .await
                 .is_err());
         }
@@ -581,7 +877,7 @@ mod tests {
                 .unwrap()
                 .0
                 .remove(0);
-            let (cfg, scope) = prepare(&profile, vec![rule("browser.exe", "vpn")], "zapret")
+            let (cfg, scope) = prepare(&profile, vec![rule("browser.exe", "vpn")], vec![], "zapret")
                 .await
                 .unwrap();
             assert!(scope.peers.iter().any(|ip| ip.is_loopback()));
@@ -658,7 +954,7 @@ mod tests {
                 "direct",
             ),
         ] {
-            let (mut cfg, _) = prepare(&sample(), rules, fallback).await.unwrap();
+            let (mut cfg, _) = prepare(&sample(), rules, vec![], fallback).await.unwrap();
             let local = bind().local_addr().unwrap();
             cfg["inbounds"] = json!([{"type":"mixed","tag":"app-test","listen":"127.0.0.1","listen_port":local.port()}]);
             cfg["outbounds"] = json!([
