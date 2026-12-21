@@ -1551,6 +1551,7 @@ impl TgProxyRuntime {
         let loop_cancel = cancel.clone();
         let stats = Arc::clone(&self.stats);
         let fallback_cfproxy = settings.fallback_cfproxy;
+        let probes = settings.tele2drive_bridge.then(|| Arc::new(tokio::sync::Semaphore::new(4)));
         let cf_domains: Arc<Vec<String>> = Arc::new(if !settings.custom_cf_domains.is_empty() {
             validate_custom_cf_domains(settings.custom_cf_domains.clone())
         } else {
@@ -1566,7 +1567,8 @@ impl TgProxyRuntime {
                     }
                     accept_res = listener.accept() => {
                         match accept_res {
-                            Ok((stream, _peer)) => {
+                            Ok((stream, peer)) => {
+                                let local_probes = probes.as_ref().filter(|_| peer.ip().is_loopback()).cloned();
                                 let _ = stream.set_nodelay(true);
                                 let conn_stats = Arc::clone(&stats);
                                 let conn_cancel = loop_cancel.child_token();
@@ -1579,6 +1581,7 @@ impl TgProxyRuntime {
                                         conn_cf,
                                         conn_stats,
                                         conn_cancel,
+                                        local_probes,
                                     )
                                     .await;
                                 });
@@ -1941,6 +1944,7 @@ async fn handle_client_connection(
     cf_domains: Arc<Vec<String>>,
     stats: Arc<TgProxyStats>,
     cancel: CancellationToken,
+    local_probes: Option<Arc<tokio::sync::Semaphore>>,
 ) {
     let _guard = ActiveConnGuard::new(Arc::clone(&stats));
 
@@ -1956,6 +1960,18 @@ async fn handle_client_connection(
 
     let Some(info) = try_handshake(&handshake, &secret) else {
         tracing::debug!("TG WS Proxy rejected invalid MTProto obfuscated2 handshake");
+        // Before TDLib initializes, TeleDrive probes with 64 random bytes and
+        // interprets EOF within 8s as an unreachable listener. Never acknowledge
+        // or relay invalid data. Bound idle probes and close on any extra byte.
+        if let Some(_slot) = local_probes.and_then(|slots| slots.try_acquire_owned().ok()) {
+            drop(_guard);
+            let mut byte = [0; 1];
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = tokio::time::sleep(HANDSHAKE_TIMEOUT) => {}
+                _ = client.read(&mut byte) => {}
+            }
+        }
         return;
     };
 
@@ -2336,6 +2352,36 @@ mod tests {
         }
         let mut split = MsgSplitter::new(PROTO_TAG_ABRIDGED);
         assert!(split.push(&[127, 255, 255, 255]).is_err());
+    }
+
+    #[tokio::test]
+    async fn teledrive_prelogin_probe_is_local_silent_and_never_relayed() {
+        for bridge in [false, true] {
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = socket.local_addr().unwrap();
+            drop(socket);
+            let settings = TgProxySettings {
+                enabled: true, host: addr.ip().to_string(), port: addr.port(),
+                secret: generate_secret_hex(), tele2drive_bridge: bridge, ..Default::default()
+            };
+            let rt = TgProxyRuntime::new();
+            rt.start(&settings).await.unwrap();
+            let mut probe = TcpStream::connect(addr).await.unwrap();
+            probe.write_all(&[0x42; 64]).await.unwrap();
+            let mut buf = [0; 1];
+            let read = tokio::time::timeout(Duration::from_millis(250), probe.read(&mut buf)).await;
+            if bridge {
+                assert!(read.is_err(), "TeleDrive treats immediate EOF as unreachable");
+                rt.stop().await;
+                assert_eq!(tokio::time::timeout(Duration::from_secs(1), probe.read(&mut buf)).await.unwrap().unwrap(), 0);
+            } else {
+                assert_eq!(read.unwrap().unwrap(), 0);
+                rt.stop().await;
+            }
+            let status = rt.status(&settings);
+            assert_eq!(status.ws_connections + status.cf_connections + status.tcp_connections, 0);
+            assert_eq!(status.bytes_up + status.bytes_down, 0);
+        }
     }
 
     #[tokio::test]

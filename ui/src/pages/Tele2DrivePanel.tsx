@@ -351,14 +351,14 @@ export function Tele2DrivePanel({
               <strong>{tr('Подключение в TeleDrive', 'Connect in TeleDrive')}</strong>
               <p>
                 {tr(
-                  'Вставьте ссылку в раздел прокси TeleDrive и проверьте соединение. После смены порта или секрета скопируйте её заново.',
-                  'Paste the link in TeleDrive proxy settings and test the connection. Copy it again if you change the port or secret.',
+                  'В настройках прокси TeleDrive импортируйте ссылку, выберите добавленный MTProto и включите прокси. После смены порта или секрета повторите эти шаги.',
+                  'In TeleDrive proxy settings, import the link, select the new MTProto entry and enable the proxy. Repeat after changing the port or secret.',
                 )}
               </p>
               <p>
                 {tr(
-                  'Выберите MTProto. Вход в Telegram выполняется в TeleDrive.',
-                  'Choose MTProto and sign in inside TeleDrive.',
+                  'До входа проверка может занять 8 секунд и показывает только доступность порта. После входа повторите проверку связи с Telegram.',
+                  'Before sign-in, the check can take 8 seconds and only tests port reachability. Test again after sign-in to confirm Telegram connectivity.',
                 )}
               </p>
               <p>
