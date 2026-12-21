@@ -237,6 +237,10 @@ install_deps() {
         polkit_pkg="policykit-1"
       fi
       pkgs=(libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 librsvg2-2 libssl3 nftables iproute2 curl "$polkit_pkg")
+      # Debian splits the privilege prompt from the polkit daemon.
+      if apt-cache show pkexec >/dev/null 2>&1; then
+        pkgs+=(pkexec)
+      fi
       if [[ "$need_rust" -eq 1 ]]; then
         pkgs+=(build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev)
         if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then

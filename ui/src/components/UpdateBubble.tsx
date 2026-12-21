@@ -57,9 +57,9 @@ export function UpdateBubble() {
       {phase==='loading'?tr('Загружаем обновление и проверяем файл…','Downloading and verifying the update…'):
        phase==='error'?tr('Обновить ZHub не удалось.','Update failed.'):
        phase==='installing'?tr('Ожидаем подтверждения системы…','Waiting for system approval…'):
-       phase==='done'? win?tr('Установщик запущен.','Setup started.'):tr('Готово. Перезапустите ZHub.','Installed. Restart ZHub.'):
+       phase==='done'? win?tr('Установщик запущен.','Setup started.'):tr('Готово. ZHub перезапускается.','Installed. Restarting ZHub.'):
        win?tr('Обновление готово. Установщик закроет ZHub. Если у вас Portable, установится отдельная копия.','Ready. Setup will close ZHub. Portable users get a separate installation.'):
-       tr('Обновление готово. Потребуется подтверждение администратора. Служба ZHub перезапустится.','Ready. Administrator approval is required. The ZHub service will restart.')}
+       tr('Обновление готово. Потребуется подтверждение администратора. Приложение и служба перезапустятся.','Ready. Administrator approval is required. ZHub and its service will restart.')}
     </p>
     {error && <div className="mb-2 text-xs break-words text-[var(--status-err)]">{error}</div>}
     {(phase==='ready'||phase==='error') && <div className="flex gap-2">

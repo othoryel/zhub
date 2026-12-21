@@ -128,6 +128,9 @@ impl Package {
             {
                 return Err("Linux update requires a system installation in /usr/local/bin".into());
             }
+            if !std::path::Path::new("/usr/bin/pkexec").is_file() {
+                return Err("Не найден pkexec. Установите pkexec (Debian/Ubuntu) или polkit (Arch/Fedora) и повторите установку.".into());
+            }
             // Copy into a root-only directory and check again before extracting.
             let status = Command::new("/usr/bin/pkexec")
                 .args([
@@ -152,8 +155,11 @@ bash ZHub/scripts/install-linux.sh --internal-install
                 .arg(&self.digest)
                 .status()
                 .map_err(|e| e.to_string())?;
-            if !status.success() {
-                return Err("Installation cancelled or failed".into());
+            match status.code() {
+                Some(0) => {}
+                Some(126) => return Err("Установка отменена.".into()),
+                Some(127) => return Err("Нет разрешения. Проверьте, запущен ли агент Polkit в графической сессии.".into()),
+                _ => return Err(format!("Установщик ZHub завершился с ошибкой ({status}).")),
             }
             Ok(())
         }

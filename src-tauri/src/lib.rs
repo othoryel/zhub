@@ -2134,14 +2134,33 @@ async fn prepare_app_update(tag: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn install_app_update(tag: String) -> Result<(), String> {
+async fn install_app_update(tag: String, app: tauri::AppHandle) -> Result<(), String> {
     let mut slot = APP_PACKAGE.lock().await;
     if !slot.as_ref().is_some_and(|p| p.tag == tag) {
         return Err("Update not ready".into());
     }
     let package = slot.take().unwrap();
-    tauri::async_runtime::spawn_blocking(move || package.install())
-        .await.map_err(|e| e.to_string())?
+    let (package, result) = tauri::async_runtime::spawn_blocking(move || {
+        let result = package.install();
+        (package, result)
+    }).await.map_err(|e| e.to_string())?;
+    if let Err(error) = result {
+        *slot = Some(package);
+        return Err(error);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // The installer replaced /proc/self/exe. Relaunch the installed path as the
+        // desktop user only after the old process releases its single-instance lock.
+        std::process::Command::new("/bin/sh")
+            .args(["-c", r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec /usr/local/bin/zhub"#, "zhub-restart"])
+            .arg(std::process::id().to_string())
+            .spawn().map_err(|e| format!("Перезапустите ZHub вручную: {e}"))?;
+        app.exit(0);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = app;
+    Ok(())
 }
 
 pub fn run() {
@@ -2227,6 +2246,14 @@ pub fn run() {
             );
             daemon.spawn_event_subscriber(app.handle().clone(), manager.clone());
 
+            #[cfg(target_os = "linux")]
+            if daemon_connected_at_boot {
+                let client = daemon.clone();
+                let local = manager.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = daemon_call_state(&client, &local, "check_updates", serde_json::json!({})).await;
+                });
+            }
             if !daemon_connected_at_boot {
                 let mgr_sched = manager.clone();
                 tauri::async_runtime::spawn(async move {
