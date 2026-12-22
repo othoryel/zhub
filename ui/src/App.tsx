@@ -1,6 +1,6 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Component, useCallback, useEffect, useLayoutEffect, useRef, useState, type ErrorInfo, type ReactNode } from 'react';
 import { AlertTriangle, CheckCircle2, Info, RefreshCw, X, XCircle } from 'lucide-react';
 import { EffectsCanvas } from './components/EffectsCanvas';
 import { Sidebar } from './components/Sidebar';
@@ -8,15 +8,12 @@ import { UpdateBubble } from './components/UpdateBubble';
 import { ZapretBanner } from './components/ZapretBanner';
 import { t } from './i18n';
 import { AppsPage } from './pages/AppsPage';
-import { GamesPage } from './pages/GamesPage';
-import { HistoryPage } from './pages/HistoryPage';
 import { HomePage } from './pages/HomePage';
 import { ServicesPage } from './pages/ServicesPage';
 import { SettingsPage } from './pages/SettingsPage';
-import { StrategiesPage } from './pages/StrategiesPage';
 import { TelegramPage } from './pages/TelegramPage';
 import { VpnPage } from './pages/VpnPage';
-import { ZapretConfigPage } from './pages/ZapretConfigPage';
+import { ZapretHubPage } from './pages/ZapretHubPage';
 import {
   canGoBackPage,
   canGoForwardPage,
@@ -46,6 +43,52 @@ function LoadingSkeleton({ label }: { label: string }) {
       <div className="skeleton-block h-[116px]" />
     </div>
   );
+}
+
+class AppErrorBoundary extends Component<
+  { children: ReactNode },
+  { hasError: boolean; message: string }
+> {
+  state = { hasError: false, message: '' };
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || 'Unexpected error' };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('UI render error:', error, info);
+  }
+
+  render() {
+    if (!this.state.hasError) return this.props.children;
+    const lang = useZhubStore.getState().lang;
+    return (
+      <div className="flex h-screen w-screen items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-primary)] p-6">
+        <div className="surface-card max-w-[440px] w-full p-6 text-center space-y-3">
+          <AlertTriangle
+            className="w-6 h-6 mx-auto"
+            style={{ color: 'var(--status-err)' }}
+            strokeWidth={1.6}
+            aria-hidden="true"
+          />
+          <div className="text-[15px] font-semibold">
+            {lang === 'ru' ? 'Произошла ошибка интерфейса' : 'Interface error'}
+          </div>
+          <p className="text-[13px] text-[var(--text-secondary)] break-words">
+            {this.state.message}
+          </p>
+          <button
+            type="button"
+            className="btn-primary mx-auto"
+            onClick={() => window.location.reload()}
+          >
+            <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.6} aria-hidden="true" />
+            <span>{lang === 'ru' ? 'Перезагрузить' : 'Reload'}</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
 }
 
 export function App() {
@@ -213,14 +256,13 @@ export function App() {
       case 'services':
         return <ServicesPage />;
       case 'strategies':
-        return <StrategiesPage onOpenConfig={handleOpenStrategyConfig} />;
       case 'games':
-        return <GamesPage />;
       case 'zapret':
         return (
-          <ZapretConfigPage
+          <ZapretHubPage
             initialStrategyId={configStrategyId}
             onConsumedInitialStrategy={handleConsumedInitialStrategy}
+            onOpenStrategyConfig={handleOpenStrategyConfig}
           />
         );
       case 'telegram':
@@ -230,7 +272,6 @@ export function App() {
       case 'apps':
         return <AppsPage />;
       case 'history':
-        return <HistoryPage />;
       case 'settings':
         return <SettingsPage />;
       default:
@@ -240,9 +281,11 @@ export function App() {
 
   // HomePage already renders <ZapretBanner /> below its page header, and SettingsPage
   // hosts the dedicated Zapret installer & zhub update cards.
-  const showTopBanner = Boolean(state) && activePage !== 'home' && activePage !== 'settings';
+  const showTopBanner =
+    Boolean(state) && activePage !== 'home' && activePage !== 'settings' && activePage !== 'history';
 
   return (
+    <AppErrorBoundary>
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <Sidebar />
       <UpdateBubble />
@@ -334,5 +377,6 @@ export function App() {
         </div>
       )}
     </div>
+    </AppErrorBoundary>
   );
 }

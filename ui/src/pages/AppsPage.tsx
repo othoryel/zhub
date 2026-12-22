@@ -14,6 +14,7 @@ import {
   Shield,
 } from 'lucide-react';
 import { Hint } from '../components/Hint';
+import { Button, PageHeader, StatusBadge, Tabs, Tooltip } from '../components/ui';
 import { api } from '../api';
 import { normalizeDomainRule, processKey as normalizeKey, validDomain, validProcess } from '../utils/routing';
 import { t } from '../i18n';
@@ -153,6 +154,7 @@ export function AppsPage() {
   const [loadingApps, setLoadingApps] = useState(true);
   const [search, setSearch] = useState('');
   const [filterTab, setFilterTab] = useState<FilterTab>('all');
+  const [rulesTab, setRulesTab] = useState<'apps' | 'domains'>('apps');
   const [manualOpen, setManualOpen] = useState(false);
   const [customProcess, setCustomProcess] = useState('');
   const [customRoute, setCustomRoute] = useState<AppTarget>('vpn');
@@ -161,6 +163,7 @@ export function AppsPage() {
   const [customDomainRoute, setCustomDomainRoute] = useState<AppTarget>('vpn');
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [savedKey, setSavedKey] = useState<string | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
 
   const isLinux = state?.platform === 'linux';
   const manualInputRef = useRef<HTMLInputElement | null>(null);
@@ -399,43 +402,76 @@ export function AppsPage() {
   const reset = ru ? 'Вернуть общее правило' : 'Reset to default';
   return (
     <div className="space-y-4">
-      <header className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <h1 className="text-[20px] font-medium tracking-tight">{t(lang, 'apps.title')}</h1>
-          <span className="tag-mono">{t(lang, 'apps.rulesCount', { count: rules.length + domainRules.length })}</span>
-          <Hint
-            text={
-              ru
-                ? 'Правило процесса важнее доменного, полный путь важнее имени процесса. Доменное правило действует и на поддомены. Если один компонент выключен, его трафик использует второй. «Напрямую» исключает оба. Для разделения нужен sing-box.'
-                : 'Process rules win over domain rules; paths win over process names. A domain rule also covers subdomains. When one component is off, its traffic uses the other. Direct skips both. Routing requires sing-box.'
-            }
+      <PageHeader
+        title={t(lang, 'apps.title')}
+        subtitle={
+          ru
+            ? 'Укажите, какие приложения и домены идут через Zapret, VPN или напрямую.'
+            : 'Choose which apps and domains route via Zapret, VPN, or direct connection.'
+        }
+        badge={
+          <StatusBadge
+            tone="muted"
+            label={t(lang, 'apps.rulesCount', { count: rules.length + domainRules.length })}
           />
-        </div>
-        <div className="flex items-center gap-2">
-          {rules.length > 0 && (
-            <button
-              className="btn-ghost !text-[12px]"
-              disabled={locked}
-              onClick={() => {
-                if (window.confirm(ru ? 'Удалить все правила приложений?' : 'Remove all app rules?'))
-                  void handleResetAllRules();
-              }}
+        }
+        actions={
+          <>
+            <Hint
+              text={
+                ru
+                  ? 'Правило процесса важнее доменного, полный путь важнее имени процесса. Доменное правило действует и на поддомены. Если один компонент выключен, его трафик использует второй. «Напрямую» исключает оба. Для разделения нужен sing-box.'
+                  : 'Process rules win over domain rules; paths win over process names. A domain rule also covers subdomains. When one component is off, its traffic uses the other. Direct skips both. Routing requires sing-box.'
+              }
+            />
+            {rules.length > 0 &&
+              (confirmReset ? (
+                <div className="inline-flex items-center gap-1.5">
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={locked}
+                    onClick={() => {
+                      setConfirmReset(false);
+                      void handleResetAllRules();
+                    }}
+                  >
+                    {ru ? 'Удалить все' : 'Remove all'}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={locked}
+                    onClick={() => setConfirmReset(false)}
+                  >
+                    {ru ? 'Отмена' : 'Cancel'}
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={locked}
+                  onClick={() => setConfirmReset(true)}
+                >
+                  <RotateCcw size={14} aria-hidden="true" />
+                  <span>{ru ? 'Сбросить' : 'Reset'}</span>
+                </Button>
+              ))}
+            <Button
+              variant="secondary"
+              size="sm"
+              iconOnly
+              tooltip={t(lang, 'common.refresh')}
+              aria-label={t(lang, 'common.refresh')}
+              onClick={() => void loadApps()}
+              disabled={loadingApps}
             >
-              <RotateCcw size={14} />
-              {ru ? 'Сбросить' : 'Reset'}
-            </button>
-          )}
-          <button
-            title={t(lang, 'common.refresh')}
-            aria-label={t(lang, 'common.refresh')}
-            className="btn-secondary !px-2.5"
-            onClick={() => void loadApps()}
-            disabled={loadingApps}
-          >
-            <RefreshCw size={15} className={loadingApps ? 'animate-spin' : ''} />
-          </button>
-        </div>
-      </header>
+              <RefreshCw size={15} className={loadingApps ? 'animate-spin' : ''} aria-hidden="true" />
+            </Button>
+          </>
+        }
+      />
       <div className="surface-card flex flex-wrap items-center justify-between px-4 py-3 gap-3">
         <span className="text-[14px] font-medium">
           {defaultLabel}
@@ -459,38 +495,62 @@ export function AppsPage() {
         </p>
       ) : (
         state.combined_pending && (
-          <button className="btn-primary" disabled={locked} onClick={() => void apply()}>
+          <Button variant="primary" disabled={locked} onClick={() => void apply()}>
             {t(lang, 'combined.apply')}
-          </button>
+          </Button>
         )
       )}
-      <div className="flex items-center gap-2">
-        <label className="flex items-center gap-2 flex-1 min-w-0 px-3 h-9 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] focus-within:shadow-[var(--focus-ring)]">
-          <Search size={15} className="text-[var(--text-tertiary)]" />
-          <input
-            type="search"
-            spellCheck={false}
-            className="w-full min-w-0 bg-transparent outline-none text-[13px]"
-            placeholder={ru ? 'Название, процесс или домен' : 'App, process or domain'}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-        </label>
-        <button
+
+      <Tabs
+        variant="underline"
+        value={rulesTab}
+        onChange={setRulesTab}
+        ariaLabel={t(lang, 'apps.title')}
+        items={[
+          { id: 'apps', label: ru ? 'Приложения' : 'Apps', icon: AppWindow, count: rules.length },
+          { id: 'domains', label: ru ? 'Домены' : 'Domains', icon: Globe, count: domainRules.length },
+        ]}
+      />
+
+      <label className="flex items-center gap-2 w-full px-3 h-9 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] focus-within:shadow-[var(--focus-ring)]">
+        <Search size={15} className="text-[var(--text-tertiary)]" aria-hidden="true" />
+        <input
+          type="search"
+          spellCheck={false}
+          className="w-full min-w-0 bg-transparent outline-none text-[13px]"
+          placeholder={
+            rulesTab === 'domains'
+              ? ru
+                ? 'Поиск по домену или маршруту'
+                : 'Search domain or route'
+              : ru
+                ? 'Название, процесс или домен'
+                : 'App, process or domain'
+          }
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+      </label>
+
+      <div hidden={rulesTab !== 'apps'} className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          size="sm"
+          variant={filterTab === 'custom' ? 'primary' : 'secondary'}
           aria-pressed={filterTab === 'custom'}
           onClick={() => setFilterTab(filterTab === 'all' ? 'custom' : 'all')}
-          className={filterTab === 'custom' ? 'btn-primary' : 'btn-secondary'}
         >
           {ru ? 'Свои правила' : 'Custom rules'}
-        </button>
-        <button
-          className="btn-secondary"
+        </Button>
+        <Button
+          size="sm"
+          variant="secondary"
           aria-expanded={manualOpen}
           onClick={() => setManualOpen(!manualOpen)}
         >
-          <Plus size={14} />
-          {add}
-        </button>
+          <Plus size={14} aria-hidden="true" />
+          <span>{add}</span>
+        </Button>
       </div>
       {manualOpen && (
         <form
@@ -508,22 +568,26 @@ export function AppsPage() {
             aria-label={add}
           />
           <Routes name={add} value={customRoute} onChange={setCustomRoute} disabled={locked} ru={ru} />
-          <button
+          <Button
+            type="submit"
+            variant="primary"
+            size="sm"
+            iconOnly
             aria-label={ru ? 'Сохранить' : 'Save'}
-            className="btn-primary !px-2"
             disabled={!customProcess.trim() || locked}
-            title={ru ? 'Сохранить' : 'Save'}
+            tooltip={ru ? 'Сохранить' : 'Save'}
           >
-            <Check size={16} />
-          </button>
-          <button
-            type="button"
+            <Check size={16} aria-hidden="true" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            iconOnly
             aria-label={ru ? 'Закрыть' : 'Close'}
             onClick={() => setManualOpen(false)}
-            className="btn-ghost !px-1"
           >
-            <X size={15} />
-          </button>
+            <X size={15} aria-hidden="true" />
+          </Button>
         </form>
       )}
       <section className="surface-card divide-y divide-[var(--border-subtle)]">
@@ -542,32 +606,35 @@ export function AppsPage() {
               className="flex items-center gap-3 px-4 py-3 hover:bg-[var(--bg-hover)]"
             >
               <Icon
-                className={override ? 'text-[var(--accent)]' : 'text-[var(--text-tertiary)]'}
+                className={override ? 'text-[var(--accent)] shrink-0' : 'text-[var(--text-tertiary)] shrink-0'}
                 size={17}
+                aria-hidden="true"
               />
               <div className="min-w-0 flex-1">
-                <div className="text-[14px] font-medium leading-relaxed truncate" title={name}>
-                  {name}
-                </div>
-                <div
-                  title={path || process}
-                  className="text-[11.5px] font-mono leading-relaxed text-[var(--text-tertiary)] truncate"
-                >
-                  {manual ? (ru ? 'Вручную' : 'Manual') : path || process}
-                </div>
+                <Tooltip content={name}>
+                  <div className="text-[14px] font-medium leading-relaxed truncate">
+                    {name}
+                  </div>
+                </Tooltip>
+                <Tooltip content={path || process}>
+                  <div className="text-[11.5px] font-mono leading-relaxed text-[var(--text-tertiary)] truncate">
+                    {manual ? (ru ? 'Вручную' : 'Manual') : path || process}
+                  </div>
+                </Tooltip>
               </div>
-              {savedKey === key && <Check size={14} className="text-[var(--status-ok)]" />}
+              {savedKey === key && <Check size={14} className="text-[var(--status-ok)] shrink-0" aria-hidden="true" />}
               {override && (
-                <button
-                  type="button"
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  iconOnly
                   disabled={locked}
-                  className="btn-ghost !px-1.5"
                   onClick={() => void handleClearSingleRule(process)}
-                  title={manual ? t(lang, 'common.delete') : reset}
+                  tooltip={manual ? t(lang, 'common.delete') : reset}
                   aria-label={manual ? t(lang, 'common.delete') : reset}
                 >
-                  {manual ? <Trash2 size={14} /> : <RotateCcw size={14} />}
-                </button>
+                  {manual ? <Trash2 size={14} aria-hidden="true" /> : <RotateCcw size={14} aria-hidden="true" />}
+                </Button>
               )}
               {detected && process ? (
                 <Routes
@@ -580,8 +647,9 @@ export function AppsPage() {
                   }
                 />
               ) : (
-                <button
-                  className="btn-secondary"
+                <Button
+                  variant="secondary"
+                  size="sm"
                   onClick={() => {
                     setManualOpen(true);
                     setCustomProcess('');
@@ -592,12 +660,15 @@ export function AppsPage() {
                   }}
                 >
                   {ru ? 'Указать процесс' : 'Specify process'}
-                </button>
+                </Button>
               )}
             </div>
           );
         })}
       </section>
+      </div>
+
+      <div hidden={rulesTab !== 'domains'}>
       <section className="surface-card">
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
           <span className="text-[14px] font-medium">
@@ -606,10 +677,10 @@ export function AppsPage() {
               {ru ? 'Домен и его поддомены, либо один IP-адрес. Правило процесса важнее.' : 'A domain and its subdomains, or a single IP address. Process rules win.'}
             </span>
           </span>
-          <button className="btn-secondary" aria-expanded={domainOpen} onClick={() => setDomainOpen(!domainOpen)}>
-            <Plus size={14} />
-            {ru ? 'Добавить домен' : 'Add domain'}
-          </button>
+          <Button variant="secondary" size="sm" aria-expanded={domainOpen} onClick={() => setDomainOpen(!domainOpen)}>
+            <Plus size={14} aria-hidden="true" />
+            <span>{ru ? 'Добавить домен' : 'Add domain'}</span>
+          </Button>
         </div>
         {domainOpen && (
           <form className="flex flex-wrap gap-2 items-center px-4 pb-3" onSubmit={handleAddDomain}>
@@ -623,12 +694,12 @@ export function AppsPage() {
               aria-label={ru ? 'Добавить домен' : 'Add domain'}
             />
             <Routes name={ru ? 'Маршрут домена' : 'Domain route'} value={customDomainRoute} onChange={setCustomDomainRoute} disabled={locked} ru={ru} />
-            <button aria-label={ru ? 'Сохранить' : 'Save'} className="btn-primary !px-2" disabled={!customDomain.trim() || locked} title={ru ? 'Сохранить' : 'Save'}>
-              <Check size={16} />
-            </button>
-            <button type="button" aria-label={ru ? 'Закрыть' : 'Close'} onClick={() => setDomainOpen(false)} className="btn-ghost !px-1">
-              <X size={15} />
-            </button>
+            <Button type="submit" variant="primary" size="sm" iconOnly aria-label={ru ? 'Сохранить' : 'Save'} disabled={!customDomain.trim() || locked} tooltip={ru ? 'Сохранить' : 'Save'}>
+              <Check size={16} aria-hidden="true" />
+            </Button>
+            <Button variant="ghost" size="sm" iconOnly aria-label={ru ? 'Закрыть' : 'Close'} onClick={() => setDomainOpen(false)}>
+              <X size={15} aria-hidden="true" />
+            </Button>
           </form>
         )}
         <div className="divide-y divide-[var(--border-subtle)] border-t border-[var(--border-subtle)]">
@@ -639,22 +710,25 @@ export function AppsPage() {
           )}
           {filteredDomainRules.map((rule) => (
             <div key={rule.domain_suffix} className="flex items-center gap-3 px-4 py-3 hover:bg-[var(--bg-hover)]">
-              <Globe className="text-[var(--accent)]" size={17} />
+              <Globe className="text-[var(--accent)] shrink-0" size={17} aria-hidden="true" />
               <div className="min-w-0 flex-1">
-                <div className="text-[14px] font-medium leading-relaxed truncate" title={rule.domain_suffix}>{rule.domain_suffix}</div>
+                <Tooltip content={rule.domain_suffix}>
+                  <div className="text-[14px] font-medium leading-relaxed truncate">{rule.domain_suffix}</div>
+                </Tooltip>
                 <div className="text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
                   {rule.source === 'auto_fix' ? (ru ? 'Автофикс' : 'Auto-fix') : (ru ? 'Вручную' : 'Manual')}
                 </div>
               </div>
-              {savedKey === 'domain:' + rule.domain_suffix && <Check size={14} className="text-[var(--status-ok)]" />}
-              <button type="button" disabled={locked} className="btn-ghost !px-1.5" onClick={() => void handleDeleteDomain(rule.domain_suffix)} title={t(lang, 'common.delete')} aria-label={t(lang, 'common.delete')}>
-                <Trash2 size={14} />
-              </button>
+              {savedKey === 'domain:' + rule.domain_suffix && <Check size={14} className="text-[var(--status-ok)] shrink-0" aria-hidden="true" />}
+              <Button variant="ghost" size="sm" iconOnly disabled={locked} onClick={() => void handleDeleteDomain(rule.domain_suffix)} tooltip={t(lang, 'common.delete')} aria-label={t(lang, 'common.delete')}>
+                <Trash2 size={14} aria-hidden="true" />
+              </Button>
               <Routes name={rule.domain_suffix} value={rule.route} disabled={locked} ru={ru} onChange={(route) => void handleDomainRouteChange(rule.domain_suffix, route)} />
             </div>
           ))}
         </div>
       </section>
+      </div>
     </div>
   );
 }

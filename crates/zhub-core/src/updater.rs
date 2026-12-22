@@ -1,6 +1,9 @@
 use crate::error::{ZhubError, ZhubResult};
 use crate::platform::{atomic_write_bytes, detect_zapret_install_for_engine, AppPaths};
-use crate::types::{DownloadProgress, UpdateStatus, ZapretInstallStatus, ZHUB_VERSION};
+use crate::types::{
+    DownloadProgress, StrategyUpdateReport, UpdateStatus, UpstreamStrategyItem,
+    ZapretInstallStatus, ZHUB_VERSION,
+};
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use rand::Rng;
@@ -205,7 +208,59 @@ pub fn parse_sha256sum_txt(text: &str) -> HashMap<String, String> {
 
 fn is_allowed_github_download_host(host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
-    lower == "github.com" || lower.ends_with(".githubusercontent.com")
+    lower == "github.com" || lower == "api.github.com" || lower.ends_with(".githubusercontent.com")
+}
+
+pub(crate) fn build_github_client(timeout_secs: u64) -> ZhubResult<reqwest::Client> {
+    crate::init_crypto_provider();
+    let redirect_policy = Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects");
+        }
+        let url = attempt.url();
+        if url.scheme() != "https" {
+            return attempt.error("Blocked non-HTTPS redirect");
+        }
+        match url.host_str() {
+            Some(host) if is_allowed_github_download_host(host) => attempt.follow(),
+            _ => attempt.error("Blocked redirect to untrusted host"),
+        }
+    });
+
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(redirect_policy)
+        .build()
+        .map_err(|e| ZhubError::Network(format!("Failed to initialize GitHub HTTP client: {e}")))
+}
+
+pub(crate) async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> ZhubResult<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(ZhubError::Security(format!(
+                "{label} response exceeds {max_bytes} byte safety limit"
+            )));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| ZhubError::Network(format!("Failed to read {label}: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ZhubError::Security(format!(
+                "{label} response exceeds {max_bytes} byte safety limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 pub(super) fn validate_download_url_prefix(raw_url: &str, allowed_prefix: &str) -> ZhubResult<Url> {
@@ -2035,6 +2090,454 @@ where
     Ok(tag)
 }
 
+const FLOWSEAL_REPO: &str = "Flowseal/zapret-discord-youtube";
+const ZAPRET2_REPO: &str = "bol-van/zapret2";
+const ZAPRET1_REPO: &str = "bol-van/zapret";
+const FLOWSEAL_RAW_PREFIX: &str =
+    "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/";
+const MAX_PRESET_FILE_BYTES: usize = 256 * 1024;
+const MAX_REPO_HTML_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CONTENTS_API_BYTES: usize = 1024 * 1024;
+const MAX_SYNC_FILENAMES: usize = 64;
+const INLINE_ZERO256_LUA_CANONICAL: &str = "--lua-init=\"zero256=string.rep(string.char(0),256)\"";
+
+pub(crate) fn parse_tag_from_redirect_location_for_repo(
+    location: &str,
+    repo: &str,
+) -> Option<String> {
+    let expected_prefix = format!("https://github.com/{repo}/releases/tag/");
+    let tail = location.strip_prefix(&expected_prefix)?;
+    let tag = tail.split(['?', '#', '/']).next()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+async fn fetch_latest_tag_via_redirect(repo: &str) -> Result<String, String> {
+    crate::init_crypto_provider();
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(10))
+        .user_agent(USER_AGENT)
+        .build()
+        .map_err(|e| format!("HTTP client build failed: {e}"))?;
+    let url = format!("https://github.com/{repo}/releases/latest");
+    let mut resp = client
+        .head(&url)
+        .send()
+        .await
+        .map_err(|e| format!("{repo} redirect request failed: {e}"))?;
+    if resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+        resp = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("{repo} redirect GET fallback failed: {e}"))?;
+    }
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| format!("{repo} missing redirect Location (HTTP {})", resp.status()))?;
+    parse_tag_from_redirect_location_for_repo(location, repo)
+        .ok_or_else(|| format!("{repo} redirect Location did not match expected release tag URL"))
+}
+
+pub(crate) fn is_safe_flowseal_bat_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 96
+        && name.starts_with("general")
+        && name.ends_with(".bat")
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+pub(crate) fn parse_flowseal_bat_filenames_from_html(html: &str) -> Vec<String> {
+    static FLOWSEAL_BAT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = FLOWSEAL_BAT_RE.get_or_init(|| {
+        regex::Regex::new(r#""name":"(general[^"\\/]{0,80}\.bat)""#)
+            .expect("valid flowseal filename regex")
+    });
+    let mut names = std::collections::BTreeSet::new();
+    for cap in re.captures_iter(html) {
+        if let Some(m) = cap.get(1) {
+            let name = m.as_str();
+            if is_safe_flowseal_bat_filename(name) {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
+async fn fetch_flowseal_preset_filenames(client: &reqwest::Client) -> Result<Vec<String>, String> {
+    let html_url = format!("https://github.com/{FLOWSEAL_REPO}");
+    if let Ok(resp) = client
+        .get(&html_url)
+        .header(reqwest::header::ACCEPT, "text/html")
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(bytes) =
+                read_bounded_bytes(resp, MAX_REPO_HTML_BYTES, "Flowseal repo page").await
+            {
+                if let Ok(html) = String::from_utf8(bytes) {
+                    let parsed = parse_flowseal_bat_filenames_from_html(&html);
+                    if !parsed.is_empty() {
+                        return Ok(parsed);
+                    }
+                }
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct GhContentEntry {
+        name: String,
+    }
+    let api_url = format!("https://api.github.com/repos/{FLOWSEAL_REPO}/contents?ref=main");
+    let resp = client
+        .get(&api_url)
+        .header(reqwest::header::ACCEPT, GITHUB_ACCEPT)
+        .send()
+        .await
+        .map_err(|e| format!("Flowseal contents API failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Flowseal contents API returned HTTP {}",
+            resp.status()
+        ));
+    }
+    let body = read_bounded_bytes(resp, MAX_CONTENTS_API_BYTES, "Flowseal contents API")
+        .await
+        .map_err(|e| e.to_string())?;
+    let entries: Vec<GhContentEntry> = serde_json::from_slice(&body)
+        .map_err(|e| format!("Flowseal contents parse failed: {e}"))?;
+    let mut names: Vec<String> = entries
+        .into_iter()
+        .map(|e| e.name)
+        .filter(|n| is_safe_flowseal_bat_filename(n))
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+pub(crate) fn sanitize_upstream_flowseal_bat(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    let mut prev_blank = false;
+    for line in normalized.lines() {
+        let stripped = line.trim().trim_end_matches('^').trim_end();
+        let compact: String = stripped.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if compact == INLINE_ZERO256_LUA_CANONICAL {
+            continue;
+        }
+        let is_blank = line.trim().is_empty();
+        if is_blank && prev_blank {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+        prev_blank = is_blank;
+    }
+    out
+}
+
+fn normalize_strategy_for_compare(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .map(|l| l.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_string()
+}
+
+fn flowseal_preset_stem(filename: &str) -> &str {
+    filename.strip_suffix(".bat").unwrap_or(filename)
+}
+
+fn flowseal_preset_slug(stem: &str) -> String {
+    let base = crate::zapret_config::slugify_strategy_name(stem).unwrap_or_else(|_| {
+        stem.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string()
+    });
+    format!("flowseal-{base}")
+}
+
+fn flowseal_raw_url(filename: &str) -> String {
+    let mut encoded = String::with_capacity(filename.len() + 8);
+    for b in filename.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                encoded.push(b as char);
+            }
+            _ => encoded.push_str(&format!("%{b:02X}")),
+        }
+    }
+    format!("{FLOWSEAL_RAW_PREFIX}{encoded}")
+}
+
+fn validate_compiled_flowseal_bat(raw: &str) -> bool {
+    let win_lua = Path::new(r"C:\Users\Test\AppData\Local\zhub\zapret2\lua");
+    let win_lists = Path::new(r"C:\Users\Test\AppData\Local\zhub\lists");
+    let win_fake = Path::new(r"C:\Users\Test\AppData\Local\zhub\fake");
+    let lin_lua = Path::new("/var/lib/zhub/zapret2/lua");
+    let lin_lists = Path::new("/var/lib/zhub/lists");
+    let lin_fake = Path::new("/var/lib/zhub/fake");
+    crate::zapret_config::compile_zapret2_args(raw, win_lua, win_lists, win_fake, true).is_ok()
+        && crate::zapret_config::compile_zapret2_args(raw, lin_lua, lin_lists, lin_fake, false)
+            .is_ok()
+}
+
+async fn download_flowseal_bat(
+    client: &reqwest::Client,
+    filename: &str,
+) -> Result<String, String> {
+    let url = flowseal_raw_url(filename);
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("{filename}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("{filename}: HTTP {}", resp.status()));
+    }
+    let bytes = read_bounded_bytes(resp, MAX_PRESET_FILE_BYTES, filename)
+        .await
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("{filename}: invalid UTF-8"))?;
+    Ok(sanitize_upstream_flowseal_bat(&text))
+}
+
+fn build_local_flowseal_map(paths: &AppPaths) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for item in crate::catalog::list_strategies(Some(&paths.custom_strategies_dir)) {
+        if let Some(stem) = item.name.strip_prefix("Flowseal: ") {
+            if let Ok(raw) =
+                crate::catalog::read_strategy_text(&item.id, Some(&paths.custom_strategies_dir))
+            {
+                let slug = flowseal_preset_slug(stem);
+                map.insert(slug, normalize_strategy_for_compare(&raw));
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&paths.custom_strategies_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("z2") {
+                continue;
+            }
+            let Some(slug) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !slug.starts_with("flowseal-") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&path) {
+                map.insert(slug.to_string(), normalize_strategy_for_compare(&raw));
+            }
+        }
+    }
+    map
+}
+
+pub async fn check_strategy_updates(paths: &AppPaths) -> StrategyUpdateReport {
+    let v2_installed = read_installed_zapret2_version(paths);
+    let v1_installed = read_installed_zapret_version(paths);
+    let mut report = StrategyUpdateReport {
+        checked_at: unix_now(),
+        zapret2_installed: v2_installed.clone(),
+        zapret1_installed: v1_installed.clone(),
+        ..StrategyUpdateReport::default()
+    };
+
+    let client = match build_github_client(12) {
+        Ok(c) => c,
+        Err(e) => {
+            report.error = e.to_string();
+            return report;
+        }
+    };
+
+    let (fs_tag_res, z2_tag_res, z1_tag_res, list_res) = tokio::join!(
+        fetch_latest_tag_via_redirect(FLOWSEAL_REPO),
+        fetch_latest_tag_via_redirect(ZAPRET2_REPO),
+        fetch_latest_tag_via_redirect(ZAPRET1_REPO),
+        fetch_flowseal_preset_filenames(&client),
+    );
+
+    if let Ok(tag) = fs_tag_res {
+        report.flowseal_tag = Some(tag);
+    }
+    if let Ok(tag) = z2_tag_res {
+        report.zapret2_update_available = match v2_installed.as_deref() {
+            Some(cur) => is_newer_version(cur, &tag),
+            None => false,
+        };
+        report.zapret2_latest = Some(tag);
+    }
+    if let Ok(tag) = z1_tag_res {
+        report.zapret1_update_available = match v1_installed.as_deref() {
+            Some(cur) => is_newer_version(cur, &tag),
+            None => false,
+        };
+        report.zapret1_latest = Some(tag);
+    }
+
+    let filenames = match list_res {
+        Ok(list) => list,
+        Err(e) => {
+            report.error = e;
+            return report;
+        }
+    };
+    report.remote_count = filenames.len();
+
+    let local_map = build_local_flowseal_map(paths);
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
+    let mut handles = Vec::with_capacity(filenames.len());
+    for filename in filenames {
+        let client = client.clone();
+        let sem = sem.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.ok()?;
+            let sanitized = download_flowseal_bat(&client, &filename).await.ok()?;
+            Some((filename, sanitized))
+        }));
+    }
+
+    let mut failed_count = 0usize;
+    for handle in handles {
+        let Ok(Some((filename, sanitized))) = handle.await else {
+            failed_count += 1;
+            continue;
+        };
+        if !validate_compiled_flowseal_bat(&sanitized) {
+            failed_count += 1;
+            continue;
+        }
+        let stem = flowseal_preset_stem(&filename);
+        let slug = flowseal_preset_slug(stem);
+        let display_name = format!("Flowseal: {stem}");
+        let norm_remote = normalize_strategy_for_compare(&sanitized);
+        let url = flowseal_raw_url(&filename);
+        match local_map.get(&slug) {
+            None => report.new_presets.push(UpstreamStrategyItem {
+                filename,
+                name: display_name,
+                slug,
+                status: "new".to_string(),
+                download_url: url,
+            }),
+            Some(norm_local) if norm_local != &norm_remote => {
+                report.updated_presets.push(UpstreamStrategyItem {
+                    filename,
+                    name: display_name,
+                    slug,
+                    status: "updated".to_string(),
+                    download_url: url,
+                });
+            }
+            Some(_) => {
+                report.up_to_date_count += 1;
+            }
+        }
+    }
+
+    if report.remote_count > 0
+        && report.new_presets.is_empty()
+        && report.updated_presets.is_empty()
+        && report.up_to_date_count == 0
+        && failed_count > 0
+    {
+        report.error = format!(
+            "Failed to fetch or validate upstream Flowseal presets ({failed_count}/{})",
+            report.remote_count
+        );
+    }
+
+    report.new_presets.sort_by(|a, b| a.name.cmp(&b.name));
+    report.updated_presets.sort_by(|a, b| a.name.cmp(&b.name));
+    report
+}
+
+pub async fn sync_upstream_strategies(
+    paths: &AppPaths,
+    filenames: &[String],
+) -> ZhubResult<(usize, usize, usize)> {
+    if filenames.len() > MAX_SYNC_FILENAMES {
+        return Err(ZhubError::validation(
+            "filenames",
+            format!("too many strategies requested (max {MAX_SYNC_FILENAMES})"),
+        ));
+    }
+    let client = build_github_client(12)?;
+    let local_map = build_local_flowseal_map(paths);
+
+    fs::create_dir_all(&paths.custom_strategies_dir)?;
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
+    let mut handles = Vec::with_capacity(filenames.len());
+    for raw_name in filenames {
+        if !is_safe_flowseal_bat_filename(raw_name) {
+            skipped += 1;
+            continue;
+        }
+        let filename = raw_name.clone();
+        let client = client.clone();
+        let sem = sem.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.ok()?;
+            let sanitized = download_flowseal_bat(&client, &filename).await.ok()?;
+            Some((filename, sanitized))
+        }));
+    }
+
+    for handle in handles {
+        let Ok(Some((filename, sanitized))) = handle.await else {
+            skipped += 1;
+            continue;
+        };
+        if !validate_compiled_flowseal_bat(&sanitized) {
+            skipped += 1;
+            continue;
+        }
+        let stem = flowseal_preset_stem(&filename);
+        let slug = flowseal_preset_slug(stem);
+        let target = paths.custom_strategies_dir.join(format!("{slug}.z2"));
+        let existed = target.is_file() || local_map.contains_key(&slug);
+        atomic_write_bytes(&target, sanitized.as_bytes(), false)?;
+        if existed {
+            updated += 1;
+        } else {
+            added += 1;
+        }
+    }
+
+    Ok((added, updated, skipped))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2680,5 +3183,55 @@ mod tests {
         assert!(sanitize_archive_rel_path(Path::new("C:\\Windows\\evil.dll")).is_none());
         assert!(sanitize_archive_rel_path(Path::new("a/b/../../evil")).is_none());
         assert!(sanitize_archive_rel_path(Path::new("zapret-v72.13/binaries/linux-x86_64/nfqws")).is_some());
+    }
+
+    #[test]
+    fn upstream_strategy_update_helpers_sanitize_and_filter() {
+        assert_eq!(
+            parse_tag_from_redirect_location_for_repo(
+                "https://github.com/Flowseal/zapret-discord-youtube/releases/tag/2.0.0",
+                FLOWSEAL_REPO,
+            ),
+            Some("2.0.0".to_string())
+        );
+        assert_eq!(
+            parse_tag_from_redirect_location_for_repo(
+                "https://github.com/bol-van/zapret2/releases/tag/v1.0.9?foo=bar",
+                ZAPRET2_REPO,
+            ),
+            Some("v1.0.9".to_string())
+        );
+        // Reject foreign repo redirect
+        assert_eq!(
+            parse_tag_from_redirect_location_for_repo(
+                "https://github.com/evil/repo/releases/tag/v9.9.9",
+                ZAPRET2_REPO,
+            ),
+            None
+        );
+        assert_eq!(
+            parse_tag_from_redirect_location_for_repo(
+                "https://github.com/bol-van/zapret2/releases",
+                ZAPRET2_REPO,
+            ),
+            None
+        );
+
+        let html = r#"{"items":[{"name":"general (ALT5).bat"},{"name":"general (ALT5).bat"},{"name":"general.bat"},{"name":"general/../evil.bat"},{"name":"service.bat"}]}"#;
+        assert_eq!(
+            parse_flowseal_bat_filenames_from_html(html),
+            vec!["general (ALT5).bat".to_string(), "general.bat".to_string()]
+        );
+
+        // Handles whitespace and optional trailing caret variants of zero256 line
+        let cleaned = sanitize_upstream_flowseal_bat(
+            "--lua-init=@\"%LUA%blobs.lua\" ^\r\n  --lua-init=\"zero256 = string.rep(string.char(0), 256)\" ^\r\n--lua-init=\"zero256=string.rep(string.char(0),256)\"\r\n\r\n\r\n--new ^\r\n",
+        );
+        assert!(!cleaned.contains("zero256="));
+        assert!(cleaned.contains("--lua-init=@\"%LUA%blobs.lua\" ^"));
+
+        let unsafe_raw = "--lua-init=\"os.execute('whoami')\" ^\n";
+        assert!(sanitize_upstream_flowseal_bat(unsafe_raw).contains("os.execute"));
+        assert!(!validate_compiled_flowseal_bat(unsafe_raw));
     }
 }

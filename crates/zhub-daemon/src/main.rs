@@ -544,6 +544,24 @@ async fn dispatch_rpc(manager: &Arc<AppManager>, req: RpcRequest) -> RpcResponse
             }
         }
         "clear_history" => RpcResponse::from_result(id, manager.clear_history()),
+        "check_strategy_updates" => RpcResponse::from_result(
+            id,
+            Ok::<_, String>(manager.check_strategy_updates().await),
+        ),
+        "sync_upstream_strategies" => {
+            match params
+                .get("filenames")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+            {
+                Some(filenames) => {
+                    RpcResponse::from_result(id, manager.sync_upstream_strategies(filenames).await)
+                }
+                None => {
+                    RpcResponse::err(id, "missing required string array parameter 'filenames'")
+                }
+            }
+        }
         other => RpcResponse::err(id, format!("unknown method '{other}'")),
     }
 }
@@ -1392,6 +1410,22 @@ mod tests {
         )
         .await;
         assert!(cleared.ok);
+
+        let sync_missing = dispatch_rpc(
+            &mgr,
+            RpcRequest {
+                id: json!(9),
+                method: "sync_upstream_strategies".to_string(),
+                params: json!({}),
+            },
+        )
+        .await;
+        assert!(!sync_missing.ok);
+        assert!(sync_missing
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("filenames"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

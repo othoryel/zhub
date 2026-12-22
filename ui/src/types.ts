@@ -644,6 +644,37 @@ export interface ImportVpnResult {
   state: AppState;
 }
 
+export interface UpstreamStrategyItem {
+  filename: string;
+  name: string;
+  slug: string;
+  status: 'new' | 'updated' | string;
+  download_url: string;
+}
+
+export interface StrategyUpdateReport {
+  checked_at: number;
+  flowseal_tag: string | null;
+  zapret2_installed: string | null;
+  zapret2_latest: string | null;
+  zapret2_update_available: boolean;
+  zapret1_installed: string | null;
+  zapret1_latest: string | null;
+  zapret1_update_available: boolean;
+  remote_count: number;
+  up_to_date_count: number;
+  new_presets: UpstreamStrategyItem[];
+  updated_presets: UpstreamStrategyItem[];
+  error: string;
+}
+
+export interface StrategySyncOutcome {
+  added: number;
+  updated: number;
+  skipped: number;
+  state: AppState;
+}
+
 export interface CustomEndpointProbeResult {
   input: string;
   host: string;

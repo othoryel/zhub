@@ -2,11 +2,13 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Compass,
+  Download,
   FileUp,
   Link2,
   Loader2,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   Sliders,
@@ -18,10 +20,13 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { ScanMonitor } from '../components/ScanMonitor';
+import { Button, Tooltip } from '../components/ui';
 import { formatRelativeTime, t, type ResolvedLang } from '../i18n';
 import { useZhubStore } from '../store';
+import type { StrategyUpdateReport } from '../types';
 
 export interface StrategiesPageProps {
+  embedded?: boolean;
   onOpenConfig?: (strategyId: string) => void;
 }
 
@@ -44,7 +49,7 @@ function strategiesExtraCopy(lang: ResolvedLang) {
   }
 }
 
-export function StrategiesPage({ onOpenConfig }: StrategiesPageProps = {}) {
+export function StrategiesPage({ embedded = false, onOpenConfig }: StrategiesPageProps = {}) {
   const state = useZhubStore((s) => s.state);
   const lang = useZhubStore((s) => s.lang);
   const setPage = useZhubStore((s) => s.setPage);
@@ -56,6 +61,13 @@ export function StrategiesPage({ onOpenConfig }: StrategiesPageProps = {}) {
   const undoStrategy = useZhubStore((s) => s.undoStrategy);
   const importStrategy = useZhubStore((s) => s.importStrategy);
   const exportStrategyLink = useZhubStore((s) => s.exportStrategyLink);
+  const installOfficialZapret = useZhubStore((s) => s.installOfficialZapret);
+
+  const [checkingStrategyUpdates, setCheckingStrategyUpdates] = useState(false);
+  const [syncingStrategies, setSyncingStrategies] = useState(false);
+  const [strategyUpdateReport, setStrategyUpdateReport] = useState<StrategyUpdateReport | null>(
+    null,
+  );
 
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<StrategyFilter>('all');
@@ -143,6 +155,104 @@ export function StrategiesPage({ onOpenConfig }: StrategiesPageProps = {}) {
       await runFailover(id, true, false);
     } finally {
       setApplyingId(null);
+    }
+  };
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const handleCheckStrategyUpdates = async () => {
+    if (checkingStrategyUpdates) return;
+    setCheckingStrategyUpdates(true);
+    try {
+      const report = await api.checkStrategyUpdates();
+      if (!mountedRef.current) return;
+      setStrategyUpdateReport(report);
+      if (report.error) {
+        showToast(report.error, 'error');
+      } else {
+        const pending = report.new_presets.length + report.updated_presets.length;
+        if (pending > 0) {
+          showToast(
+            lang === 'ru'
+              ? `Найдено новых или обновлённых стратегий: ${pending}`
+              : `Found ${pending} new or updated strategies`,
+            'info',
+          );
+        } else if (report.zapret2_update_available || report.zapret1_update_available) {
+          showToast(
+            lang === 'ru'
+              ? 'Доступно обновление движка bol-van'
+              : 'A bol-van engine update is available',
+            'info',
+          );
+        } else {
+          showToast(
+            lang === 'ru' ? 'Все стратегии актуальны' : 'All strategies are up to date',
+            'ok',
+          );
+        }
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setCheckingStrategyUpdates(false);
+    }
+  };
+
+  const handleSyncUpstreamStrategies = async () => {
+    if (!strategyUpdateReport || syncingStrategies) return;
+    const filenames = [
+      ...strategyUpdateReport.new_presets.map((p) => p.filename),
+      ...strategyUpdateReport.updated_presets.map((p) => p.filename),
+    ];
+    if (filenames.length === 0) return;
+    setSyncingStrategies(true);
+    try {
+      const outcome = await api.syncUpstreamStrategies(filenames);
+      if (!mountedRef.current) return;
+      applyState(outcome.state);
+      const skippedText =
+        outcome.skipped > 0
+          ? lang === 'ru'
+            ? `, пропущено: ${outcome.skipped}`
+            : `, skipped: ${outcome.skipped}`
+          : '';
+      const tone =
+        outcome.skipped > 0 && outcome.added === 0 && outcome.updated === 0
+          ? 'error'
+          : outcome.skipped > 0
+            ? 'info'
+            : 'ok';
+      showToast(
+        lang === 'ru'
+          ? `Синхронизировано: +${outcome.added}, обновлено: ${outcome.updated}${skippedText}`
+          : `Synced: +${outcome.added}, updated: ${outcome.updated}${skippedText}`,
+        tone,
+      );
+      if (outcome.skipped > 0) {
+        void handleCheckStrategyUpdates();
+      } else {
+        setStrategyUpdateReport((prev) =>
+          prev
+            ? {
+                ...prev,
+                up_to_date_count: prev.up_to_date_count + outcome.added + outcome.updated,
+                new_presets: [],
+                updated_presets: [],
+              }
+            : null,
+        );
+      }
+    } catch (err) {
+      if (mountedRef.current) showToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      if (mountedRef.current) setSyncingStrategies(false);
     }
   };
 
@@ -266,74 +376,257 @@ export function StrategiesPage({ onOpenConfig }: StrategiesPageProps = {}) {
   return (
     <div className="space-y-4">
       {/* Header */}
-      <div className="space-y-1">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h1 className="text-[20px] font-medium tracking-[-0.02em] text-[var(--text-primary)] leading-tight">
-            {t(lang, 'strategies.title')}
-          </h1>
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          {embedded ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {state.mode === 'vpn' ? null : !state.scan.running ? (
+                <>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => runFailover(null, false, true)}
+                    tooltip={
+                      lang === 'ru'
+                        ? 'За несколько секунд проверяет лучшие стратегии.'
+                        : 'Checks top strategies in a few seconds.'
+                    }
+                  >
+                    <Play className="w-3.5 h-3.5" strokeWidth={1.6} />
+                    <span>{t(lang, 'strategies.quickScan')}</span>
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => runFailover(null, false, false)}
+                    tooltip={
+                      lang === 'ru'
+                        ? 'Проходит все стратегии подряд и оставляет самую быструю.'
+                        : 'Tests every strategy and picks the fastest.'
+                    }
+                  >
+                    <Compass className="w-3.5 h-3.5 text-[var(--text-secondary)]" strokeWidth={1.6} />
+                    <span>{t(lang, 'strategies.fullScan')}</span>
+                  </Button>
+                </>
+              ) : (
+                <Button variant="danger" size="sm" onClick={cancelScan}>
+                  <Square className="w-3.5 h-3.5" strokeWidth={1.6} />
+                  <span>{t(lang, 'strategies.cancelScan')}</span>
+                </Button>
+              )}
+
+              {state.undo_available ? (
+                <Button variant="ghost" size="sm" onClick={undoStrategy}>
+                  <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.6} />
+                  <span>{t(lang, 'strategies.undo')}</span>
+                </Button>
+              ) : null}
+            </div>
+          ) : (
+            <h1 className="text-[20px] font-medium tracking-[-0.02em] text-[var(--text-primary)] leading-tight">
+              {t(lang, 'strategies.title')}
+            </h1>
+          )}
 
           <div className="flex flex-wrap items-center gap-2">
-            {state.mode === 'vpn' ? null : !state.scan.running ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() => runFailover(null, false, true)}
-                  className="btn-primary"
-                >
-                  <Play className="w-4 h-4" strokeWidth={1.6} />
-                  <span>{t(lang, 'strategies.quickScan')}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => runFailover(null, false, false)}
-                  className="btn-secondary"
-                >
-                  <Compass className="w-4 h-4 text-[var(--text-secondary)]" strokeWidth={1.6} />
-                  <span>{t(lang, 'strategies.fullScan')}</span>
-                </button>
-              </>
-            ) : (
-              <button type="button" onClick={cancelScan} className="btn-secondary">
-                <Square className="w-3.5 h-3.5 text-[var(--status-err)]" strokeWidth={1.6} />
-                <span>{t(lang, 'strategies.cancelScan')}</span>
-              </button>
-            )}
+            {!embedded ? (
+              state.mode === 'vpn' ? null : !state.scan.running ? (
+                <>
+                  <Button variant="primary" size="md" onClick={() => runFailover(null, false, true)}>
+                    <Play className="w-4 h-4" strokeWidth={1.6} />
+                    <span>{t(lang, 'strategies.quickScan')}</span>
+                  </Button>
+                  <Button variant="secondary" size="md" onClick={() => runFailover(null, false, false)}>
+                    <Compass className="w-4 h-4 text-[var(--text-secondary)]" strokeWidth={1.6} />
+                    <span>{t(lang, 'strategies.fullScan')}</span>
+                  </Button>
+                </>
+              ) : (
+                <Button variant="danger" size="md" onClick={cancelScan}>
+                  <Square className="w-3.5 h-3.5" strokeWidth={1.6} />
+                  <span>{t(lang, 'strategies.cancelScan')}</span>
+                </Button>
+              )
+            ) : null}
 
-            <button
-              type="button"
+            <Button
+              variant="secondary"
+              size={embedded ? 'sm' : 'md'}
               onClick={handleOpenBuilder}
-              title={extra.createCustomTitle}
-              className="btn-secondary whitespace-nowrap"
+              tooltip={extra.createCustomTitle}
             >
-              <Plus className="w-4 h-4 text-[var(--accent)]" strokeWidth={1.8} />
+              <Plus className="w-3.5 h-3.5 text-[var(--accent)]" strokeWidth={1.8} />
               <span>{extra.createCustom}</span>
-            </button>
+            </Button>
 
-            <button
-              type="button"
+            <Button
+              variant="secondary"
+              size={embedded ? 'sm' : 'md'}
+              disabled={checkingStrategyUpdates}
+              onClick={() => void handleCheckStrategyUpdates()}
+              tooltip={
+                lang === 'ru'
+                  ? 'Проверить свежие пресеты Flowseal и релизы bol-van на GitHub'
+                  : 'Check Flowseal presets and bol-van releases on GitHub'
+              }
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 text-[var(--text-secondary)] ${checkingStrategyUpdates ? 'animate-spin text-[var(--accent)]' : ''}`}
+                strokeWidth={1.6}
+              />
+              <span>
+                {lang === 'ru'
+                  ? checkingStrategyUpdates
+                    ? 'Проверяю…'
+                    : 'Проверить обновления'
+                  : checkingStrategyUpdates
+                    ? 'Checking…'
+                    : 'Check updates'}
+              </span>
+            </Button>
+
+            <Button
+              variant="secondary"
+              size={embedded ? 'sm' : 'md'}
               aria-expanded={importOpen}
               onClick={() => {
                 setImportOpen((open) => !open);
                 setImportError(null);
               }}
-              className="btn-secondary whitespace-nowrap"
             >
-              <Upload className="w-4 h-4 text-[var(--text-secondary)]" strokeWidth={1.6} />
+              <Upload className="w-3.5 h-3.5 text-[var(--text-secondary)]" strokeWidth={1.6} />
               <span>{t(lang, 'strategies.importBtn')}</span>
-            </button>
+            </Button>
 
-            {state.undo_available && (
-              <button type="button" onClick={undoStrategy} className="btn-ghost">
+            {!embedded && state.undo_available ? (
+              <Button variant="ghost" size="md" onClick={undoStrategy}>
                 <RotateCcw className="w-4 h-4" strokeWidth={1.6} />
                 <span>{t(lang, 'strategies.undo')}</span>
-              </button>
-            )}
+              </Button>
+            ) : null}
           </div>
         </div>
-        <p className="text-[12.5px] text-[var(--text-tertiary)] leading-snug">
-          {t(lang, state.mode === 'combined' ? 'combined.scanHint' : state.mode === 'vpn' ? 'combined.strategyHint' : 'strategies.beginnerHint')}
-        </p>
+        {embedded && state.mode === 'vpn' ? (
+          <p className="text-[12.5px] text-[var(--text-tertiary)] leading-snug">
+            {t(lang, 'combined.strategyHint')}
+          </p>
+        ) : !embedded ? (
+          <p className="text-[12.5px] text-[var(--text-tertiary)] leading-snug">
+            {t(lang, state.mode === 'combined' ? 'combined.scanHint' : state.mode === 'vpn' ? 'combined.strategyHint' : 'strategies.beginnerHint')}
+          </p>
+        ) : null}
       </div>
+
+      {/* Upstream Strategy Update Report (Flowseal + bol-van) */}
+      {strategyUpdateReport && (() => {
+        const r = strategyUpdateReport;
+        const ru = lang === 'ru';
+        const pendingItems = [...r.new_presets, ...r.updated_presets];
+        const hasEngineUpdate = r.zapret2_update_available || r.zapret1_update_available;
+        const dotColor = r.error
+          ? 'var(--status-err)'
+          : pendingItems.length > 0 || hasEngineUpdate
+            ? 'var(--status-warn)'
+            : 'var(--status-ok)';
+        const summary = r.error
+          ? r.error
+          : pendingItems.length > 0
+            ? ru
+              ? `Найдены новые или обновлённые стратегии (${pendingItems.length})`
+              : `New or updated strategies found (${pendingItems.length})`
+            : ru
+              ? 'Все стратегии актуальны'
+              : 'All strategies are up to date';
+        const metaParts = [
+          r.flowseal_tag ? `Flowseal ${r.flowseal_tag}` : null,
+          r.remote_count > 0 ? (ru ? `${r.remote_count} пресетов` : `${r.remote_count} presets`) : null,
+          r.zapret2_latest ? `zapret2 ${r.zapret2_latest}` : null,
+          r.zapret1_latest ? `zapret ${r.zapret1_latest}` : null,
+        ].filter(Boolean);
+        return (
+          <section data-snow-surface="true" className="surface-card overflow-hidden divide-y divide-[var(--border-subtle)]">
+            <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <span
+                  className="w-2 h-2 rounded-full shrink-0 mt-1.5"
+                  style={{ backgroundColor: dotColor }}
+                  aria-hidden="true"
+                />
+                <div className="min-w-0">
+                  <div className="text-[13px] font-medium text-[var(--text-primary)]">{summary}</div>
+                  {metaParts.length > 0 ? (
+                    <div className="mt-0.5 font-mono text-[11.5px] text-[var(--text-tertiary)]">
+                      {metaParts.join(' · ')}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {pendingItems.length > 0 ? (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={syncingStrategies}
+                    loading={syncingStrategies}
+                    onClick={() => void handleSyncUpstreamStrategies()}
+                  >
+                    <Download className="w-3.5 h-3.5" strokeWidth={1.6} />
+                    <span>
+                      {ru ? `Загрузить (${pendingItems.length})` : `Sync (${pendingItems.length})`}
+                    </span>
+                  </Button>
+                ) : null}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  iconOnly
+                  tooltip={t(lang, 'common.close')}
+                  aria-label={t(lang, 'common.close')}
+                  onClick={() => setStrategyUpdateReport(null)}
+                >
+                  <X className="w-3.5 h-3.5" strokeWidth={1.6} />
+                </Button>
+              </div>
+            </div>
+
+            {pendingItems.length > 0 ? (
+              <div className="px-4 py-2.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[12px] font-mono text-[var(--text-secondary)]">
+                {pendingItems.map((item) => (
+                  <span key={item.filename} className="inline-flex items-center gap-1.5">
+                    <span className={item.status === 'new' ? 'text-[var(--status-ok)]' : 'text-[var(--accent)]'}>
+                      {item.status === 'new' ? '+' : '↻'}
+                    </span>
+                    <span>{item.name}</span>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+
+            {hasEngineUpdate ? (
+              <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-[12.5px] text-[var(--text-secondary)] font-mono">
+                  {r.zapret2_update_available && r.zapret2_latest
+                    ? `zapret2: ${r.zapret2_installed ?? '?'} → ${r.zapret2_latest}`
+                    : null}
+                  {r.zapret2_update_available && r.zapret1_update_available ? ' · ' : null}
+                  {r.zapret1_update_available && r.zapret1_latest
+                    ? `zapret: ${r.zapret1_installed ?? '?'} → ${r.zapret1_latest}`
+                    : null}
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void installOfficialZapret()}
+                >
+                  <Download className="w-3.5 h-3.5" strokeWidth={1.6} />
+                  <span>{ru ? 'Обновить движок' : 'Update engine'}</span>
+                </Button>
+              </div>
+            ) : null}
+          </section>
+        );
+      })()}
 
       {/* Inline Collapsible Import Strategy Card */}
       {importOpen && (
@@ -349,6 +642,7 @@ export function StrategiesPage({ onOpenConfig }: StrategiesPageProps = {}) {
               </p>
             </div>
 
+            <Tooltip content={t(lang, 'common.close')}>
             <button
               type="button"
               onClick={() => {
@@ -356,11 +650,11 @@ export function StrategiesPage({ onOpenConfig }: StrategiesPageProps = {}) {
                 setImportError(null);
               }}
               aria-label={t(lang, 'common.close')}
-              title={t(lang, 'common.close')}
               className="p-1.5 rounded-[var(--control-radius)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-active)] transition-colors shrink-0"
             >
               <X className="w-4 h-4" strokeWidth={1.6} />
             </button>
+            </Tooltip>
           </div>
 
           <form onSubmit={handleImportSubmit}>
@@ -674,13 +968,15 @@ export function StrategiesPage({ onOpenConfig }: StrategiesPageProps = {}) {
                     </div>
 
                     {/* Rating Column (fixed width so columns never shift) */}
-                    <div
-                      className="hidden sm:flex items-center justify-end gap-4 shrink-0 w-[132px] text-right font-mono tabular-nums text-[12px]"
-                      title={
+                    <Tooltip
+                      content={
                         rating
                           ? `${t(lang, 'strategies.testedAt')}: ${formatRelativeTime(lang, rating.tested_at)}`
-                          : undefined
+                          : ''
                       }
+                    >
+                    <div
+                      className="hidden sm:flex items-center justify-end gap-4 shrink-0 w-[132px] text-right font-mono tabular-nums text-[12px]"
                     >
                       {rating ? (
                         <>
@@ -705,14 +1001,16 @@ export function StrategiesPage({ onOpenConfig }: StrategiesPageProps = {}) {
                         </span>
                       )}
                     </div>
+                    </Tooltip>
 
                     {/* Actions (fixed slot widths so buttons NEVER jump on click) */}
                     <div className="flex items-center justify-end gap-1.5 shrink-0">
-                      <button
-                        type="button"
+                      <Button
+                        variant="secondary"
+                        size="sm"
                         disabled={isActive || applyingId === strat.id || state.scan.running}
                         onClick={() => handleApply(strat.id)}
-                        className="btn-secondary !min-h-[30px] !w-[116px] !px-2.5 !text-[12.5px] whitespace-nowrap shrink-0"
+                        className="w-[116px]"
                       >
                         {applyingId === strat.id ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.6} />
@@ -721,55 +1019,59 @@ export function StrategiesPage({ onOpenConfig }: StrategiesPageProps = {}) {
                             {isActive ? t(lang, 'strategies.active') : t(lang, 'strategies.apply')}
                           </span>
                         )}
-                      </button>
+                      </Button>
 
-                      <button
-                        type="button"
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        iconOnly
                         onClick={() => void handleExportLink(strat.id)}
                         aria-label={t(lang, 'strategies.exportLink')}
-                        title={
+                        tooltip={
                           copiedStrategyId === strat.id
                             ? t(lang, 'strategies.linkCopied')
                             : t(lang, 'strategies.exportLink')
                         }
-                        className="w-[30px] h-[30px] inline-flex items-center justify-center shrink-0 rounded-[var(--control-radius)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-active)] transition-colors"
                       >
                         {copiedStrategyId === strat.id ? (
                           <Check className="w-4 h-4 text-[var(--status-ok)]" strokeWidth={1.6} />
                         ) : (
                           <Link2 className="w-4 h-4" strokeWidth={1.6} />
                         )}
-                      </button>
+                      </Button>
 
-                      <button
-                        type="button"
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        iconOnly
                         onClick={() => handleOpenConfig(strat.id)}
                         aria-label={t(lang, 'strategies.editConfig')}
-                        title={t(lang, 'strategies.editConfig')}
-                        className="w-[30px] h-[30px] inline-flex items-center justify-center shrink-0 rounded-[var(--control-radius)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-active)] transition-colors"
+                        tooltip={t(lang, 'strategies.editConfig')}
                       >
                         <Sliders className="w-4 h-4" strokeWidth={1.6} />
-                      </button>
+                      </Button>
 
-                      <div className="w-[30px] h-[30px] shrink-0 flex items-center justify-center">
-                        {strat.custom && (
-                          <button
-                            type="button"
+                      <div className="w-[32px] h-[32px] shrink-0 flex items-center justify-center">
+                        {strat.custom ? (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            iconOnly
                             onClick={() =>
                               setConfirmDeleteId((cur) => (cur === strat.id ? null : strat.id))
                             }
                             aria-label={t(lang, 'common.delete')}
                             aria-expanded={isConfirmingDelete}
-                            title={t(lang, 'common.delete')}
-                            className={`w-[30px] h-[30px] inline-flex items-center justify-center rounded-[var(--control-radius)] transition-colors ${
+                            tooltip={t(lang, 'common.delete')}
+                            className={
                               isConfirmingDelete
-                                ? 'text-[var(--status-err)] bg-[var(--status-err-soft)]'
-                                : 'text-[var(--text-tertiary)] hover:text-[var(--status-err)] hover:bg-[var(--status-err-soft)]'
-                            }`}
+                                ? '!text-[var(--status-err)] !bg-[var(--status-err-soft)]'
+                                : 'hover:!text-[var(--status-err)] hover:!bg-[var(--status-err-soft)]'
+                            }
                           >
                             <Trash2 className="w-4 h-4" strokeWidth={1.6} />
-                          </button>
-                        )}
+                          </Button>
+                        ) : null}
                       </div>
                     </div>
                   </div>

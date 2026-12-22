@@ -1,9 +1,10 @@
 import { IpFlag } from '../components/IpFlag';
 import { useState } from 'react';
-import { Activity, Check, ChevronRight, Loader2 } from 'lucide-react';
+import { Activity, Check, ChevronDown, Loader2 } from 'lucide-react';
 import { create } from 'zustand';
 import { useZhubStore } from '../store';
 import type { VpnProfileSummary } from '../types';
+import { Tooltip } from './ui';
 
 type Progress = { key: string; done: number; total: number };
 const useProgress = create<{ job: Progress | null }>(() => ({ job: null }));
@@ -53,16 +54,21 @@ export function VpnServerMenu({ profiles, selected, choose }: {
     return (
       <section key={key} className="border-b last:border-0 border-[var(--border-subtle)]">
         <div className="sticky top-0 z-10 flex items-center gap-1 py-1 bg-[var(--bg-elevated)]">
-          <button type="button" aria-expanded={open} title={title}
+          <button type="button" aria-expanded={open}
             onClick={e => {
               setExpanded(open ? null : key);
               const section = e.currentTarget.closest('section'); requestAnimationFrame(() => section?.scrollIntoView({ block: 'start' }));
             }}
-            className="min-w-0 flex-1 flex items-center gap-1.5 p-2 text-[13px] font-semibold rounded-md hover:bg-[var(--bg-hover)]">
-            <ChevronRight size={14} className={open ? 'rotate-90 shrink-0' : 'shrink-0'} />
-            <span className="truncate">{title}</span>
-            <span className="text-[11px] text-[var(--text-tertiary)]">{rows.length}</span>
-            {active && <Check size={14} className="shrink-0 text-[var(--accent)]" />}
+            className="min-w-0 flex-1 flex items-center justify-between gap-2 p-2 text-[13px] font-semibold rounded-md hover:bg-[var(--bg-hover)]">
+            <span className="min-w-0 flex items-center gap-1.5">
+              <span className="truncate">{title}</span>
+              <span className="text-[11px] text-[var(--text-tertiary)]">{rows.length}</span>
+              {active && <Check size={14} className="shrink-0 text-[var(--accent)]" />}
+            </span>
+            <ChevronDown
+              size={14}
+              className={`shrink-0 text-[var(--text-tertiary)] transition-transform duration-[160ms] ${open ? 'rotate-180' : ''}`}
+            />
           </button>
           <button type="button" aria-label={ping + ' · ' + title} disabled={!!job}
             className="btn-secondary shrink-0 text-xs" onClick={e => {
@@ -75,17 +81,20 @@ export function VpnServerMenu({ profiles, selected, choose }: {
           </button>
         </div>
         {open && rows.map(p => (
-          <button key={p.id} type="button" aria-pressed={p.id === selected} title={p.name}
+          <button key={p.id} type="button" aria-pressed={p.id === selected}
             onClick={() => choose(p.id)}
             className="w-full flex items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-[var(--bg-hover)] aria-pressed:bg-[var(--accent-soft)]">
             <span className="min-w-0 flex-1">
               <span className="block truncate text-[13px] font-medium">{p.name}</span>
               <span className="block truncate text-[12px] text-[var(--text-tertiary)]">{p.kind}{p.server && <> · {p.server}<IpFlag ip={p.server}/></>}</span>
             </span>
-            {p.ping && <span title={p.ping.error || undefined}
-              className={'text-xs tabular-nums shrink-0 ' + (p.ping.ok ? 'text-[var(--status-ok)]' : 'text-[var(--status-err)]')}>
-              {p.ping.ok && p.ping.ms != null ? p.ping.ms + unit : ru ? 'Нет ответа' : 'No reply'}
-            </span>}
+            {p.ping && (
+              <Tooltip content={p.ping.error || ''}>
+                <span className={'text-xs tabular-nums shrink-0 ' + (p.ping.ok ? 'text-[var(--status-ok)]' : 'text-[var(--status-err)]')}>
+                  {p.ping.ok && p.ping.ms != null ? p.ping.ms + unit : ru ? 'Нет ответа' : 'No reply'}
+                </span>
+              </Tooltip>
+            )}
             {p.id === selected && <Check size={14} className="text-[var(--accent)] shrink-0" />}
           </button>
         ))}

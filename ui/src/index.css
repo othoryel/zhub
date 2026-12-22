@@ -93,18 +93,6 @@
   box-shadow: var(--card-shadow);
 }
 
-.surface-elevated {
-  background-color: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--control-radius);
-}
-
-.surface-recessed {
-  background-color: var(--bg-input);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--control-radius);
-}
-
 /* --- Controls --- */
 .btn-primary {
   display: inline-flex;
@@ -202,6 +190,70 @@
 
 .btn-ghost:active:not(:disabled) {
   transform: scale(0.98);
+}
+
+.btn-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: var(--control-radius);
+  border: 1px solid color-mix(in srgb, var(--status-err) 38%, transparent);
+  background-color: var(--status-err-soft);
+  color: var(--status-err);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--status-err) 20%, transparent);
+  border-color: color-mix(in srgb, var(--status-err) 55%, transparent);
+}
+
+.btn-danger:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.btn-sm {
+  min-height: 32px;
+  padding: 0 10px;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.btn-md {
+  min-height: 36px;
+  padding: 0 14px;
+  gap: 8px;
+  font-size: 13.5px;
+}
+
+.btn-icon-sm {
+  width: 32px;
+  min-width: 32px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0;
+  gap: 0;
+}
+
+.btn-icon-md {
+  width: 36px;
+  min-width: 36px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0;
+  gap: 0;
 }
 
 /* Recessed inputs (darker on dark, subtle tint on light) */
@@ -313,10 +365,5 @@ html.zhub-paused *::after {
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
-  }
-
-  .motion-decorative {
-    animation: none !important;
-    transition: none !important;
   }
 }

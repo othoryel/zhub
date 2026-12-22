@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { Download, ExternalLink, Loader2, RefreshCw, Shield } from 'lucide-react';
+import { ArrowUpRight, Download, Loader2, RefreshCw, Shield } from 'lucide-react';
 import { openExternalUrl } from '../api';
 import { useZhubStore } from '../store';
 import type { AppState } from '../types';
 import { Hint } from './Hint';
+import { Button, Tooltip } from './ui';
 
 type Version = { found: boolean; current?: string; latest?: string; update: boolean };
 type Versions = Record<string, Version>;
@@ -155,10 +156,12 @@ export function VpnComponents() {
               />
               <span className="text-[14px] font-medium leading-relaxed">{name}</span>
               <Hint text={note} />
-              <span className="tag-mono" title={ru ? 'Установленная версия' : 'Installed version'}>
-                {info?.current ||
-                  (found ? (ru ? 'Установлен' : 'Installed') : ru ? 'Не установлен' : 'Missing')}
-              </span>
+              <Tooltip content={ru ? 'Установленная версия' : 'Installed version'}>
+                <span className="tag-mono">
+                  {info?.current ||
+                    (found ? (ru ? 'Установлен' : 'Installed') : ru ? 'Не установлен' : 'Missing')}
+                </span>
+              </Tooltip>
               {checked && (
                 <span
                   className={
@@ -176,28 +179,31 @@ export function VpnComponents() {
             </div>
             <div className="flex items-center gap-1 shrink-0">
               {(!found || info?.update) && (
-                <button
-                  className="btn-secondary !text-[12.5px]"
-                  title={active ? (ru ? 'Сначала отключите соединение' : 'Disconnect first') : note}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  tooltip={active ? (ru ? 'Сначала отключите соединение' : 'Disconnect first') : note}
                   disabled={!!busy || !!active || installingSingbox}
                   onClick={() => void act(id)}
                 >
                   {busy === id ? (
-                    <Loader2 size={14} className="animate-spin" />
+                    <Loader2 size={14} className="animate-spin" aria-hidden="true" />
                   ) : (
-                    <Download size={14} />
+                    <Download size={14} aria-hidden="true" />
                   )}
-                  {label}
-                </button>
+                  <span>{label}</span>
+                </Button>
               )}
-              <button
-                className="btn-ghost !px-2"
+              <Button
+                variant="ghost"
+                size="sm"
+                iconOnly
                 aria-label={'GitHub · ' + name}
-                title={'GitHub · ' + repo}
+                tooltip={'GitHub · ' + repo}
                 onClick={() => void openExternalUrl('https://github.com/' + repo + '/releases/latest')}
               >
-                <ExternalLink size={14} />
-              </button>
+                <ArrowUpRight size={14} aria-hidden="true" />
+              </Button>
             </div>
           </div>
         );

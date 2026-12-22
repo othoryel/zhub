@@ -17,6 +17,65 @@ pub const FLOWSEAL_IPSET_URL: &str =
 const MAX_IPSET_DOWNLOAD_BYTES: usize = 4 * 1024 * 1024;
 const IPSET_NONE_PLACEHOLDER: &str = "203.0.113.113/32\n";
 const LIST_PLACEHOLDER_DOMAIN: &str = "domain.example.abc";
+const USER_EXCLUDE_FILE: &str = "zhub-user-exclude.txt";
+const STOCK_ZAPRET2_LIST_EXCLUDE: &str =
+    include_str!("../../../assets/zapret2/lists/list-exclude.txt");
+
+/// Reads user-managed exclude domains separately from merged runtime lists
+/// so game-fix exclude presets never become permanently sticky.
+pub fn read_user_exclude_domains(paths: &AppPaths) -> Vec<String> {
+    let user_path = paths.lists_dir.join(USER_EXCLUDE_FILE);
+    if user_path.is_file() {
+        return platform::read_hostlist_file(&user_path);
+    }
+    // One-time migration from older versions that merged game-fix excludes
+    // into zapret-hosts-user-exclude.txt.
+    let legacy = platform::read_hostlist_file(&paths.lists_dir.join("zapret-hosts-user-exclude.txt"));
+    if legacy.is_empty() {
+        return Vec::new();
+    }
+    let fix_excludes: HashSet<String> = builtin_game_fixes()
+        .into_iter()
+        .flat_map(|f| f.exclude_domains)
+        .map(|d| d.trim().to_ascii_lowercase())
+        .collect();
+    legacy
+        .into_iter()
+        .filter(|d| !fix_excludes.contains(&d.trim().to_ascii_lowercase()))
+        .collect()
+}
+
+/// Persists only user-owned exclude domains so runtime merges stay reversible.
+pub fn write_user_exclude_domains(paths: &AppPaths, domains: &[String]) -> ZhubResult<()> {
+    paths.ensure_dirs()?;
+    let mut seen = HashSet::new();
+    let mut clean = Vec::new();
+    for raw in domains {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+            clean.push(trimmed);
+        }
+    }
+    let content = if clean.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", clean.join("\n"))
+    };
+    platform::atomic_write_bytes(
+        &paths.lists_dir.join(USER_EXCLUDE_FILE),
+        content.as_bytes(),
+        false,
+    )
+}
+
+fn domain_excluded_by_entry(domain: &str, exclude_entry: &str) -> bool {
+    let d = domain.trim().to_ascii_lowercase();
+    let e = exclude_entry.trim().to_ascii_lowercase();
+    if d.is_empty() || e.is_empty() {
+        return false;
+    }
+    d == e || d.ends_with(&format!(".{e}")) || e.ends_with(&format!(".{d}"))
+}
 
 /// Built-in curated Cloudflare + AWS EU/US + Riot EUW + OVH game server CIDRs
 /// used when `ipset_mode == "loaded"` before the user downloads Flowseal's full 33k-line list.
@@ -93,7 +152,6 @@ pub fn builtin_game_fixes() -> Vec<GameFixPreset> {
                 "faceit.com".to_string(),
                 "api.faceit.com".to_string(),
                 "cdn-frontend.faceit-cdn.net".to_string(),
-                "hyperion.faceit.com".to_string(),
                 "faceit-cdn.net".to_string(),
             ],
             exclude_domains: vec![],
@@ -153,6 +211,10 @@ pub fn builtin_game_fixes() -> Vec<GameFixPreset> {
                 "origin.com".to_string(),
                 "electronicarts.com".to_string(),
                 "playapex.com".to_string(),
+                "apexlegends.com".to_string(),
+                "battlefield.com".to_string(),
+                "pubg.com".to_string(),
+                "krafton.com".to_string(),
                 "deadbydaylight.com".to_string(),
                 "bhvrdbd.com".to_string(),
                 "easy.ac".to_string(),
@@ -239,7 +301,9 @@ pub fn builtin_game_fixes() -> Vec<GameFixPreset> {
             recommended_udp_fake: Some("stun.bin".to_string()),
             domains: vec![
                 "roblox.com".to_string(),
+                "rbx.com".to_string(),
                 "rbxcdn.com".to_string(),
+                "setup.rbxcdn.com".to_string(),
                 "tr.rbxcdn.com".to_string(),
                 "apis.roblox.com".to_string(),
                 "assetdelivery.roblox.com".to_string(),
@@ -299,15 +363,253 @@ pub fn builtin_game_fixes() -> Vec<GameFixPreset> {
                 "warframe.market".to_string(),
                 "digitalextremes.com".to_string(),
                 "ubisoft.com".to_string(),
+                "ubisoftconnect.com".to_string(),
                 "uplay.com".to_string(),
                 "ubi.com".to_string(),
                 "fortnite.com".to_string(),
                 "epicgames.com".to_string(),
+                "epicgames.dev".to_string(),
+                "unrealengine.com".to_string(),
                 "escapefromtarkov.com".to_string(),
                 "battlestategames.com".to_string(),
+                "battleye.com".to_string(),
             ],
             exclude_domains: vec![],
             cidrs: vec![],
+        },
+        GameFixPreset {
+            id: "cloudflare_16kb_universal".to_string(),
+            name: "Cloudflare, AWS, Hetzner — обход обрыва на 16 КБ".to_string(),
+            games: "Cloudflare, AWS, Hetzner, DigitalOcean, OVH, CurseForge, NexusMods".to_string(),
+            kind: "bypass".to_string(),
+            source: "bol-van #1502 · #1806 · ТСПУ 16 КБ".to_string(),
+            summary: "Если сайты, лаунчеры или загрузчики модов зависают и сбрасываются после ~16–20 КБ загрузки из-за фильтрации ТСПУ по Cloudflare/AWS/Hetzner.".to_string(),
+            anticheat_note: "Лучше всего работает со стратегиями FakedDisorder (BadSeq), PadEncap + Multisplit (MD5), ALT7 или ALT14. Если браузер всё равно зависает — включите DoH (Google DNS).".to_string(),
+            recommended_game_filter: Some("tcp".to_string()),
+            recommended_udp_ports: None,
+            recommended_ipset_mode: Some("loaded".to_string()),
+            recommended_udp_fake: None,
+            domains: vec![
+                "cloudflare.com".to_string(),
+                "cloudflare.net".to_string(),
+                "cloudflare-ech.com".to_string(),
+                "cloudflare-dns.com".to_string(),
+                "cloudflareclient.com".to_string(),
+                "cloudflareinsights.com".to_string(),
+                "workers.dev".to_string(),
+                "pages.dev".to_string(),
+                "r2.dev".to_string(),
+                "cloudfront.net".to_string(),
+                "amazonaws.com".to_string(),
+                "fastly.net".to_string(),
+                "curseforge.com".to_string(),
+                "nexusmods.com".to_string(),
+                "modrinth.com".to_string(),
+                "overwolf.com".to_string(),
+            ],
+            exclude_domains: vec![],
+            cidrs: vec![
+                "104.16.0.0/13".to_string(),
+                "104.24.0.0/14".to_string(),
+                "162.158.0.0/15".to_string(),
+                "172.64.0.0/13".to_string(),
+                "188.114.96.0/20".to_string(),
+                "198.41.128.0/17".to_string(),
+                "65.108.0.0/15".to_string(),
+                "95.216.0.0/15".to_string(),
+                "135.181.0.0/16".to_string(),
+                "116.202.0.0/15".to_string(),
+                "46.101.0.0/16".to_string(),
+                "134.209.0.0/16".to_string(),
+                "138.68.0.0/16".to_string(),
+                "164.90.0.0/16".to_string(),
+                "188.166.0.0/16".to_string(),
+            ],
+        },
+        GameFixPreset {
+            id: "battlenet_blizzard_fix".to_string(),
+            name: "Battle.net — Overwatch 2, Diablo IV, WoW, Call of Duty".to_string(),
+            games: "Battle.net, Overwatch 2, Diablo IV, World of Warcraft, CoD, Hearthstone".to_string(),
+            kind: "bypass".to_string(),
+            source: "Community RU · Battle.net / Akamai".to_string(),
+            summary: "Если Battle.net бесконечно крутит авторизацию, не грузит обновления/магазин или выкидывает из матчей Blizzard EU.".to_string(),
+            anticheat_note: "Затрагивает домены авторизации и европейские подсети Blizzard. Региональные ограничения аккаунта на стороне Blizzard обходятся только через VPN/Combined.".to_string(),
+            recommended_game_filter: Some("all".to_string()),
+            recommended_udp_ports: Some("1024-65535".to_string()),
+            recommended_ipset_mode: Some("loaded".to_string()),
+            recommended_udp_fake: Some("ACTIVE_GAME_UDP.bin".to_string()),
+            domains: vec![
+                "battle.net".to_string(),
+                "eu.battle.net".to_string(),
+                "eu.actual.battle.net".to_string(),
+                "us.actual.battle.net".to_string(),
+                "blizzard.com".to_string(),
+                "blz-contentstack.com".to_string(),
+                "cdn.blz-contentstack.com".to_string(),
+                "blzddist1-a.akamaihd.net".to_string(),
+                "activision.com".to_string(),
+                "callofduty.com".to_string(),
+                "demonware.net".to_string(),
+            ],
+            exclude_domains: vec![],
+            cidrs: vec![
+                "185.60.112.0/22".to_string(),
+                "137.221.104.0/21".to_string(),
+                "37.244.28.0/22".to_string(),
+                "37.244.54.0/23".to_string(),
+            ],
+        },
+        GameFixPreset {
+            id: "rockstar_gta_fix".to_string(),
+            name: "Rockstar Games — GTA Online, RDR2 Online, Social Club".to_string(),
+            games: "Rockstar Games Launcher, GTA Online, Red Dead Online, Social Club".to_string(),
+            kind: "bypass".to_string(),
+            source: "Community RU · Rockstar / AWS".to_string(),
+            summary: "Если Rockstar Launcher переходит в автономный режим, не пускает в Social Club или обрывает сессию GTA Online / RDR Online.".to_string(),
+            anticheat_note: "BattlEye в GTA Online работает штатно. Если Social Club всё равно выдаёт ошибку 1000.50 — переключитесь на стратегию с badseq (ALT4, ALT14 или FakedDisorder).".to_string(),
+            recommended_game_filter: Some("all".to_string()),
+            recommended_udp_ports: Some("1024-65535".to_string()),
+            recommended_ipset_mode: Some("loaded".to_string()),
+            recommended_udp_fake: Some("stun.bin".to_string()),
+            domains: vec![
+                "rockstargames.com".to_string(),
+                "socialclub.rockstargames.com".to_string(),
+                "prod.ros.rockstargames.com".to_string(),
+                "prod.cloud.rockstargames.com".to_string(),
+                "patches.rockstargames.com".to_string(),
+                "gamedownloads.rockstargames.com".to_string(),
+                "media-rockstargames-com.akamaized.net".to_string(),
+                "videos-rockstargames-com.akamaized.net".to_string(),
+                "take2games.com".to_string(),
+            ],
+            exclude_domains: vec![],
+            cidrs: vec![
+                "192.81.240.0/21".to_string(),
+                "104.255.104.0/22".to_string(),
+            ],
+        },
+        GameFixPreset {
+            id: "helldivers_poe2_rust_fix".to_string(),
+            name: "Helldivers 2, Path of Exile 2, Rust, кооператив Photon".to_string(),
+            games: "Helldivers 2, Path of Exile 2, Rust, Lethal Company, Phasmophobia, R.E.P.O.".to_string(),
+            kind: "bypass".to_string(),
+            source: "Community RU · PSN / GGG / Photon / EAC".to_string(),
+            summary: "Если Helldivers 2 не соединяется с серверами, Path of Exile 2 сбрасывает вход, Rust не грузит список серверов или выкидывает кооператив на Photon Engine.".to_string(),
+            anticheat_note: "Easy Anti-Cheat и nProtect GameGuard работают штатно. Для стабильных кооп-лобби Photon держите включённой базу игровых IP (loaded).".to_string(),
+            recommended_game_filter: Some("all".to_string()),
+            recommended_udp_ports: Some("1024-65535".to_string()),
+            recommended_ipset_mode: Some("loaded".to_string()),
+            recommended_udp_fake: Some("ACTIVE_GAME_UDP.bin".to_string()),
+            domains: vec![
+                "helldivers2.com".to_string(),
+                "arrowheadgs.com".to_string(),
+                "playstation.com".to_string(),
+                "playstation.net".to_string(),
+                "sonyentertainmentnetwork.com".to_string(),
+                "pathofexile.com".to_string(),
+                "pathofexile2.com".to_string(),
+                "web.poecdn.com".to_string(),
+                "facepunch.com".to_string(),
+                "rust.facepunch.com".to_string(),
+                "easy.ac".to_string(),
+                "easyanticheat.net".to_string(),
+                "photonengine.io".to_string(),
+                "photonengine.com".to_string(),
+                "exitgames.com".to_string(),
+            ],
+            exclude_domains: vec![],
+            cidrs: vec![
+                "3.64.0.0/12".to_string(),
+                "18.184.0.0/15".to_string(),
+                "18.192.0.0/14".to_string(),
+                "52.28.0.0/14".to_string(),
+                "54.93.0.0/16".to_string(),
+            ],
+        },
+        GameFixPreset {
+            id: "minecraft_mods_fix".to_string(),
+            name: "Minecraft, Hypixel, Modrinth, CurseForge".to_string(),
+            games: "Minecraft (скины/сессии), Hypixel, Modrinth, CurseForge".to_string(),
+            kind: "bypass".to_string(),
+            source: "Community RU · Mojang / Cloudflare".to_string(),
+            summary: "Если не грузятся скины и авторизация Mojang, не скачиваются сборки с Modrinth/CurseForge (обрыв на 16 КБ) или не пускает на Hypixel/Minehut.".to_string(),
+            anticheat_note: "Добавляет домены сессий Mojang, CDN сборок модов и базовые подсети Cloudflare.".to_string(),
+            recommended_game_filter: Some("tcp".to_string()),
+            recommended_udp_ports: None,
+            recommended_ipset_mode: Some("loaded".to_string()),
+            recommended_udp_fake: None,
+            domains: vec![
+                "minecraft.net".to_string(),
+                "textures.minecraft.net".to_string(),
+                "resources.download.minecraft.net".to_string(),
+                "mojang.com".to_string(),
+                "sessionserver.mojang.com".to_string(),
+                "api.mojang.com".to_string(),
+                "launchermeta.mojang.com".to_string(),
+                "piston-meta.mojang.com".to_string(),
+                "piston-data.mojang.com".to_string(),
+                "minecraftservices.com".to_string(),
+                "api.minecraftservices.com".to_string(),
+                "xboxlive.com".to_string(),
+                "modrinth.com".to_string(),
+                "api.modrinth.com".to_string(),
+                "cdn.modrinth.com".to_string(),
+                "curseforge.com".to_string(),
+                "edge.forgecdn.net".to_string(),
+                "mediafilez.forgecdn.net".to_string(),
+                "hypixel.net".to_string(),
+                "minehut.com".to_string(),
+            ],
+            exclude_domains: vec![],
+            cidrs: vec![
+                "104.16.0.0/13".to_string(),
+                "172.64.0.0/13".to_string(),
+            ],
+        },
+        GameFixPreset {
+            id: "streaming_media_ai_fix".to_string(),
+            name: "Twitch 1080p, SoundCloud, Steam Community, Figma, Notion".to_string(),
+            games: "Twitch, SoundCloud, Spotify CDN, Steam Workshop, Patreon, Figma, Notion".to_string(),
+            kind: "bypass".to_string(),
+            source: "Community RU · Fastly / Cloudflare CDN".to_string(),
+            summary: "Если Twitch буферизирует в 1080p, не грузятся треки SoundCloud, Steam Мастерская, Patreon, Figma или Notion.".to_string(),
+            anticheat_note: "Zapret снимает DPI-замедление и обрывы CDN. Серверные гео-блокировки по российскому IP (ChatGPT, Claude, вход в Spotify) требуют VPN или режим Zapret + VPN.".to_string(),
+            recommended_game_filter: None,
+            recommended_udp_ports: None,
+            recommended_ipset_mode: Some("loaded".to_string()),
+            recommended_udp_fake: None,
+            domains: vec![
+                "twitch.tv".to_string(),
+                "gql.twitch.tv".to_string(),
+                "ttvnw.net".to_string(),
+                "usher.ttvnw.net".to_string(),
+                "jtvnw.net".to_string(),
+                "twitchcdn.net".to_string(),
+                "live-video.net".to_string(),
+                "soundcloud.com".to_string(),
+                "sndcdn.com".to_string(),
+                "spotify.com".to_string(),
+                "scdn.co".to_string(),
+                "spotifycdn.com".to_string(),
+                "steamcommunity.com".to_string(),
+                "steamusercontent.com".to_string(),
+                "patreon.com".to_string(),
+                "patreonusercontent.com".to_string(),
+                "figma.com".to_string(),
+                "notion.so".to_string(),
+                "canva.com".to_string(),
+                "medium.com".to_string(),
+                "openai.com".to_string(),
+                "chatgpt.com".to_string(),
+                "claude.ai".to_string(),
+                "anthropic.com".to_string(),
+            ],
+            exclude_domains: vec![],
+            cidrs: vec![
+                "151.101.0.0/16".to_string(),
+                "104.16.0.0/13".to_string(),
+                "172.64.0.0/13".to_string(),
+            ],
         },
     ]
 }
@@ -716,6 +1018,26 @@ pub fn apply_game_settings_to_disk(
         false,
     )?;
 
+    // Filter stock list-exclude.txt so built-in exclusions (e.g. riotgames.com,
+    // epicgames.com, minecraft.net, xboxlive.com, twitch.tv, steamcommunity.com)
+    // never silently override an explicitly enabled bypass fix.
+    let filtered_stock_exclude: Vec<&str> = STOCK_ZAPRET2_LIST_EXCLUDE
+        .lines()
+        .map(str::trim)
+        .filter(|entry| {
+            !entry.is_empty()
+                && !merged_domains
+                    .iter()
+                    .any(|dom| domain_excluded_by_entry(dom, entry))
+        })
+        .collect();
+    let stock_exclude_body = format!("{}\n", filtered_stock_exclude.join("\n"));
+    platform::atomic_write_bytes(
+        &paths.lists_dir.join("list-exclude.txt"),
+        stock_exclude_body.as_bytes(),
+        false,
+    )?;
+
     // Write ipset-exclude-user.txt from custom_game_exclude_ips (placeholder only when empty)
     let ipset_exclude_user = paths.lists_dir.join("ipset-exclude-user.txt");
     let mut excl_seen = HashSet::new();
@@ -809,11 +1131,7 @@ pub fn apply_game_settings_to_disk(
 /// and returns the validated CIDR count.
 pub async fn download_flowseal_ipset(paths: &AppPaths) -> ZhubResult<u32> {
     paths.ensure_dirs()?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .user_agent("zhub/1.1")
-        .build()
-        .map_err(|e| ZhubError::Network(format!("HTTP client error: {e}")))?;
+    let client = crate::updater::build_github_client(20)?;
 
     let resp = client
         .get(FLOWSEAL_IPSET_URL)
@@ -828,18 +1146,11 @@ pub async fn download_flowseal_ipset(paths: &AppPaths) -> ZhubResult<u32> {
         )));
     }
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| ZhubError::Network(format!("Failed to read Flowseal IPSet body: {e}")))?;
+    let bytes =
+        crate::updater::read_bounded_bytes(resp, MAX_IPSET_DOWNLOAD_BYTES, "Flowseal IPSet")
+            .await?;
 
-    if bytes.len() > MAX_IPSET_DOWNLOAD_BYTES {
-        return Err(ZhubError::Security(
-            "Flowseal IPSet response exceeds 4 MiB safety limit".to_string(),
-        ));
-    }
-
-    let text = String::from_utf8(bytes.to_vec())
+    let text = String::from_utf8(bytes)
         .map_err(|_| ZhubError::validation("ipset", "IPSet list is not valid UTF-8"))?;
 
     let mut seen = HashSet::new();
@@ -1273,6 +1584,11 @@ pub async fn probe_game_endpoints(
         epic_web,
         ubisoft_web,
         warframe_web,
+        battlenet_web,
+        rockstar_web,
+        poe2_web,
+        minecraft_modrinth,
+        twitch_web,
     ) = tokio::join!(
         probe_https_target(&client, "faceit_web", "FACEIT", "FACEIT Web", "https://www.faceit.com/"),
         probe_https_target(&client, "faceit_api", "FACEIT", "FACEIT API", "https://api.faceit.com/core/v1/games"),
@@ -1289,6 +1605,11 @@ pub async fn probe_game_endpoints(
         probe_https_target(&client, "epic_web", "Epic / Fortnite", "Epic Games", "https://www.epicgames.com/"),
         probe_https_target(&client, "ubisoft_web", "Ubisoft", "Ubisoft Connect", "https://www.ubisoft.com/"),
         probe_https_target(&client, "warframe_web", "Warframe", "Warframe", "https://www.warframe.com/"),
+        probe_https_target(&client, "battlenet_web", "Battle.net", "Battle.net EU", "https://eu.battle.net/"),
+        probe_https_target(&client, "rockstar_web", "Rockstar / GTA", "Rockstar Social Club", "https://socialclub.rockstargames.com/"),
+        probe_https_target(&client, "poe2_web", "PoE 2 / Rust", "Path of Exile", "https://www.pathofexile.com/"),
+        probe_https_target(&client, "minecraft_modrinth", "Minecraft / Mods", "Modrinth API", "https://api.modrinth.com/v2/tag/loader"),
+        probe_https_target(&client, "twitch_web", "Twitch / Media", "Twitch Web", "https://www.twitch.tv/"),
     );
 
     let items = vec![
@@ -1307,6 +1628,11 @@ pub async fn probe_game_endpoints(
         epic_web,
         ubisoft_web,
         warframe_web,
+        battlenet_web,
+        rockstar_web,
+        poe2_web,
+        minecraft_modrinth,
+        twitch_web,
     ];
 
     let ok_count = items.iter().filter(|i| i.ok).count() as u32;
@@ -1483,7 +1809,7 @@ mod tests {
             .into_iter()
             .filter(|s| s.engine == "zapret2")
             .collect();
-        assert_eq!(strategies.len(), 20);
+        assert_eq!(strategies.len(), 27);
 
         for s in &strategies {
             let raw = crate::catalog::read_strategy_text(&s.id, None).unwrap();
@@ -1765,5 +2091,106 @@ mod tests {
             !exclude.lines().any(|l| l == "riotgames.com"),
             "broad riotgames.com must not override LoL login bypass when both Riot fixes are active"
         );
+    }
+
+    #[test]
+    fn all_builtin_game_fixes_have_unique_ids_and_valid_cidrs() {
+        let fixes = builtin_game_fixes();
+        assert_eq!(fixes.len(), 14);
+        let mut seen = HashSet::new();
+        for fix in &fixes {
+            assert!(seen.insert(fix.id.as_str()), "duplicate fix id: {}", fix.id);
+            assert!(
+                !fix.domains.is_empty() || !fix.exclude_domains.is_empty(),
+                "fix {} has no domains",
+                fix.id
+            );
+            for cidr in &fix.cidrs {
+                assert!(
+                    normalize_ip_or_cidr(cidr).is_ok(),
+                    "invalid CIDR {cidr} in fix {}",
+                    fix.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bypass_fixes_strip_conflicting_entries_from_list_exclude_and_restore_when_disabled() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(dir.path());
+
+        let settings = GameSettings {
+            enabled_fixes: vec![
+                "league_riot_fix".to_string(),
+                "minecraft_mods_fix".to_string(),
+                "streaming_media_ai_fix".to_string(),
+                "warframe_dbd_ubisoft".to_string(),
+            ],
+            ..Default::default()
+        };
+        apply_game_settings_to_disk(&paths, &settings, &[], &[]).unwrap();
+        let excl = std::fs::read_to_string(paths.lists_dir.join("list-exclude.txt")).unwrap();
+        let excl_lines: HashSet<&str> = excl.lines().collect();
+        for stripped in [
+            "riotgames.com",
+            "leagueoflegends.com",
+            "minecraft.net",
+            "xboxlive.com",
+            "twitch.tv",
+            "steamcommunity.com",
+            "steamusercontent.com",
+            "epicgames.com",
+            "epicgames.dev",
+            "unrealengine.com",
+        ] {
+            assert!(
+                !excl_lines.contains(stripped),
+                "{stripped} should be stripped from list-exclude.txt when its fix is enabled"
+            );
+        }
+        assert!(excl_lines.contains("gosuslugi.ru"));
+        assert!(excl_lines.contains("sberbank.ru"));
+
+        // Disabling fixes restores the full stock list-exclude.txt
+        apply_game_settings_to_disk(&paths, &GameSettings::default(), &[], &[]).unwrap();
+        let restored = std::fs::read_to_string(paths.lists_dir.join("list-exclude.txt")).unwrap();
+        assert!(restored.lines().any(|l| l == "riotgames.com"));
+        assert!(restored.lines().any(|l| l == "minecraft.net"));
+        assert!(restored.lines().any(|l| l == "twitch.tv"));
+    }
+
+    #[test]
+    fn disabling_exclude_fix_does_not_stick_while_manual_excludes_persist() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(dir.path());
+        paths.ensure_dirs().unwrap();
+
+        let manual = vec!["my-manual-direct.example".to_string()];
+        write_user_exclude_domains(&paths, &manual).unwrap();
+
+        let enabled_settings = GameSettings {
+            enabled_fixes: vec!["faceit_steam_exclude".to_string()],
+            ..Default::default()
+        };
+        let user_excl = read_user_exclude_domains(&paths);
+        assert_eq!(user_excl, vec!["my-manual-direct.example"]);
+        apply_game_settings_to_disk(&paths, &enabled_settings, &[], &user_excl).unwrap();
+
+        let merged_on =
+            std::fs::read_to_string(paths.lists_dir.join("zapret-hosts-user-exclude.txt")).unwrap();
+        assert!(merged_on.lines().any(|l| l == "faceit.com"));
+        assert!(merged_on.lines().any(|l| l == "my-manual-direct.example"));
+
+        // Re-reading pure user excludes must NOT pull in faceit.com from the runtime merged file
+        let user_excl_after = read_user_exclude_domains(&paths);
+        assert_eq!(user_excl_after, vec!["my-manual-direct.example"]);
+
+        apply_game_settings_to_disk(&paths, &GameSettings::default(), &[], &user_excl_after)
+            .unwrap();
+        let merged_off =
+            std::fs::read_to_string(paths.lists_dir.join("zapret-hosts-user-exclude.txt")).unwrap();
+        assert!(!merged_off.lines().any(|l| l == "faceit.com"));
+        assert!(merged_off.lines().any(|l| l == "my-manual-direct.example"));
     }
 }

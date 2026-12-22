@@ -1362,6 +1362,43 @@ pub struct ImportVpnResult {
     pub state: AppState,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "snake_case")]
+pub struct UpstreamStrategyItem {
+    pub filename: String,
+    pub name: String,
+    pub slug: String,
+    pub status: String,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "snake_case")]
+pub struct StrategyUpdateReport {
+    pub checked_at: u64,
+    pub flowseal_tag: Option<String>,
+    pub zapret2_installed: Option<String>,
+    pub zapret2_latest: Option<String>,
+    pub zapret2_update_available: bool,
+    pub zapret1_installed: Option<String>,
+    pub zapret1_latest: Option<String>,
+    pub zapret1_update_available: bool,
+    pub remote_count: usize,
+    pub up_to_date_count: usize,
+    pub new_presets: Vec<UpstreamStrategyItem>,
+    pub updated_presets: Vec<UpstreamStrategyItem>,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct StrategySyncOutcome {
+    pub added: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub state: AppState,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", content = "payload", rename_all = "snake_case")]
 pub enum AppEvent {

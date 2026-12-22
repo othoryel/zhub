@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
   Check,
   ChevronDown,
-  ChevronUp,
   Code2,
   Copy,
   Gamepad2,
@@ -22,11 +21,13 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { Select, type SelectOption } from '../components/Select';
+import { Tooltip } from '../components/ui';
 import { t, type ResolvedLang } from '../i18n';
 import { useZhubStore } from '../store';
 import type { ZapretConfig, ZapretRule } from '../types';
 
 export interface ZapretConfigPageProps {
+  embedded?: boolean;
   initialStrategyId?: string | null;
   onConsumedInitialStrategy?: () => void;
 }
@@ -1259,6 +1260,7 @@ function Switch({ checked, onChange, ariaLabel }: SwitchProps) {
 }
 
 export function ZapretConfigPage({
+  embedded = false,
   initialStrategyId = null,
   onConsumedInitialStrategy,
 }: ZapretConfigPageProps = {}) {
@@ -1324,28 +1326,35 @@ export function ZapretConfigPage({
   const [strategyName, setStrategyName] = useState('');
   const [savingStrategy, setSavingStrategy] = useState(false);
 
-  const loadConfig = useCallback(
-    async (strategyId: string | null) => {
-      setLoading(true);
-      try {
-        const res = await api.getZapretConfig(strategyId);
-        setConfig(res.config);
-        setCustomDomainsText(res.custom_domains.join('\n'));
-        setExcludeDomainsText(res.exclude_domains.join('\n'));
-        setServerLinuxPreview(res.linux_preview);
-        setServerWinwsPreview(res.winws_preview);
-        setRawWarning(res.raw_warning || '');
-        setDirty(false);
-        setExpandedRules({ 0: true });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        showToast(t(lang, 'toast.errorPrefix', { msg }), 'error');
-      } finally {
-        setLoading(false);
-      }
-    },
-    [lang, showToast],
-  );
+  const loadSeqRef = useRef(0);
+  const initialHandledRef = useRef(false);
+  const langRef = useRef(lang);
+  langRef.current = lang;
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
+
+  const loadConfig = useCallback(async (strategyId: string | null) => {
+    const seq = ++loadSeqRef.current;
+    setLoading(true);
+    try {
+      const res = await api.getZapretConfig(strategyId);
+      if (seq !== loadSeqRef.current) return;
+      setConfig(res.config);
+      setCustomDomainsText(res.custom_domains.join('\n'));
+      setExcludeDomainsText(res.exclude_domains.join('\n'));
+      setServerLinuxPreview(res.linux_preview);
+      setServerWinwsPreview(res.winws_preview);
+      setRawWarning(res.raw_warning || '');
+      setDirty(false);
+      setExpandedRules({ 0: true });
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      showToastRef.current(t(langRef.current, 'toast.errorPrefix', { msg }), 'error');
+    } finally {
+      if (seq === loadSeqRef.current) setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     try {
@@ -1358,7 +1367,7 @@ export function ZapretConfigPage({
     }
 
     let targetId = initialStrategyId;
-    if (!targetId) {
+    if (!targetId && !initialHandledRef.current) {
       try {
         const stored = sessionStorage.getItem('zhub:pendingConfigStrategyId');
         if (stored) {
@@ -1371,10 +1380,12 @@ export function ZapretConfigPage({
       }
     }
     if (targetId) {
+      initialHandledRef.current = true;
       setSelectedPreset(targetId);
       void loadConfig(targetId);
       if (initialStrategyId) onConsumedInitialStrategy?.();
-    } else {
+    } else if (!initialHandledRef.current) {
+      initialHandledRef.current = true;
       void loadConfig(null);
     }
   }, [initialStrategyId, loadConfig, onConsumedInitialStrategy]);
@@ -1759,20 +1770,35 @@ export function ZapretConfigPage({
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-0.5 min-w-0">
-            <div className="flex items-center gap-2 min-w-0">
-              <h1 className="text-[20px] font-medium tracking-[-0.02em] text-[var(--text-primary)] leading-tight truncate">
-                {t(lang, 'zapret.title')}
-              </h1>
-              {activeTab === 'rules' && dirty && (
-                <span className="inline-flex items-center px-1.5 py-0.5 rounded-[var(--tag-radius)] font-mono text-[11px] bg-[var(--status-warn-soft)] text-[var(--status-warn)] shrink-0">
-                  *
+            {embedded ? (
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-[13px] text-[var(--text-secondary)] leading-snug">
+                  {isLinux ? t(lang, 'zapret.subtitleLinux') : t(lang, 'zapret.title')}
                 </span>
-              )}
-            </div>
-            {isLinux && (
-              <p className="text-[12.5px] text-[var(--text-tertiary)] leading-snug m-0">
-                {t(lang, 'zapret.subtitleLinux')}
-              </p>
+                {activeTab === 'rules' && dirty ? (
+                  <span className="inline-flex items-center px-1.5 py-0.5 rounded-[var(--tag-radius)] font-mono text-[11px] bg-[var(--status-warn-soft)] text-[var(--status-warn)] shrink-0">
+                    *
+                  </span>
+                ) : null}
+              </div>
+            ) : (
+              <>
+                <div className="flex items-center gap-2 min-w-0">
+                  <h1 className="text-[20px] font-medium tracking-[-0.02em] text-[var(--text-primary)] leading-tight truncate">
+                    {t(lang, 'zapret.title')}
+                  </h1>
+                  {activeTab === 'rules' && dirty ? (
+                    <span className="inline-flex items-center px-1.5 py-0.5 rounded-[var(--tag-radius)] font-mono text-[11px] bg-[var(--status-warn-soft)] text-[var(--status-warn)] shrink-0">
+                      *
+                    </span>
+                  ) : null}
+                </div>
+                {isLinux ? (
+                  <p className="text-[12.5px] text-[var(--text-tertiary)] leading-snug m-0">
+                    {t(lang, 'zapret.subtitleLinux')}
+                  </p>
+                ) : null}
+              </>
             )}
           </div>
 
@@ -2702,44 +2728,48 @@ export function ZapretConfigPage({
                             </div>
 
                             <div className="flex items-center gap-1 shrink-0 pt-0.5">
+                              <Tooltip content="Move rule up">
                               <button
                                 type="button"
                                 disabled={idx === 0}
                                 onClick={() => moveRule(idx, -1)}
                                 aria-label="Move rule up"
-                                title="Move rule up"
                                 className="p-1.5 rounded-[var(--control-radius)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-active)] transition-colors"
                               >
                                 <ArrowUp className="w-3.5 h-3.5" strokeWidth={1.6} />
                               </button>
+                              </Tooltip>
+                              <Tooltip content="Move rule down">
                               <button
                                 type="button"
                                 disabled={idx === config.rules.length - 1}
                                 onClick={() => moveRule(idx, 1)}
                                 aria-label="Move rule down"
-                                title="Move rule down"
                                 className="p-1.5 rounded-[var(--control-radius)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-active)] transition-colors"
                               >
                                 <ArrowDown className="w-3.5 h-3.5" strokeWidth={1.6} />
                               </button>
+                              </Tooltip>
+                              <Tooltip content="Duplicate rule">
                               <button
                                 type="button"
                                 onClick={() => duplicateRule(idx)}
                                 aria-label="Duplicate rule"
-                                title="Duplicate rule"
                                 className="p-1.5 rounded-[var(--control-radius)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-active)] transition-colors"
                               >
                                 <Copy className="w-3.5 h-3.5" strokeWidth={1.6} />
                               </button>
+                              </Tooltip>
+                              <Tooltip content={t(lang, 'common.delete')}>
                               <button
                                 type="button"
                                 onClick={() => removeRule(idx)}
                                 aria-label={t(lang, 'common.delete')}
-                                title={t(lang, 'common.delete')}
                                 className="p-1.5 rounded-[var(--control-radius)] text-[var(--text-tertiary)] hover:text-[var(--status-err)] hover:bg-[var(--status-err-soft)] transition-colors"
                               >
                                 <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />
                               </button>
+                              </Tooltip>
                               <button
                                 type="button"
                                 onClick={() =>
@@ -2749,11 +2779,12 @@ export function ZapretConfigPage({
                                 aria-expanded={expanded}
                                 className="p-1.5 rounded-[var(--control-radius)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-active)] transition-colors"
                               >
-                                {expanded ? (
-                                  <ChevronUp className="w-4 h-4" strokeWidth={1.6} />
-                                ) : (
-                                  <ChevronDown className="w-4 h-4" strokeWidth={1.6} />
-                                )}
+                                <ChevronDown
+                                  className={`w-4 h-4 transition-transform duration-[160ms] ${
+                                    expanded ? 'rotate-180' : ''
+                                  }`}
+                                  strokeWidth={1.6}
+                                />
                               </button>
                             </div>
                           </div>
@@ -3366,11 +3397,12 @@ export function ZapretConfigPage({
                       aria-expanded={showPreview}
                       className="btn-ghost !min-h-[30px] !py-1 !px-2"
                     >
-                      {showPreview ? (
-                        <ChevronUp className="w-4 h-4" strokeWidth={1.6} />
-                      ) : (
-                        <ChevronDown className="w-4 h-4" strokeWidth={1.6} />
-                      )}
+                      <ChevronDown
+                        className={`w-4 h-4 transition-transform duration-[160ms] ${
+                          showPreview ? 'rotate-180' : ''
+                        }`}
+                        strokeWidth={1.6}
+                      />
                     </button>
                   </div>
                 </div>

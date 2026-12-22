@@ -87,7 +87,6 @@ export function PowerDial({
           aria-pressed={active}
           aria-busy={busy}
           aria-label={title || label}
-          title={title || label}
           className="group relative z-10 w-[224px] h-[224px] rounded-full flex items-center justify-center transition-[transform,opacity] duration-[160ms] ease-[var(--ease-out)] hover:scale-[1.015] disabled:hover:scale-100 active:scale-[0.97] focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)]"
         >
           <svg

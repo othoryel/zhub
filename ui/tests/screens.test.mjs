@@ -69,23 +69,21 @@ for (const platform of ['windows', 'linux']) {
       state.combined_pending = true;
       state.mode = 'combined';
       const services = await render('Services', lang, state);
-      assert.ok(services.includes(lang === 'ru' ? 'Разовая проверка' : 'Quick check'));
-      assert.equal(services.match(/class="net-address"/g)?.length, 1);
+      assert.ok(services.includes(lang === 'ru' ? 'Каталог' : 'Catalog'));
+      assert.ok(services.includes(lang === 'ru' ? 'Проверка адреса' : 'Quick check'));
+      assert.ok(services.includes(lang === 'ru' ? 'Наблюдение' : 'Monitoring'));
       assert.ok(!services.includes('Site Doctor'));
-      assert.ok(services.includes(lang === 'ru' ? 'Нет сайтов под наблюдением' : 'No sites monitored'));
-      assert.ok(!services.includes(lang === 'ru' ? 'Сервисы из каталога' : 'Catalog service decisions'));
       assert.ok(!services.includes('class="net-custom-domains"'));
       assert.ok(services.includes((lang==='ru'?'Подробности ':'Details for ') + state.catalog[0].name));
-      assert.ok(!services.includes('watch-info'));
-      assert.ok(services.includes('class="net-catalog-decision"'));
       assert.ok(services.includes(lang === 'ru' ? 'Вы отменили последнее исправление' : 'You rolled back the last fix'));
-      assert.ok(services.includes(lang === 'ru' ? 'Наблюдение' : 'Monitoring'));
-      const schedule = services.indexOf(lang === 'ru' ? 'Автопроверка в фоне' : 'Automatic check');
-      assert.ok(schedule >= 0 && schedule < services.indexOf('class="net-address"'));
       const apps = await render('Apps', lang, state);
       assert.ok(apps.includes('shop.example.org'));
       assert.ok(apps.includes(lang === 'ru' ? 'Автофикс' : 'Auto-fix'));
-      assert.ok((await render('Home', lang, state)).includes(lang === 'ru' ? 'Восстановить сеть' : 'Recover network'));
+      const settings = await render('Settings', lang, state);
+      assert.ok(settings.includes(lang === 'ru' ? 'Восстановить сеть' : 'Recover network'));
+      const home = await render('Home', lang, state);
+      assert.ok(home.includes(lang === 'ru' ? 'Прокси Telegram' : 'Telegram Proxy') || home.includes('Telegram'));
+      assert.ok(!home.includes(lang === 'ru' ? 'Что запускать автоматически' : 'Auto-start components'));
       assert.ok((await render('Telegram', lang, state)).includes('TeleDrive'));
     });
   }
@@ -125,29 +123,26 @@ for (const lang of ['ru', 'en']) {
   });
 }
 
-test('Boot status shows historical suppression independently from current Zapret', async () => {
+test('Boot status lives in History independently from current Zapret', async () => {
   const state = structuredClone(sample);
   state.boot_report = {mode:'off',zapret_raised:false,created_at:1700000000,detail:'Zapret suppressed by manual off this boot',vpn_domains:[],monitored_total:12,monitored_ok:12,auto_fixes:0};
   state.mode = 'off';
   state.zapret_active = false;
-  const stopped = await render('Home', 'ru', state);
-  assert.ok(stopped.includes('Включить сейчас') && stopped.includes('Zapret выключили вручную'));
-  state.mode = 'zapret';
-  state.zapret_active = true;
-  const active = await render('Home', 'ru', state);
-  assert.ok(active.includes('Сейчас работает') && !active.includes('>off<'));
+  const history = await render('History', 'ru', state);
+  assert.ok(history.includes('Отчёт последнего запуска'));
+  assert.ok(history.includes('Zapret выключили вручную'));
 });
 
 test('startup settings distinguish VPN-only from combined mode', async () => {
   const state = structuredClone(sample);
   state.startup_vpn_profile = state.profiles[0].id;
   state.zapret_on_boot = false;
-  const vpn = await render('Home', 'ru', state);
+  const vpn = await render('Settings', 'ru', state);
   assert.ok(vpn.includes('Автозапуск VPN') && vpn.includes('Профиль для автозапуска'));
-  assert.ok(vpn.includes('class="tag-mono">VPN<'));
+  assert.ok(vpn.includes('>VPN<'));
   state.zapret_on_boot = true;
   const both = await render('Settings', 'ru', state);
-  assert.ok(both.includes('class="tag-mono">Zapret + VPN<'));
+  assert.ok(both.includes('>Zapret + VPN<'));
   const services = await render('Services', 'ru', state);
   assert.ok(!services.includes('id="watch-help"'));
 });
@@ -204,4 +199,33 @@ test('update bubble identifies the release and offers an in-app update in settin
   assert.ok(bubble().includes('v1.2') && bubble().includes('проверяем файл'));
   state.updates.zhub_update_available = false;
   assert.equal(bubble(),'');
+});
+
+test('ZapretHubPage and AddressCheck render cleanly in ru and en', async () => {
+  for (const lang of ['ru', 'en']) {
+    const state = structuredClone(sample);
+    state.ui_prefs.language = lang;
+    Object.assign(store.getInitialState(), { state, lang, loading: false, zapretTab: 'strategies' });
+    const hub = await vite.ssrLoadModule('/src/pages/ZapretHubPage.tsx');
+    const hubHtml = renderToStaticMarkup(createElement(hub.ZapretHubPage, {}));
+    assert.ok(hubHtml.length > 100);
+    assert.doesNotMatch(hubHtml, />undefined<|>NaN</);
+
+    const addr = await vite.ssrLoadModule('/src/pages/AddressCheck.tsx');
+    const addrHtml = renderToStaticMarkup(
+      createElement(addr.AddressCheck, { ru: lang === 'ru', onOpenServices: () => {} }),
+    );
+    assert.ok(addrHtml.length > 50);
+    assert.doesNotMatch(addrHtml, />undefined<|>NaN</);
+  }
+});
+
+test('CustomDomains renders safely when related probe URL is malformed', async () => {
+  const state = structuredClone(sample);
+  state.ui_prefs.language = 'ru';
+  Object.assign(store.getInitialState(), { state, lang: 'ru', loading: false });
+  const mod = await vite.ssrLoadModule('/src/pages/CustomDomains.tsx');
+  const html = renderToStaticMarkup(createElement(mod.CustomDomains, { onClose: () => {} }));
+  assert.ok(html.length > 50);
+  assert.doesNotMatch(html, />undefined<|>NaN</);
 });

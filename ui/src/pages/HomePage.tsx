@@ -1,10 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
-import { acceptsCombined, type HomeMode } from '../utils/routing';
 import {
-  Activity,
-  ArrowRight,
-  SlidersHorizontal,
   ArrowUpRight,
+  ChevronRight,
   Compass,
   Globe,
   Plus,
@@ -12,20 +9,27 @@ import {
   RotateCcw,
   Send,
   Shield,
+  SlidersHorizontal,
   X,
   Zap,
 } from 'lucide-react';
 import { openExternalUrl } from '../api';
-import { TrafficBar } from '../components/TrafficBar';
 import { PowerDial } from '../components/PowerDial';
 import { ScanMonitor } from '../components/ScanMonitor';
-import { VpnServerMenu } from '../components/VpnServerMenu';
 import { Select, type SelectOption } from '../components/Select';
+import { TrafficBar } from '../components/TrafficBar';
+import { VpnServerMenu } from '../components/VpnServerMenu';
 import { ZapretBanner } from '../components/ZapretBanner';
 import {
+  Button,
+  PageHeader,
+  SectionCard,
+  StatusBadge,
+  Switch,
+  Tooltip,
+} from '../components/ui';
+import {
   formatCountdown,
-  formatHistoryDetail,
-  formatHistoryEvent,
   formatInterval,
   formatRelativeTime,
   t,
@@ -33,115 +37,31 @@ import {
 } from '../i18n';
 import { useZhubStore } from '../store';
 import type { ProbeResult } from '../types';
-import { isRedirectProbe, summarizeServiceProbes, type ServiceHealthKind } from '../utils/probeHealth';
+import {
+  isRedirectProbe,
+  summarizeServiceProbes,
+  type ServiceHealthKind,
+} from '../utils/probeHealth';
+import { acceptsCombined, type HomeMode } from '../utils/routing';
+
+export { StartupOptions } from '../components/StartupOptions';
 
 function autoCheckDisabledLabel(lang: ResolvedLang): string {
-  switch (lang) {
-    case 'ru':
-      return 'Выключена';
-    default:
-      return 'Disabled';
-  }
+  return lang === 'ru' ? 'Выключена' : 'Disabled';
 }
 
 function allServicesLabel(lang: ResolvedLang): string {
-  switch (lang) {
-    case 'ru':
-      return 'Все сервисы';
-    default:
-      return 'All services';
-  }
+  return lang === 'ru' ? 'Все сервисы' : 'All services';
 }
 
 function ispRedirectLabel(lang: ResolvedLang): string {
-  switch (lang) {
-    case 'ru':
-      return 'Редирект ISP';
-    default:
-      return 'ISP redirect';
-  }
+  return lang === 'ru' ? 'Редирект ISP' : 'ISP redirect';
 }
 
 function formatSentenceLabel(raw: string): string {
   const cleaned = raw.trim().replace(/[_-]+/g, ' ');
   if (!cleaned) return '';
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase();
-}
-
-export function StartupOptions() {
-  const state = useZhubStore(s=>s.state);
-  const ru = useZhubStore(s=>s.lang) === 'ru';
-  const update = useZhubStore(s=>s.updateSettings);
-  if (!state) return null;
-  const vpn = state.startup_vpn_profile || '';
-  const zapret = state.zapret_on_boot ?? true;
-  const profiles = state.profiles.filter(p => !zapret || acceptsCombined(p.kind));
-  const selected = profiles.find(p=>p.id === vpn);
-  const canCombine = !vpn || state.profiles.some(p=>p.id === vpn && acceptsCombined(p.kind));
-  const preferred = profiles.find(p=>p.id === state.active_profile) ?? profiles[0];
-  const mode = zapret ? (vpn ? 'Zapret + VPN' : 'Zapret') : vpn ? 'VPN' : (ru?'Выключен':'Off');
-  return <div className="space-y-3">
-    <div className="flex items-center gap-2">
-      <Shield size={16} className="text-[var(--accent)]"/>
-      <h2 className="text-[14px] font-medium">{ru?'Автозапуск':'Startup'}</h2>
-      <span className="tag-mono">{mode}</span>
-    </div>
-    <div className="flex flex-wrap gap-x-6 gap-y-3 text-[13px]">
-      <div className="flex items-center gap-2">
-        <CompactSwitch checked={zapret} disabled={!zapret && !canCombine} ariaLabel={ru?'Автозапуск Zapret':'Start Zapret automatically'} onChange={next=>void update({zapret_on_boot:next})}/> Zapret
-      </div>
-      <div className="flex items-center gap-2">
-        <CompactSwitch checked={!!vpn} disabled={!vpn && !preferred} ariaLabel={ru?'Автозапуск VPN':'Start VPN automatically'} onChange={next=>void update({startup_vpn_profile:next ? preferred.id : ''})}/> VPN
-      </div>
-    </div>
-    {!!vpn && <div className="max-w-sm"><Select value={selected?.id ?? ''} options={profiles.map(p=>({value:p.id,label:p.name,description:p.kind}))}
-      placeholder={ru?'Выберите профиль VPN':'Choose a VPN profile'} ariaLabel={ru?'Профиль для автозапуска':'Startup profile'}
-      onChange={id=>void update({startup_vpn_profile:id})}/></div>}
-    <div className="text-[12px] text-[var(--text-secondary)]">
-      {state.platform==='windows' ? (ru?'При запуске ZHub.':'When ZHub opens.') : (ru?'При запуске службы ZHub.':'When the ZHub service starts.')}
-      {' '}{ru?'Включите оба переключателя для совместного запуска.':'Enable both switches to start together.'}
-      {((vpn && !selected) || !profiles.length || !canCombine) &&
-        <p className="text-[var(--status-warn)]">{!state.profiles.length ? (ru?'Для VPN добавьте профиль.':'Add a VPN profile first.') :
-          vpn && !selected ? (ru?'Выберите доступный профиль VPN.':'Choose an available VPN profile.') :
-          t(ru?'ru':'en','combined.profileHelp')}</p>}
-    </div>
-  </div>;
-}
-
-function CompactSwitch({
-  checked,
-  onChange,
-  ariaLabel,
-  disabled = false,
-}: {
-  checked: boolean;
-  onChange: (next: boolean) => void;
-  ariaLabel: string;
-  disabled?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      disabled={disabled}
-      aria-checked={checked}
-      aria-label={ariaLabel}
-      onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-[20px] w-[36px] shrink-0 items-center rounded-full border transition-colors duration-150 ${
-        checked
-          ? 'bg-[var(--accent)] border-transparent'
-          : 'bg-[var(--bg-input)] border-[var(--border-strong)]'
-      }`}
-    >
-      <span
-        className={`inline-block h-[14px] w-[14px] rounded-full transition-transform duration-150 ${
-          checked
-            ? 'translate-x-[18px] bg-[var(--accent-fg)]'
-            : 'translate-x-[2px] bg-[var(--text-tertiary)]'
-        }`}
-      />
-    </button>
-  );
 }
 
 const PREFERRED_MODE_KEY = 'zhub.preferred_mode';
@@ -159,11 +79,10 @@ export function HomePage() {
   const state = useZhubStore((s) => s.state);
   const lang = useZhubStore((s) => s.lang);
   const setPage = useZhubStore((s) => s.setPage);
+  const setSettingsTab = useZhubStore((s) => s.setSettingsTab);
   const setMode = useZhubStore((s) => s.setMode);
   const connectVpn = useZhubStore((s) => s.connectVpn);
   const showToast = useZhubStore((s) => s.showToast);
-  const recoverNetwork = useZhubStore((s) => s.recoverNetwork);
-  const [recoverConfirm, setRecoverConfirm] = useState(false);
   const updateSettings = useZhubStore((s) => s.updateSettings);
   const runCheck = useZhubStore((s) => s.runCheck);
   const runFailover = useZhubStore((s) => s.runFailover);
@@ -176,6 +95,7 @@ export function HomePage() {
   const connectCombined = useZhubStore((s) => s.connectCombined);
   const selectedCombined = useZhubStore((s) => s.combinedChoice);
   const selectCombinedProfile = useZhubStore((s) => s.selectCombinedProfile);
+
   const [selectedVpnId, setSelectedVpnId] = useState<string>('');
   const [switchingMode, setSwitchingMode] = useState(false);
   const [togglingTg, setTogglingTg] = useState(false);
@@ -183,8 +103,6 @@ export function HomePage() {
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
-  // Tick every 15s so live auto-check countdown & relative timestamps never go stale
-  // (hard-paused while window is minimized/hidden for 0% CPU).
   const windowPaused = useZhubStore((s) => s.windowPaused);
   useEffect(() => {
     if (windowPaused) return;
@@ -205,8 +123,6 @@ export function HomePage() {
           name: string;
           health: ServiceHealthKind;
           primary: ProbeResult | null;
-          throughputKbps: number | null;
-          udpOk: boolean | null;
         }>,
       };
     }
@@ -225,9 +141,7 @@ export function HomePage() {
       const probes = state.results[id] ?? [];
       const summary = summarizeServiceProbes(probes);
 
-      if (summary.health === 'ok') {
-        ok += 1;
-      }
+      if (summary.health === 'ok') ok += 1;
       if (
         (summary.health === 'ok' || summary.health === 'degraded') &&
         summary.representative !== null
@@ -241,8 +155,6 @@ export function HomePage() {
         name: item.name,
         health: summary.health,
         primary: summary.representative,
-        throughputKbps: summary.throughputKbps,
-        udpOk: summary.udpOk,
       };
     });
 
@@ -274,23 +186,9 @@ export function HomePage() {
     );
     const avgPct = Math.round(pcts.reduce((acc, v) => acc + v, 0) / pcts.length);
 
-    const sparkSlice = pcts.slice(-14);
-    const w = 22;
-    const h = 16;
-    const padY = 2.5;
-    const innerH = h - padY * 2;
-    const sparkPoints = sparkSlice
-      .map((pct, idx) => {
-        const x = sparkSlice.length > 1 ? (idx / (sparkSlice.length - 1)) * (w - 2) + 1 : w / 2;
-        const y = padY + (1 - pct / 100) * innerH;
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(' ');
-
     return {
       avgPct,
       windowLabel: use24h ? t(lang, 'stability.window24h') : t(lang, 'stability.windowAll'),
-      sparkPoints,
     };
   }, [state, lang]);
 
@@ -301,18 +199,19 @@ export function HomePage() {
     state.mode === 'combined' ||
     state.mode === 'vpn' ||
     (state.mode === 'zapret' && state.zapret_active);
-  const last = state.last_mode === 'combined' || state.last_mode === 'vpn' ? state.last_mode : 'zapret';
+  const last =
+    state.last_mode === 'combined' || state.last_mode === 'vpn' ? state.last_mode : 'zapret';
   const viewTab = running ? state.mode : (chosenMode ?? readPreferredMode() ?? last);
   const isVpnContext = viewTab === 'vpn';
   const combined = viewTab === 'combined';
   const zap = combined || viewTab === 'zapret';
   const vpn = combined || isVpnContext;
   const compatible = state.profiles.filter((p) => acceptsCombined(p.kind));
-  const openRules = () => setPage('apps');
   const engineLabel = state.zapret_engine === 'zapret2' ? 'Zapret 2' : 'Zapret 1';
   const isBusy = Boolean(state.busy) || switchingMode || state.scan.running;
   const activeStrategyObj = state.strategies.find((s) => s.id === state.active_strategy);
   const activeRating = state.ratings[state.active_strategy];
+
   const pick = (both: boolean) => {
     const list = both ? compatible : state.profiles;
     return (
@@ -335,7 +234,7 @@ export function HomePage() {
     if (isBusy) return;
     if (target !== 'off' && target !== 'vpn' && !state.zapret_install.installed) {
       showToast(t(lang, 'home.targetMissing', { target: engineLabel }), 'error');
-      setPage('settings');
+      setSettingsTab('engine');
       return;
     }
     if (
@@ -362,7 +261,7 @@ export function HomePage() {
       !state.capabilities.is_admin
     ) {
       showToast(t(lang, 'home.daemonRequired'), 'error');
-      setPage('settings');
+      setSettingsTab('engine');
       return;
     }
     if (target !== 'off' && state.platform === 'windows' && !state.capabilities.is_admin) {
@@ -387,6 +286,7 @@ export function HomePage() {
       setSwitchingMode(false);
     }
   };
+
   const toggle = (z: boolean, v: boolean) => {
     if (isBusy) return;
     const target = z && v ? 'combined' : z ? 'zapret' : v ? 'vpn' : 'off';
@@ -405,10 +305,13 @@ export function HomePage() {
       }
     }
   };
+
   const chooseServer = (id: string) => {
     setSelectedVpnId(id);
     selectCombinedProfile(id);
-    if (running && vpn && id !== state.active_profile) void start(combined ? 'combined' : 'vpn', id);
+    if (running && vpn && id !== state.active_profile) {
+      void start(combined ? 'combined' : 'vpn', id);
+    }
   };
 
   const handleCheckNow = async () => {
@@ -449,33 +352,41 @@ export function HomePage() {
       : ru
         ? 'Выключено'
         : 'Disconnected';
-  const dialSublabel = combined
-    ? engineLabel + ' + VPN'
-    : zap
-      ? engineLabel
-      : vpn
-        ? 'VPN'
+  const dialSublabel = state.scan.running
+    ? activeStrategyObj?.name ?? engineLabel
+    : running
+      ? combined
+        ? `${engineLabel} + VPN`
+        : zap
+          ? engineLabel
+          : chosenVpnProfile?.name ?? 'VPN'
+      : zap || vpn
+        ? ru
+          ? `Готово: ${combined ? `${engineLabel} + VPN` : zap ? engineLabel : 'VPN'}`
+          : `Ready: ${combined ? `${engineLabel} + VPN` : zap ? engineLabel : 'VPN'}`
         : ru
-          ? 'Выберите компонент'
-          : 'Choose a component';
+          ? 'Включите Zapret или VPN справа'
+          : 'Enable Zapret or VPN on the right';
+
   const usesVpn =
     state.combined_default_route === 'vpn' || state.combined_rules.some((r) => r.route === 'vpn');
   const usesZapret =
-    state.combined_default_route === 'zapret' || state.combined_rules.some((r) => r.route === 'zapret');
+    state.combined_default_route === 'zapret' ||
+    state.combined_rules.some((r) => r.route === 'zapret');
   const routeNote = state.combined_pending
     ? t(lang, 'combined.unsaved')
     : combined && !usesVpn
       ? ru
-        ? 'Нет приложений для VPN'
+        ? 'Не выбраны приложения для VPN'
         : 'No apps assigned to VPN'
       : combined && !usesZapret
         ? ru
-          ? 'Нет приложений для Zapret'
+          ? 'Не выбраны приложения для Zapret'
           : 'No apps assigned to Zapret'
         : ru
           ? 'Правила приложений'
           : 'App routing';
-  // Depend on nowTick so countdown & relative times stay live
+
   void nowTick;
   const countdownText = state.auto_check
     ? formatCountdown(lang, state.next_check_at)
@@ -484,89 +395,104 @@ export function HomePage() {
 
   return (
     <div className="space-y-4">
-      {/* Compact Header */}
-      <header className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-[20px] font-medium tracking-[-0.02em] text-[var(--text-primary)] leading-tight">
-          {t(lang, 'home.title')}
-        </h1>
-
-        <div className="flex flex-wrap items-center gap-3 text-[12.5px] text-[var(--text-secondary)]">
-          <span className="inline-flex items-center gap-1.5">
-            <span
-              className="w-1.5 h-1.5 rounded-full shrink-0"
-              style={{
-                backgroundColor: state.zapret_active
-                  ? 'var(--status-ok)'
-                  : state.zapret_install.installed
-                    ? 'var(--text-muted)'
-                    : 'var(--status-warn)',
-              }}
-            />
-            <span>{state.zapret_engine === 'zapret2' ? 'Zapret 2' : 'Zapret 1'}</span>
-            <span className="font-mono text-[12px] text-[var(--text-tertiary)] tabular-nums">
-              {state.zapret_install.installed
-                ? state.zapret_install.installed_version || t(lang, 'common.ok')
-                : t(lang, 'common.missing')}
-            </span>
-          </span>
-
-          <span className="h-3 w-px bg-[var(--border-subtle)]" aria-hidden="true" />
-
-          {state.platform === 'linux' ? (
-            <button
-              type="button"
-              onClick={() => setPage('settings')}
-              className="inline-flex items-center gap-1.5 rounded-[var(--tag-radius)] px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)] focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)]"
+      <PageHeader
+        title={t(lang, 'home.title')}
+        meta={
+          <div className="flex flex-wrap items-center gap-2">
+            <Tooltip
+              content={
+                ru
+                  ? 'Текущий движок обхода блокировок. Переключить версию можно в Настройках → Движок и сеть.'
+                  : 'Active bypass engine. Switch versions in Settings → Engine & network.'
+              }
             >
-              <span
-                className="w-1.5 h-1.5 rounded-full shrink-0"
-                style={{
-                  backgroundColor:
-                    state.capabilities.daemon_connected || state.capabilities.is_admin
-                      ? 'var(--status-ok)'
-                      : 'var(--status-warn)',
-                }}
-              />
-              <span
-                style={{
-                  color:
-                    state.capabilities.daemon_connected || state.capabilities.is_admin
-                      ? 'var(--text-secondary)'
-                      : 'var(--status-warn)',
-                }}
+              <button
+                type="button"
+                onClick={() => setSettingsTab('engine')}
+                className="inline-flex items-center focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)] rounded-[var(--tag-radius)]"
               >
-                {state.capabilities.daemon_connected
-                  ? t(lang, 'home.daemonConnected')
-                  : state.capabilities.is_admin
-                    ? t(lang, 'home.rootRights')
-                    : t(lang, 'home.daemonRequired')}
-              </span>
-            </button>
-          ) : (
-            <span className="inline-flex items-center gap-1.5">
-              <span
-                className="w-1.5 h-1.5 rounded-full shrink-0"
-                style={{
-                  backgroundColor: state.capabilities.is_admin
-                    ? 'var(--status-ok)'
-                    : 'var(--text-muted)',
-                }}
-              />
-              <span>{t(lang, 'home.adminRights')}</span>
-              <span className="text-[var(--text-tertiary)]">
-                {state.capabilities.is_admin ? t(lang, 'common.yes') : t(lang, 'common.no')}
-              </span>
-            </span>
-          )}
-        </div>
-      </header>
+                <StatusBadge
+                  tone={
+                    state.zapret_active
+                      ? 'ok'
+                      : state.zapret_install.installed
+                        ? 'muted'
+                        : 'warn'
+                  }
+                  dot
+                  label={
+                    <span className="inline-flex items-center gap-1.5">
+                      <span>{engineLabel}</span>
+                      <span className="font-mono text-[11px] opacity-80">
+                        {state.zapret_install.installed
+                          ? state.zapret_install.installed_version || t(lang, 'common.ok')
+                          : t(lang, 'common.missing')}
+                      </span>
+                    </span>
+                  }
+                />
+              </button>
+            </Tooltip>
 
-      {/* Missing Zapret / Updates Banner */}
+            {state.platform === 'linux' ? (
+              <Tooltip
+                content={
+                  ru
+                    ? 'Состояние системной службы для управления Zapret и VPN без пароля.'
+                    : 'Status of the background service managing Zapret and VPN.'
+                }
+              >
+                <button
+                  type="button"
+                  onClick={() => setSettingsTab('engine')}
+                  className="inline-flex items-center focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)] rounded-[var(--tag-radius)]"
+                >
+                  <StatusBadge
+                    tone={
+                      state.capabilities.daemon_connected || state.capabilities.is_admin
+                        ? 'ok'
+                        : 'warn'
+                    }
+                    dot
+                    label={
+                      state.capabilities.daemon_connected
+                        ? t(lang, 'home.daemonConnected')
+                        : state.capabilities.is_admin
+                          ? t(lang, 'home.rootRights')
+                          : t(lang, 'home.daemonRequired')
+                    }
+                  />
+                </button>
+              </Tooltip>
+            ) : (
+              <Tooltip
+                content={
+                  ru
+                    ? 'Для работы драйвера WinDivert и маршрутов требуются права администратора.'
+                    : 'Administrator rights are required for WinDivert and routing.'
+                }
+              >
+                <span className="inline-flex items-center">
+                  <StatusBadge
+                    tone={state.capabilities.is_admin ? 'ok' : 'warn'}
+                    dot
+                    label={`${t(lang, 'home.adminRights')}: ${
+                      state.capabilities.is_admin ? t(lang, 'common.yes') : t(lang, 'common.no')
+                    }`}
+                  />
+                </span>
+              </Tooltip>
+            )}
+          </div>
+        }
+      />
+
       <ZapretBanner />
 
-      {/* Centered Large Power Control Deck */}
-      <section data-snow-surface="true" className="surface-card overflow-hidden">
-        <div className="grid grid-cols-[minmax(226px,0.9fr)_minmax(252px,1.1fr)] items-center gap-6 max-w-[750px] mx-auto p-5">
+      {/* Block 1: Hero Power Control Deck */}
+      <SectionCard>
+        {/* Block 1: Hero Power Control Deck */}
+        <div className="grid grid-cols-1 md:grid-cols-[240px_1fr] items-center gap-8 max-w-[820px] mx-auto px-6 py-7">
           <PowerDial
             active={running}
             busy={isBusy}
@@ -585,606 +511,503 @@ export function HomePage() {
               void start(running ? 'off' : combined ? 'combined' : zap ? 'zapret' : 'vpn')
             }
           />
-          <div className="min-w-0">
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] divide-y divide-[var(--border-subtle)]">
-              {[
-                {
-                  label: engineLabel,
-                  enabled: zap,
-                  Icon: Zap,
-                  change: (next: boolean) => toggle(next, vpn),
-                },
-                {
-                  label: 'VPN',
-                  enabled: vpn,
-                  Icon: Shield,
-                  change: (next: boolean) => toggle(zap, next),
-                },
-              ].map(({ label, enabled, Icon, change }) => (
-                <div key={label} className="px-4 py-3">
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2 text-[14px] font-medium">
-                      <Icon
-                        size={16}
-                        className={enabled ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'}
-                      />
-                      {label}
-                    </div>
-                    <CompactSwitch
-                      checked={enabled}
-                      disabled={isBusy}
-                      onChange={change}
-                      ariaLabel={label}
+
+          <div className="min-w-0 space-y-2.5">
+            <div className="rounded-[var(--card-radius)] border border-[var(--border-subtle)] bg-[var(--bg-input)] divide-y divide-[var(--border-subtle)]">
+              <div className="px-4 py-3 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
+                    <Zap
+                      size={16}
+                      className={zap ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'}
+                      strokeWidth={1.6}
+                      aria-hidden="true"
                     />
+                    <span>{engineLabel}</span>
                   </div>
-                  {label === 'VPN' && enabled && (
-                    <div className="mt-3">
-                      {chosenVpnProfile ? (
-                        <Select
-                          value={chosenVpnProfile.id}
-                          options={vpnSelectOptions}
-                          renderMenu={choose => (
-                            <VpnServerMenu profiles={combined ? compatible : state.profiles}
-                              selected={chosenVpnProfile.id} choose={choose} />
-                          )}
-                          onChange={chooseServer}
-                          disabled={isBusy}
-                          ariaLabel={t(lang, 'home.selectVpnServer')}
-                        />
-                      ) : (
-                        <button className="btn-secondary w-full" onClick={() => setPage('vpn')}>
-                          <Plus size={14} />
-                          {t(lang, 'home.addVpnServer')}
-                        </button>
-                      )}
-                    </div>
-                  )}
+                  <p className="text-[12px] text-[var(--text-tertiary)] mt-0.5 leading-snug">
+                    {ru
+                      ? 'Обход замедления и DPI без VPN-сервера'
+                      : 'Direct DPI bypass without a VPN server'}
+                  </p>
                 </div>
-              ))}
+                <Switch
+                  checked={zap}
+                  disabled={isBusy}
+                  onChange={(next) => toggle(next, vpn)}
+                  ariaLabel={engineLabel}
+                />
+              </div>
+
+              <div className="px-4 py-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
+                      <Shield
+                        size={16}
+                        className={vpn ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'}
+                        strokeWidth={1.6}
+                        aria-hidden="true"
+                      />
+                      <span>VPN</span>
+                    </div>
+                    <p className="text-[12px] text-[var(--text-tertiary)] mt-0.5 leading-snug">
+                      {ru
+                        ? 'Зашифрованный туннель через выбранный сервер'
+                        : 'Encrypted tunnel via the selected server'}
+                    </p>
+                  </div>
+                  <Switch
+                    checked={vpn}
+                    disabled={isBusy}
+                    onChange={(next) => toggle(zap, next)}
+                    ariaLabel="VPN"
+                  />
+                </div>
+
+                {vpn ? (
+                  chosenVpnProfile ? (
+                    <Select
+                      value={chosenVpnProfile.id}
+                      options={vpnSelectOptions}
+                      renderMenu={(choose) => (
+                        <VpnServerMenu
+                          profiles={combined ? compatible : state.profiles}
+                          selected={chosenVpnProfile.id}
+                          choose={choose}
+                        />
+                      )}
+                      onChange={chooseServer}
+                      disabled={isBusy}
+                      ariaLabel={t(lang, 'home.selectVpnServer')}
+                    />
+                  ) : (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      className="w-full"
+                      onClick={() => setPage('vpn')}
+                    >
+                      <Plus size={14} strokeWidth={1.7} />
+                      <span>{t(lang, 'home.addVpnServer')}</span>
+                    </Button>
+                  )
+                ) : null}
+              </div>
             </div>
+
             <button
               type="button"
-              onClick={openRules}
-              className="flex w-full items-center px-2 gap-2 py-3 text-[13px] text-[var(--text-secondary)] hover:text-[var(--accent)]"
-              title={
-                ru
-                  ? 'Назначить приложениям Zapret, VPN или прямой выход'
-                  : 'Choose Zapret, VPN or direct access per app'
-              }
+              onClick={() => setPage('apps')}
+              className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-[var(--control-radius)] text-[13px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)]"
             >
-              <SlidersHorizontal size={15} />
-              <span
-                className={
-                  state.combined_pending || (combined && (!usesVpn || !usesZapret))
-                    ? 'text-[var(--status-warn)]'
-                    : ''
-                }
-              >
-                {routeNote}
+              <span className="inline-flex items-center gap-2 min-w-0">
+                <SlidersHorizontal size={14} className="shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.6} aria-hidden="true" />
+                <span
+                  className={`truncate ${
+                    state.combined_pending || (combined && (!usesVpn || !usesZapret))
+                      ? 'text-[var(--status-warn)] font-medium'
+                      : ''
+                  }`}
+                >
+                  {routeNote}
+                </span>
               </span>
-              <ArrowRight size={14} className="ml-auto" />
+              <ChevronRight size={14} className="shrink-0 text-[var(--text-muted)]" strokeWidth={1.7} aria-hidden="true" />
             </button>
           </div>
         </div>
-        {running && state.tunnel_started_at && (
+
+        {running && state.tunnel_started_at ? (
           <TrafficBar
             key={state.tunnel_started_at}
             start={state.tunnel_started_at}
             ru={ru}
             combined={combined}
           />
-        )}
+        ) : null}
 
-        {/* Live Scan Monitor & Dismissible Summary */}
         <ScanMonitor embedded />
 
-        {/* Integrated Instrument Footer Bar: Strategy · Auto-Check · Quick Actions */}
-        <div className="border-t border-[var(--border-subtle)] px-4 py-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5">
-          {/* Active Strategy / VPN Profile */}
-          <div className="min-w-0 flex-1 basis-[240px]">
-            <button
-              type="button"
-              onClick={() => setPage(isVpnContext ? 'vpn' : 'strategies')}
-              className="-mx-2 px-2 py-1 rounded-[8px] hover:bg-[var(--bg-hover)] transition-colors text-left flex items-center gap-2 group max-w-full"
-            >
-              <div className="min-w-0">
-                <div className="text-[11.5px] text-[var(--text-tertiary)] leading-tight whitespace-nowrap">
-                  {isVpnContext ? t(lang, 'home.activeProfile') : t(lang, 'home.activeStrategy')}
-                </div>
-                <div className="text-[13.5px] font-medium text-[var(--text-primary)] truncate max-w-[260px] mt-0.5">
-                  {isVpnContext
-                    ? (chosenVpnProfile?.name ?? t(lang, 'common.none'))
-                    : (activeStrategyObj?.name ?? state.active_strategy ?? t(lang, 'common.none'))}
-                </div>
-              </div>
-
-              <div className="flex items-center gap-1 shrink-0">
-                <span className="font-mono text-[11.5px] tabular-nums text-[var(--text-secondary)] whitespace-nowrap">
-                  {isVpnContext
-                    ? chosenVpnProfile?.ping?.ok && chosenVpnProfile.ping.ms !== null
-                      ? `${chosenVpnProfile.ping.ms} ${t(lang, 'common.ms')}`
-                      : (chosenVpnProfile?.kind ?? '—')
-                    : activeRating && activeRating.total > 0
-                      ? activeRating.avg_ms > 0
-                        ? `${activeRating.ok}/${activeRating.total} · ${activeRating.avg_ms} ${t(lang, 'common.ms')}`
-                        : `${activeRating.ok}/${activeRating.total}`
-                      : t(lang, 'strategies.notTested')}
-                </span>
-                <ArrowUpRight
-                  className="w-[14px] h-[14px] text-[var(--text-muted)] group-hover:text-[var(--text-primary)] transition-colors shrink-0"
-                  strokeWidth={1.6}
-                />
-              </div>
-            </button>
-          </div>
-
-          <span
-            className="hidden xl:block h-7 w-px bg-[var(--border-subtle)] shrink-0"
-            aria-hidden="true"
-          />
-
-          {/* Inline Auto-Check Switch */}
-          <div className="flex items-center gap-2.5 shrink-0">
-            <CompactSwitch
-              checked={state.auto_check}
-              onChange={(next) => void updateSettings({ auto_check: next })}
-              ariaLabel={t(lang, 'services.autoCheck')}
-            />
-            <div>
-              <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-primary)] whitespace-nowrap">
-                <span>{t(lang, 'services.autoCheck')}</span>
-                {state.auto_check && (
-                  <span className="font-mono text-[11.5px] tabular-nums text-[var(--text-tertiary)]">
-                    · {formatInterval(lang, state.check_interval_minutes)}
-                  </span>
-                )}
-              </div>
-              <div className="text-[11.5px] font-mono tabular-nums text-[var(--text-secondary)] whitespace-nowrap">
-                {countdownText}
-              </div>
+        {/* Integrated footer bar: Logical state display for Off / Zapret / VPN / Combined */}
+        <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/30 px-5 py-3 flex flex-wrap items-center justify-between gap-x-5 gap-y-3">
+          {!zap && !vpn ? (
+            <div className="text-[13px] text-[var(--text-tertiary)] flex-1 min-w-[200px]">
+              {ru
+                ? 'Защита выключена — выберите Zapret или VPN справа'
+                : 'Protection is off — toggle Zapret or VPN on the right'}
             </div>
-          </div>
-
-          <span
-            className="hidden xl:block h-7 w-px bg-[var(--border-subtle)] shrink-0"
-            aria-hidden="true"
-          />
-
-          {/* Quick Actions */}
-          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-            {!zap && !isVpnContext ? (
-              <button
-                type="button"
-                className="btn-secondary !min-h-[32px] !px-2.5 !text-[12.5px]"
-                onClick={() => setPage('strategies')}
-              >
-                <Zap className="w-3.5 h-3.5" />
-                {t(lang, 'nav.strategies')}
-              </button>
-            ) : isVpnContext ? (
-              <button
-                type="button"
-                onClick={() => setPage('vpn')}
-                className="btn-secondary !min-h-[32px] !px-2.5 !text-[12.5px]"
-              >
-                <Shield className="w-[14px] h-[14px] text-[var(--text-secondary)]" strokeWidth={1.6} />
-                <span>{t(lang, 'home.openVpnProfiles')}</span>
-              </button>
-            ) : !state.scan.running ? (
-              <>
+          ) : (
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2 min-w-0 flex-1">
+              {zap ? (
                 <button
                   type="button"
-                  onClick={() => runFailover(null, false, true)}
-                  className="btn-secondary !min-h-[32px] !px-2.5 !text-[12.5px]"
+                  onClick={() => setPage('strategies')}
+                  className="-mx-2 px-2 py-1 rounded-[var(--control-radius)] hover:bg-[var(--bg-hover)] transition-colors text-left flex items-center gap-2.5 max-w-full focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)]"
                 >
-                  <Zap className="w-[14px] h-[14px] text-[var(--text-secondary)]" strokeWidth={1.6} />
-                  <span>{t(lang, 'home.quickScan')}</span>
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-[var(--text-tertiary)] leading-tight whitespace-nowrap">
+                      {running
+                        ? combined
+                          ? `${engineLabel} · ${ru ? 'стратегия' : 'strategy'}`
+                          : t(lang, 'home.activeStrategy')
+                        : ru
+                          ? 'Выбранная стратегия'
+                          : 'Selected strategy'}
+                    </div>
+                    <div
+                      className={`text-[13px] font-medium truncate max-w-[240px] mt-0.5 ${
+                        running ? 'text-[var(--text-primary)]' : 'text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      {activeStrategyObj?.name ?? state.active_strategy ?? t(lang, 'common.none')}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <span className="font-mono text-[11.5px] tabular-nums text-[var(--text-tertiary)] whitespace-nowrap">
+                      {activeRating && activeRating.total > 0
+                        ? activeRating.avg_ms > 0
+                          ? `${activeRating.ok}/${activeRating.total} · ${activeRating.avg_ms} ${t(lang, 'common.ms')}`
+                          : `${activeRating.ok}/${activeRating.total}`
+                        : t(lang, 'strategies.notTested')}
+                    </span>
+                    <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" strokeWidth={1.7} aria-hidden="true" />
+                  </div>
                 </button>
+              ) : null}
+
+              {combined ? (
+                <span className="hidden sm:block h-7 w-px bg-[var(--border-subtle)] shrink-0" aria-hidden="true" />
+              ) : null}
+
+              {vpn ? (
                 <button
                   type="button"
-                  onClick={() => runFailover(null, false, false)}
-                  className="btn-ghost !min-h-[32px] !px-2.5 !text-[12.5px]"
+                  onClick={() => setPage('vpn')}
+                  className="-mx-2 px-2 py-1 rounded-[var(--control-radius)] hover:bg-[var(--bg-hover)] transition-colors text-left flex items-center gap-2.5 max-w-full focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)]"
                 >
-                  <Compass className="w-[14px] h-[14px]" strokeWidth={1.6} />
-                  <span>{t(lang, 'home.fullScan')}</span>
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-[var(--text-tertiary)] leading-tight whitespace-nowrap">
+                      {running
+                        ? combined
+                          ? `VPN · ${ru ? 'сервер' : 'server'}`
+                          : t(lang, 'home.activeProfile')
+                        : ru
+                          ? 'Выбранный VPN'
+                          : 'Selected VPN'}
+                    </div>
+                    <div
+                      className={`text-[13px] font-medium truncate max-w-[220px] mt-0.5 ${
+                        running ? 'text-[var(--text-primary)]' : 'text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      {chosenVpnProfile?.name ?? t(lang, 'common.none')}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <span className="font-mono text-[11.5px] tabular-nums text-[var(--text-tertiary)] whitespace-nowrap">
+                      {chosenVpnProfile?.ping?.ok && chosenVpnProfile.ping.ms !== null
+                        ? `${chosenVpnProfile.ping.ms} ${t(lang, 'common.ms')}`
+                        : chosenVpnProfile?.kind ?? '—'}
+                    </span>
+                    <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" strokeWidth={1.7} aria-hidden="true" />
+                  </div>
                 </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                onClick={cancelScan}
-                className="btn-secondary !min-h-[32px] !px-2.5 !text-[12.5px]"
-              >
-                <X className="w-[14px] h-[14px] text-[var(--status-err)]" strokeWidth={1.6} />
-                <span>{t(lang, 'home.stopScan')}</span>
-              </button>
-            )}
-
-            {!isVpnContext && state.undo_available && (
-              <button
-                type="button"
-                onClick={undoStrategy}
-                className="btn-ghost !min-h-[32px] !px-2.5 !text-[12.5px]"
-              >
-                <RotateCcw className="w-[14px] h-[14px]" strokeWidth={1.6} />
-                <span>{t(lang, 'common.undo')}</span>
-              </button>
-            )}
-          </div>
-        </div>
-      </section>
-
-      {/* TG WS Proxy Quick Toggle Strip */}
-      <section
-        data-snow-surface="true"
-        className="surface-card px-4 py-3 flex flex-wrap items-center justify-between gap-3"
-      >
-        <button
-          type="button"
-          onClick={() => setPage('telegram')}
-          className="flex items-center gap-3 min-w-0 text-left group rounded-[8px] -mx-1 px-1 py-0.5 hover:bg-[var(--bg-hover)] transition-colors"
-        >
-          <Send
-            className={`w-4 h-4 shrink-0 ${
-              state.tg_proxy.running ? 'text-[var(--accent)]' : 'text-[var(--text-tertiary)]'
-            }`}
-            strokeWidth={1.6}
-            aria-hidden="true"
-          />
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="text-[13.5px] font-medium text-[var(--text-primary)] truncate">
-                {t(lang, 'tg.homeStripTitle')}
-              </span>
-              <span
-                className="w-1.5 h-1.5 rounded-full shrink-0"
-                style={{
-                  backgroundColor: state.tg_proxy.running ? 'var(--status-ok)' : 'var(--text-muted)',
-                }}
-                aria-hidden="true"
-              />
+              ) : null}
             </div>
-            <div className="text-[12px] font-mono tabular-nums text-[var(--text-tertiary)] truncate">
-              {state.tg_proxy.running
-                ? `${t(lang, 'tg.homeStripOn')} · ${state.tg_proxy.host}:${state.tg_proxy.port}`
-                : t(lang, 'tg.homeStripOff')}
-            </div>
-          </div>
-        </button>
-
-        <div className="flex items-center gap-2.5 shrink-0">
-          {state.tg_proxy.running && (
-            <button
-              type="button"
-              onClick={() => void openExternalUrl(state.tg_proxy.tg_link)}
-              className="btn-secondary !min-h-[30px] !px-2.5 !text-[12.5px]"
-            >
-              <span>{t(lang, 'tg.openInTelegram')}</span>
-              <ArrowUpRight className="w-3.5 h-3.5 text-[var(--text-secondary)]" strokeWidth={1.6} />
-            </button>
           )}
 
-          <CompactSwitch
-            checked={state.tg_proxy.running}
-            onChange={(next) => void handleToggleTg(next)}
-            ariaLabel={t(lang, 'tg.homeStripTitle')}
-          />
-
-          <button
-            type="button"
-            onClick={() => setPage('telegram')}
-            aria-label={t(lang, 'tg.openPage')}
-            title={t(lang, 'tg.openPage')}
-            className="p-1.5 rounded-[var(--control-radius)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-          >
-            <ArrowUpRight className="w-4 h-4" strokeWidth={1.6} />
-          </button>
-        </div>
-      </section>
-
-      <section data-snow-surface="true" className="surface-card px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0 space-y-1">
-          <StartupOptions/>
-          {state.mode!=='off' && <p className="text-[12px] text-[var(--status-ok)]">{lang==='ru'?'Сейчас работает':'Running now'} · {state.mode==='combined'?'Zapret + VPN':state.mode==='vpn'?'VPN':'Zapret'}</p>}
-          {state.mode==='off' && (state.zapret_on_boot || state.startup_vpn_profile) &&
-            <button type="button" className="btn-secondary" disabled={switchingMode || (!!state.startup_vpn_profile && !state.profiles.some(p=>p.id===state.startup_vpn_profile && (!state.zapret_on_boot || acceptsCombined(p.kind))))}
-              onClick={()=>void start(state.startup_vpn_profile ? state.zapret_on_boot ? 'combined' : 'vpn' : 'zapret',state.startup_vpn_profile || undefined)}>
-              {lang==='ru'?'Включить сейчас':'Start now'}
-            </button>}
-          {state.platform==='windows' && !state.autostart && <button className="text-[12px] text-[var(--accent)] block" onClick={()=>void updateSettings({autostart:true})}>{lang==='ru'?'Запускать ZHub при входе в Windows':'Start ZHub at Windows sign-in'}</button>}
-          <div className="pt-2 text-[12.5px] text-[var(--text-secondary)]">
-            {state.boot_report ? <>
-             <p>{lang==='ru'?'При загрузке':'At startup'} · {new Date(state.boot_report.created_at*1000).toLocaleString(lang==='ru'?'ru-RU':'en-GB')}</p>
-             <p>{state.boot_report.detail === 'Zapret + VPN started' ? (lang==='ru'?'Запустились Zapret и VPN.':'Zapret and VPN started.') :
-              state.boot_report.detail === 'VPN started' ? (lang==='ru'?'VPN запустился.':'VPN started.') :
-              state.boot_report.detail === 'VPN startup failed' ? (lang==='ru'?'VPN не запустился. Проверьте профиль и журнал.':'VPN failed to start. Check the profile and log.') :
-              state.boot_report.detail === 'Startup suppressed by manual off' ? (lang==='ru'?'Автозапуск приостановлен после ручного отключения.':'Startup paused after a manual stop.') :
-              state.boot_report.zapret_raised ? (lang==='ru'?'Zapret запустился успешно.':'Zapret started successfully.') :
-              state.boot_report.detail.includes('manual off') ? (lang==='ru'?'Zapret выключили вручную, поэтому он не запустился автоматически.':'Zapret was manually stopped for this boot. You can start it now.') :
-              state.boot_report.detail.includes('disabled') ? (lang==='ru'?'На момент загрузки автозапуск был выключен.':'Automatic startup was disabled at boot.') :
-              (lang==='ru'?'Zapret не запустился. Проверьте установку и стратегию.':'Zapret did not start. Check installation and strategy.')}</p>
-             <details className="mt-2"><summary className="cursor-pointer">{lang==='ru'?'Подробнее о загрузке':'Startup details'}</summary>
-              {state.boot_report.zapret_raised && <p>{state.boot_report.strategy}</p>}
-              <p>{lang==='ru'?'Сервисы':'Services'} · {state.boot_report.monitored_ok}/{state.boot_report.monitored_total} · {lang==='ru'?'Исправлений':'Fixes'} {state.boot_report.auto_fixes}</p>
-              {state.boot_report.vpn_domains.length>0&&<p>VPN · {state.boot_report.vpn_domains.join(', ')}</p>}
-             </details>
-            </> : (lang==='ru'?'Отчёт появится автоматически после загрузки.':'The report appears automatically after startup.')}
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={() => { if (!recoverConfirm) { setRecoverConfirm(true); return; } setRecoverConfirm(false); void recoverNetwork(); }}
-          className={recoverConfirm ? 'btn-secondary !text-[var(--status-err)] shrink-0' : 'btn-secondary shrink-0'}
-        >
-          {recoverConfirm ? (lang === 'ru' ? 'Точно остановить всё?' : 'Really stop everything?') : (lang === 'ru' ? 'Восстановить сеть' : 'Recover network')}
-        </button>
-      </section>
-
-      {/* Lower Telemetry Grid: Monitored Services & Recent Events */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
-        <section
-          data-snow-surface="true"
-          className={`${state.history.length > 0 ? 'lg:col-span-7' : 'lg:col-span-12'} surface-card flex flex-col justify-between overflow-hidden`}
-        >
-          {/* Matrix Header */}
-          <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-            <div className="flex items-center gap-2 shrink-0">
-              <Globe
-                className="w-[15px] h-[15px] text-[var(--text-tertiary)] shrink-0"
-                strokeWidth={1.6}
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 shrink-0">
+            <div className="flex items-center gap-2.5 shrink-0">
+              <Switch
+                checked={state.auto_check}
+                onChange={(next) => void updateSettings({ auto_check: next })}
+                ariaLabel={t(lang, 'services.autoCheck')}
               />
-              <h2 className="text-[14px] font-medium text-[var(--text-primary)] whitespace-nowrap shrink-0">
-                {t(lang, 'nav.services')}
-              </h2>
-              <span className="font-mono text-[12.5px] tabular-nums text-[var(--text-secondary)] whitespace-nowrap shrink-0">
-                {serviceMatrix.ok}/{serviceMatrix.total}
-                {serviceMatrix.avgMs > 0 ? ` · ${serviceMatrix.avgMs} ${t(lang, 'common.ms')}` : ''}
-              </span>
+              <div>
+                <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-primary)] whitespace-nowrap">
+                  <span>{t(lang, 'services.autoCheck')}</span>
+                  {state.auto_check ? (
+                    <span className="font-mono text-[11px] tabular-nums text-[var(--text-tertiary)]">
+                      · {formatInterval(lang, state.check_interval_minutes)}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="text-[11px] font-mono tabular-nums text-[var(--text-tertiary)] whitespace-nowrap">
+                  {countdownText}
+                </div>
+              </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
-              {stabilitySummary && (
+            {zap || vpn ? (
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {!zap ? (
+                  <Button variant="secondary" size="sm" onClick={() => setPage('vpn')}>
+                    <Shield className="w-3.5 h-3.5" strokeWidth={1.6} aria-hidden="true" />
+                    <span>{t(lang, 'home.openVpnProfiles')}</span>
+                  </Button>
+                ) : !state.scan.running ? (
+                  <>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => runFailover(null, false, true)}
+                    >
+                      <Zap className="w-3.5 h-3.5" strokeWidth={1.6} aria-hidden="true" />
+                      <span>{t(lang, 'home.quickScan')}</span>
+                    </Button>
+                    {!combined ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => runFailover(null, false, false)}
+                        tooltip={
+                          ru
+                            ? 'Проверить все доступные стратегии и выбрать лучшую по скорости и стабильности.'
+                            : 'Test all strategies and pick the best one.'
+                        }
+                      >
+                        <Compass className="w-3.5 h-3.5" strokeWidth={1.6} aria-hidden="true" />
+                        <span>{t(lang, 'home.fullScan')}</span>
+                      </Button>
+                    ) : null}
+                  </>
+                ) : (
+                  <Button variant="danger" size="sm" onClick={cancelScan}>
+                    <X className="w-3.5 h-3.5" strokeWidth={1.6} aria-hidden="true" />
+                    <span>{t(lang, 'home.stopScan')}</span>
+                  </Button>
+                )}
+
+                {zap && state.undo_available ? (
+                  <Button variant="ghost" size="sm" onClick={undoStrategy}>
+                    <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.6} aria-hidden="true" />
+                    <span>{t(lang, 'common.undo')}</span>
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </SectionCard>
+
+      {/* Block 2: Compact Telegram Proxy Strip (explicitly kept per user choice, deduplicated) */}
+      <SectionCard padding="none">
+        <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <Send
+              className={`w-4 h-4 shrink-0 ${
+                state.tg_proxy.running ? 'text-[var(--accent)]' : 'text-[var(--text-tertiary)]'
+              }`}
+              strokeWidth={1.6}
+              aria-hidden="true"
+            />
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="text-[13.5px] font-medium text-[var(--text-primary)] truncate">
+                  {t(lang, 'tg.homeStripTitle')}
+                </span>
+                <StatusBadge
+                  tone={state.tg_proxy.running ? 'ok' : 'muted'}
+                  dot
+                  label={
+                    state.tg_proxy.running
+                      ? `${state.tg_proxy.host}:${state.tg_proxy.port}`
+                      : ru
+                        ? 'Выключен'
+                        : 'Off'
+                  }
+                />
+              </div>
+              <p className="text-[12px] text-[var(--text-tertiary)] mt-0.5 truncate">
+                {state.tg_proxy.running
+                  ? t(lang, 'tg.homeStripOn')
+                  : ru
+                    ? 'Встроенный прокси для работы Telegram без VPN'
+                    : 'Built-in proxy for Telegram without VPN'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {state.tg_proxy.running ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void openExternalUrl(state.tg_proxy.tg_link)}
+              >
+                <span>{t(lang, 'tg.openInTelegram')}</span>
+                <ArrowUpRight className="w-3.5 h-3.5 text-[var(--text-secondary)]" strokeWidth={1.6} aria-hidden="true" />
+              </Button>
+            ) : null}
+
+            <Switch
+              checked={state.tg_proxy.running}
+              disabled={togglingTg}
+              onChange={(next) => void handleToggleTg(next)}
+              ariaLabel={t(lang, 'tg.homeStripTitle')}
+            />
+
+            <Button variant="ghost" size="sm" onClick={() => setPage('telegram')}>
+              <span>{ru ? 'Настроить' : 'Configure'}</span>
+              <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.7} aria-hidden="true" />
+            </Button>
+          </div>
+        </div>
+      </SectionCard>
+
+      {/* Block 3: Monitored Services Summary */}
+      <SectionCard
+        icon={<Globe className="w-4 h-4" strokeWidth={1.6} aria-hidden="true" />}
+        title={t(lang, 'nav.services')}
+        badge={
+          <span className="font-mono text-[12px] tabular-nums text-[var(--text-secondary)]">
+            {serviceMatrix.ok}/{serviceMatrix.total}
+            {serviceMatrix.avgMs > 0 ? ` · ${serviceMatrix.avgMs} ${t(lang, 'common.ms')}` : ''}
+          </span>
+        }
+        actions={
+          <>
+            {stabilitySummary ? (
+              <Tooltip content={t(lang, 'stability.title')}>
                 <button
                   type="button"
-                  onClick={() => setPage('history')}
-                  title={t(lang, 'stability.title')}
-                  aria-label={`${t(lang, 'stability.title')}: ${stabilitySummary.avgPct}% (${stabilitySummary.windowLabel})`}
-                  className="inline-flex items-center gap-1.5 min-h-[30px] px-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-input)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-[12px] font-mono tabular-nums text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors shrink-0"
+                  onClick={() => setSettingsTab('history')}
+                  className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[var(--control-radius)] border border-[var(--border-subtle)] bg-[var(--bg-input)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-[12px] font-mono tabular-nums text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)]"
                 >
-                  <svg
-                    width={22}
-                    height={16}
-                    viewBox="0 0 22 16"
-                    aria-hidden="true"
-                    className="shrink-0"
-                  >
-                    <polyline
-                      points={stabilitySummary.sparkPoints}
-                      fill="none"
-                      stroke="var(--accent)"
-                      strokeWidth={1.5}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
                   <span>
                     {stabilitySummary.avgPct}% · {stabilitySummary.windowLabel}
                   </span>
                 </button>
-              )}
+              </Tooltip>
+            ) : null}
 
-              <button
-                type="button"
-                disabled={checking || state.scan.running}
-                onClick={handleCheckNow}
-                className="btn-secondary !min-h-[30px] !px-2.5 !text-[12.5px] shrink-0"
-              >
-                <RefreshCw
-                  className={`w-[14px] h-[14px] ${checking ? 'animate-spin text-[var(--accent)]' : 'text-[var(--text-secondary)]'}`}
-                  strokeWidth={1.6}
-                />
-                <span>{t(lang, 'home.quickCheck')}</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Monitored Services Hairline List */}
-          <div className="flex-1 divide-y divide-[var(--border-subtle)]">
-            {serviceMatrix.rows.map((row) => {
-              const p = row.primary;
-              const redirect = isRedirectProbe(p);
-              const isRowChecking = checkingId === row.id;
-              const latency = p?.ms ?? null;
-              const barPct =
-                row.health === 'fail'
-                  ? 100
-                  : latency !== null && latency > 0
-                    ? Math.max(8, Math.min(100, Math.round((latency / serviceMatrix.maxMs) * 100)))
-                    : 0;
-              const barColor =
-                row.health === 'fail'
-                  ? 'var(--status-err)'
-                  : row.health === 'degraded' || (latency !== null && latency >= 450)
-                    ? 'var(--status-warn)'
-                    : 'var(--status-ok)';
-
-              return (
-                <button
-                  key={row.id}
-                  type="button"
-                  disabled={checking || isRowChecking || state.scan.running}
-                  onClick={() => handleCheckOne(row.id)}
-                  aria-label={`${t(lang, 'common.refresh')} ${row.name}`}
-                  className="w-full px-4 py-2.5 flex items-center gap-3 text-left hover:bg-[var(--bg-hover)] transition-colors disabled:opacity-70"
-                >
-                  <span
-                    className="w-1.5 h-1.5 rounded-full shrink-0"
-                    style={{
-                      backgroundColor:
-                        row.health === 'ok'
-                          ? 'var(--status-ok)'
-                          : row.health === 'degraded'
-                            ? 'var(--status-warn)'
-                            : row.health === 'fail'
-                              ? 'var(--status-err)'
-                              : 'var(--text-muted)',
-                    }}
-                  />
-
-                  <div className="flex items-center gap-2 min-w-0 flex-1">
-                    <span className="text-[13.5px] font-medium text-[var(--text-primary)] truncate">
-                      {row.name}
-                    </span>
-
-                    {redirect ? (
-                      <span className="px-1.5 py-0.5 rounded-[5px] bg-[var(--status-warn-soft)] text-[var(--status-warn)] text-[11px] font-medium shrink-0">
-                        {ispRedirectLabel(lang)}
-                      </span>
-                    ) : row.health === 'fail' ? (
-                      <span className="px-1.5 py-0.5 rounded-[5px] bg-[var(--status-err-soft)] text-[var(--status-err)] text-[11px] font-medium shrink-0">
-                        {formatSentenceLabel(p?.failure_stage || 'error')}
-                      </span>
-                    ) : row.health === 'degraded' ? (
-                      <span className="px-1.5 py-0.5 rounded-[5px] bg-[var(--status-warn-soft)] text-[var(--status-warn)] text-[11px] font-medium shrink-0">
-                        {t(lang, 'services.probeSlow')}
-                      </span>
-                    ) : (
-                      <>
-                        {row.throughputKbps !== null && (
-                          <span className="font-mono text-[11px] tabular-nums text-[var(--text-tertiary)] shrink-0">
-                            CDN {row.throughputKbps} KB/s
-                          </span>
-                        )}
-                        {row.udpOk !== null && (
-                          <span
-                            className="font-mono text-[11px] shrink-0"
-                            style={{
-                              color: row.udpOk ? 'var(--text-tertiary)' : 'var(--status-warn)',
-                            }}
-                          >
-                            UDP {row.udpOk ? 'ok' : 'fail'}
-                          </span>
-                        )}
-                      </>
-                    )}
-                  </div>
-
-                  {/* Thin horizontal latency bar */}
-                  <div
-                    className="hidden sm:block w-[84px] h-[4px] rounded-full bg-[var(--bg-input)] overflow-hidden shrink-0"
-                    aria-hidden="true"
-                  >
-                    {barPct > 0 && (
-                      <div
-                        className="h-full rounded-full transition-[width] duration-300"
-                        style={{
-                          width: `${barPct}%`,
-                          backgroundColor: barColor,
-                        }}
-                      />
-                    )}
-                  </div>
-
-                  <span
-                    className="w-[68px] text-right font-mono text-[12.5px] tabular-nums shrink-0"
-                    style={{
-                      color:
-                        row.health === 'fail'
-                          ? 'var(--status-err)'
-                          : row.health === 'degraded'
-                            ? 'var(--status-warn)'
-                            : latency !== null
-                              ? 'var(--text-primary)'
-                              : 'var(--text-muted)',
-                    }}
-                  >
-                    {isRowChecking ? (
-                      <RefreshCw
-                        className="w-3.5 h-3.5 inline animate-spin text-[var(--accent)]"
-                        strokeWidth={1.6}
-                      />
-                    ) : latency !== null ? (
-                      `${latency} ${t(lang, 'common.ms')}`
-                    ) : (
-                      '—'
-                    )}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Matrix Footer Link */}
-          <div className="px-4 py-2.5 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2 text-[12px]">
-            <span className="text-[var(--text-tertiary)] tabular-nums truncate">
-              {t(lang, 'home.lastCheck')}: {lastCheckText}
-            </span>
-            <button
-              type="button"
-              onClick={() => setPage('services')}
-              className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors shrink-0"
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={checking || state.scan.running}
+              onClick={handleCheckNow}
             >
-              <span>{allServicesLabel(lang)}</span>
-              <ArrowUpRight className="w-[14px] h-[14px]" strokeWidth={1.6} />
-            </button>
-          </div>
-        </section>
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${checking ? 'animate-spin text-[var(--accent)]' : ''}`}
+                strokeWidth={1.6}
+                aria-hidden="true"
+              />
+              <span>{t(lang, 'home.quickCheck')}</span>
+            </Button>
+          </>
+        }
+      >
+        <div className="divide-y divide-[var(--border-subtle)]">
+          {serviceMatrix.rows.map((row) => {
+            const p = row.primary;
+            const redirect = isRedirectProbe(p);
+            const isRowChecking = checkingId === row.id;
+            const latency = p?.ms ?? null;
+            const barPct =
+              row.health === 'fail'
+                ? 100
+                : latency !== null && latency > 0
+                  ? Math.max(8, Math.min(100, Math.round((latency / serviceMatrix.maxMs) * 100)))
+                  : 0;
+            const barColor =
+              row.health === 'fail'
+                ? 'var(--status-err)'
+                : row.health === 'degraded' || (latency !== null && latency >= 450)
+                  ? 'var(--status-warn)'
+                  : 'var(--status-ok)';
 
-        {/* Recent Activity Column (when history exists) */}
-        {state.history.length > 0 && (
-          <section
-            data-snow-surface="true"
-            className="lg:col-span-5 surface-card flex flex-col justify-between overflow-hidden"
-          >
-            <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Activity className="w-[15px] h-[15px] text-[var(--text-tertiary)]" strokeWidth={1.6} />
-                <h2 className="text-[14px] font-medium text-[var(--text-primary)]">
-                  {t(lang, 'home.recentEvents')}
-                </h2>
-              </div>
-
+            return (
               <button
+                key={row.id}
                 type="button"
-                onClick={() => setPage('history')}
-                className="inline-flex items-center gap-1 text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
+                disabled={checking || isRowChecking || state.scan.running}
+                onClick={() => handleCheckOne(row.id)}
+                aria-label={`${t(lang, 'common.refresh')} ${row.name}`}
+                className="w-full px-4 py-2.5 flex items-center gap-3 text-left hover:bg-[var(--bg-hover)] transition-colors disabled:opacity-70 focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)]"
               >
-                <span>{t(lang, 'nav.history')}</span>
-                <ArrowUpRight className="w-[14px] h-[14px]" strokeWidth={1.6} />
-              </button>
-            </div>
+                <span
+                  className="w-1.5 h-1.5 rounded-full shrink-0"
+                  style={{
+                    backgroundColor:
+                      row.health === 'ok'
+                        ? 'var(--status-ok)'
+                        : row.health === 'degraded'
+                          ? 'var(--status-warn)'
+                          : row.health === 'fail'
+                            ? 'var(--status-err)'
+                            : 'var(--text-muted)',
+                  }}
+                />
 
-            <div className="flex-1 divide-y divide-[var(--border-subtle)]">
-              {state.history.slice(0, 5).map((entry, idx) => (
-                <div
-                  key={`${entry.ts}-${idx}`}
-                  className="px-4 py-2.5 flex items-start gap-2.5 text-[12.5px]"
-                >
-                  <span
-                    className="w-1.5 h-1.5 rounded-full shrink-0 mt-1.5"
-                    style={{
-                      backgroundColor: entry.ok ? 'var(--status-ok)' : 'var(--status-err)',
-                    }}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[12px] font-medium text-[var(--text-secondary)]">
-                        {formatHistoryEvent(lang, entry.event)}
-                      </span>
-                      <span className="font-mono text-[11px] tabular-nums text-[var(--text-tertiary)] shrink-0">
-                        {formatRelativeTime(lang, entry.ts)}
-                      </span>
-                    </div>
-                    <div className="text-[12.5px] text-[var(--text-primary)] truncate mt-0.5">
-                      {formatHistoryDetail(lang, entry.event, entry.detail)}
-                    </div>
-                  </div>
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <span className="text-[13.5px] font-medium text-[var(--text-primary)] truncate">
+                    {row.name}
+                  </span>
+
+                  {redirect ? (
+                    <StatusBadge tone="warn" label={ispRedirectLabel(lang)} />
+                  ) : row.health === 'fail' ? (
+                    <StatusBadge tone="err" label={formatSentenceLabel(p?.failure_stage || 'error')} />
+                  ) : row.health === 'degraded' ? (
+                    <StatusBadge tone="warn" label={t(lang, 'services.probeSlow')} />
+                  ) : null}
                 </div>
-              ))}
-            </div>
-          </section>
-        )}
-      </div>
+
+                <div
+                  className="hidden sm:block w-[96px] h-[4px] rounded-full bg-[var(--bg-input)] overflow-hidden shrink-0"
+                  aria-hidden="true"
+                >
+                  {barPct > 0 ? (
+                    <div
+                      className="h-full rounded-full transition-[width] duration-300"
+                      style={{
+                        width: `${barPct}%`,
+                        backgroundColor: barColor,
+                      }}
+                    />
+                  ) : null}
+                </div>
+
+                <span
+                  className="w-[72px] text-right font-mono text-[12.5px] tabular-nums shrink-0"
+                  style={{
+                    color:
+                      row.health === 'fail'
+                        ? 'var(--status-err)'
+                        : row.health === 'degraded'
+                          ? 'var(--status-warn)'
+                          : latency !== null
+                            ? 'var(--text-primary)'
+                            : 'var(--text-muted)',
+                  }}
+                >
+                  {isRowChecking ? (
+                    <RefreshCw
+                      className="w-3.5 h-3.5 inline animate-spin text-[var(--accent)]"
+                      strokeWidth={1.6}
+                    />
+                  ) : latency !== null ? (
+                    `${latency} ${t(lang, 'common.ms')}`
+                  ) : (
+                    '—'
+                  )}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="px-4 py-2.5 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2 text-[12px]">
+          <span className="text-[var(--text-tertiary)] tabular-nums truncate">
+            {t(lang, 'home.lastCheck')}: {lastCheckText}
+          </span>
+          <Button variant="ghost" size="sm" onClick={() => setPage('services')}>
+            <span>{allServicesLabel(lang)}</span>
+            <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.7} aria-hidden="true" />
+          </Button>
+        </div>
+      </SectionCard>
     </div>
   );
 }

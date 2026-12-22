@@ -81,7 +81,7 @@ fn builtin_strategies() -> &'static [EmbeddedStrategy] {
 
         let mut items = Vec::with_capacity(z2_files.len() + 1 + v1_files.len());
 
-        // All 18 curated embedded Flowseal 2.0 (zapret2) presets FIRST
+        // All curated embedded Flowseal 2.0 + bol-van Zapret 2 presets FIRST
         for file in z2_files {
             let Some(stem) = file.path().file_stem().and_then(|s| s.to_str()) else {
                 continue;
@@ -90,11 +90,26 @@ fn builtin_strategies() -> &'static [EmbeddedStrategy] {
                 continue;
             }
             let bytes = file.contents();
+            let (name, source) = match stem {
+                "z2-fakeddisorder" => (
+                    "Zapret 2: FakedDisorder (BadSeq)".to_string(),
+                    "Zapret 2 (bol-van)",
+                ),
+                "z2-hostfakesplit-badseq" => (
+                    "Zapret 2: HostFakeSplit (BadSeq)".to_string(),
+                    "Zapret 2 (bol-van)",
+                ),
+                "z2-padencap-md5" => (
+                    "Zapret 2: PadEncap + Multisplit (MD5)".to_string(),
+                    "Zapret 2 (bol-van)",
+                ),
+                _ => (format!("Flowseal: {stem}"), "Flowseal 2.0 (zapret2)"),
+            };
             items.push(EmbeddedStrategy {
                 id: zapret2_sha256_id(bytes),
-                name: format!("Flowseal: {stem}"),
+                name,
                 original: false,
-                source: "Flowseal 2.0 (zapret2)",
+                source,
                 engine: "zapret2",
                 bytes,
             });
@@ -935,6 +950,20 @@ fn title_case_key(key: &str) -> String {
         .join(" ")
 }
 
+fn curated_disk_list_checks(key: &str) -> Option<Vec<String>> {
+    let urls: &[&str] = match key {
+        "ultimate" => &["https://www.youtube.com/generate_204", "https://discord.com/"],
+        "tiktok" => &["https://www.tiktok.com/"],
+        "speedtest" => &["https://www.speedtest.net/"],
+        "chess" => &["https://www.chess.com/"],
+        "rezka" => &["https://rezka.ag/"],
+        "nnmclub" => &["https://nnmclub.to/"],
+        "russia-blacklist" => &["https://rutracker.org/", "https://www.instagram.com/"],
+        _ => return None,
+    };
+    Some(urls.iter().map(|s| (*s).to_string()).collect())
+}
+
 fn load_disk_lists() -> Vec<ServiceCatalogItem> {
     let Some(dir) = find_disk_lists_dir() else {
         return Vec::new();
@@ -979,11 +1008,14 @@ fn load_disk_lists() -> Vec<ServiceCatalogItem> {
         if hosts.is_empty() {
             continue;
         }
-        let checks = hosts
-            .iter()
-            .take(2)
-            .map(|h| format!("https://{h}/"))
-            .collect();
+        let checks = curated_disk_list_checks(key).unwrap_or_else(|| {
+            hosts
+                .iter()
+                .filter(|h| !h.contains('*') && !h.contains(':'))
+                .take(2)
+                .map(|h| format!("https://{h}/"))
+                .collect()
+        });
         loaded.push(ServiceCatalogItem {
             id: key.to_string(),
             name: title_case_key(key),
@@ -1112,12 +1144,17 @@ pub fn list_strategies(custom_dir: Option<&Path>) -> Vec<StrategyItem> {
                     } else {
                         "zapret1"
                     };
+                    let source = if is_z2_ext && stem.starts_with("flowseal-") {
+                        "Flowseal (synced)"
+                    } else {
+                        "custom"
+                    };
                     items.push(StrategyItem {
                         id: sid,
                         name: stem.to_string(),
                         original: false,
                         custom: true,
-                        source: "custom".to_string(),
+                        source: source.to_string(),
                         engine: engine.to_string(),
                     });
                 }
@@ -1455,21 +1492,17 @@ mod tests {
         let strats = list_strategies(None);
         assert_eq!(
             strats.len(),
-            20 + if cfg!(windows) { 24 } else { 18 },
+            27 + if cfg!(windows) { 24 } else { 18 },
             "unexpected preset count"
         );
 
         let z2_strats: Vec<_> = strats.iter().filter(|s| s.engine == "zapret2").collect();
         let v1_strats: Vec<_> = strats.iter().filter(|s| s.engine == "zapret1").collect();
-        assert_eq!(z2_strats.len(), 20);
+        assert_eq!(z2_strats.len(), 27);
         assert_eq!(v1_strats.len(), if cfg!(windows) { 24 } else { 18 });
 
         // Verify obsolete/broken/redundant presets were pruned
         for removed in [
-            "Flowseal: general (ALT5)",
-            "Flowseal: general (ALT12)",
-            "Flowseal: general (SIMPLE FAKE ALT2)",
-            "Flowseal: general (FAKE TLS AUTO ALT4)",
             "DiscordFix",
             "UltimateFix",
             "YoutubeFix_ALT",
@@ -1487,16 +1520,25 @@ mod tests {
         let lin_lists = Path::new("/var/lib/zhub/lists");
         let lin_fake = Path::new("/var/lib/zhub/fake");
 
-        // First 20 must be Flowseal 2.0 presets and pass compile_zapret2_args on Windows + Linux
-        for s in &strats[..20] {
+        // First 27 must be Zapret 2 presets (24 Flowseal 2.0 + 3 bol-van) and pass compile_zapret2_args on Windows + Linux
+        for s in &strats[..27] {
             assert_eq!(s.engine, "zapret2");
-            assert_eq!(s.source, "Flowseal 2.0 (zapret2)");
+            assert!(
+                matches!(s.source.as_str(), "Flowseal 2.0 (zapret2)" | "Zapret 2 (bol-van)"),
+                "unexpected z2 source for {}: {}",
+                s.name,
+                s.source
+            );
             assert!(s.id.starts_with("z2-"));
             assert_eq!(s.id.len(), 15); // "z2-" + 12 hex chars
-            assert!(s.name.starts_with("Flowseal: "));
+            assert!(
+                s.name.starts_with("Flowseal: ") || s.name.starts_with("Zapret 2: "),
+                "unexpected z2 name: {}",
+                s.name
+            );
             assert!(!s.original);
             assert!(!s.custom);
-            let raw = read_strategy_text(&s.id, None).expect("read Flowseal 2.0 preset");
+            let raw = read_strategy_text(&s.id, None).expect("read Zapret 2 preset");
             assert!(raw.contains("--lua-desync"));
             let win_args = crate::zapret_config::compile_zapret2_args(
                 &raw, win_lua, win_lists, win_fake, true,
@@ -1522,9 +1564,30 @@ mod tests {
         assert!(strats
             .iter()
             .any(|s| s.name == "Flowseal: general (FAKE TLS AUTO)" && s.engine == "zapret2"));
+        assert!(strats
+            .iter()
+            .any(|s| s.name == "Flowseal: general (ALT5)" && s.engine == "zapret2"));
+        assert!(strats
+            .iter()
+            .any(|s| s.name == "Flowseal: general (ALT12)" && s.engine == "zapret2"));
+        assert!(strats
+            .iter()
+            .any(|s| s.name == "Flowseal: general (FAKE TLS AUTO ALT4)" && s.engine == "zapret2"));
+        assert!(strats
+            .iter()
+            .any(|s| s.name == "Flowseal: general (SIMPLE FAKE ALT2)" && s.engine == "zapret2"));
+        assert!(strats
+            .iter()
+            .any(|s| s.name == "Zapret 2: FakedDisorder (BadSeq)" && s.engine == "zapret2"));
+        assert!(strats
+            .iter()
+            .any(|s| s.name == "Zapret 2: HostFakeSplit (BadSeq)" && s.engine == "zapret2"));
+        assert!(strats
+            .iter()
+            .any(|s| s.name == "Zapret 2: PadEncap + Multisplit (MD5)" && s.engine == "zapret2"));
 
-        // Classic Zapret v1 original config is at index 20
-        let orig = &strats[20];
+        // Classic Zapret v1 original config is at index 27
+        let orig = &strats[27];
         assert!(orig.original);
         assert_eq!(orig.engine, "zapret1");
         assert_eq!(orig.source, "Zapret v1");
@@ -1538,7 +1601,7 @@ mod tests {
         assert!(text.contains("NFQWS_OPT="));
 
         // Every single remaining Zapret v1 preset must pass parse_config + validate_config
-        for s in &strats[20..] {
+        for s in &strats[27..] {
             assert_eq!(s.engine, "zapret1");
             assert_eq!(s.source, "Zapret v1");
             let raw = read_strategy_text(&s.id, None)
@@ -1754,5 +1817,27 @@ mod tests {
         assert!(!prepared.contains(" ^"));
         assert!(prepared.contains("--filter-tcp=443 --new\n"));
         assert!(prepared.contains("--filter-udp=443\r\n"));
+    }
+
+    #[test]
+    fn curated_disk_list_checks_replace_dead_alphabetical_hosts() {
+        for (key, expected) in [
+            ("ultimate", "https://www.youtube.com/generate_204"),
+            ("tiktok", "https://www.tiktok.com/"),
+            ("speedtest", "https://www.speedtest.net/"),
+            ("chess", "https://www.chess.com/"),
+            ("rezka", "https://rezka.ag/"),
+            ("nnmclub", "https://nnmclub.to/"),
+            ("russia-blacklist", "https://rutracker.org/"),
+        ] {
+            let checks = curated_disk_list_checks(key).expect("curated checks present");
+            assert!(checks.iter().any(|u| u == expected), "{key}: missing {expected}");
+            for u in checks {
+                assert!(u.starts_with("https://"));
+                assert!(!u.contains("1e100.net"));
+                assert!(!u.contains("rezka.fl"));
+                assert!(!u.contains("muscdn.com"));
+            }
+        }
     }
 }

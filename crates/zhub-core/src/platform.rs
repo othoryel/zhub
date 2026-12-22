@@ -2219,6 +2219,44 @@ fn scoped_winws_args(
     Ok(args)
 }
 
+pub(crate) fn args_use_tcp_timestamps(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        if arg.contains("tcp_ts=") {
+            return true;
+        }
+        if let Some(val) = arg
+            .strip_prefix("--dpi-desync-fooling=")
+            .or_else(|| arg.strip_prefix("--dup-fooling="))
+        {
+            return val.split(',').any(|t| t.trim() == "ts");
+        }
+        false
+    })
+}
+
+#[cfg(windows)]
+fn ensure_windows_tcp_timestamps_enabled() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static TCP_TIMESTAMPS_ENSURED: AtomicBool = AtomicBool::new(false);
+    if TCP_TIMESTAMPS_ENSURED.load(Ordering::Relaxed) {
+        return;
+    }
+    let netsh = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join("netsh.exe"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\netsh.exe"));
+    let ok = Command::new(netsh)
+        .args(["interface", "tcp", "set", "global", "timestamps=enabled"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok {
+        TCP_TIMESTAMPS_ENSURED.store(true, Ordering::Relaxed);
+    }
+}
+
 pub fn start_zapret_process(
     paths: &AppPaths,
     cfg: &ZapretConfig,
@@ -2291,6 +2329,9 @@ pub(crate) fn start_zapret_scoped(
 
         paths.ensure_dirs()?;
         let args = scoped_winws_args(paths, &winws_path, args, scope)?;
+        if args_use_tcp_timestamps(&args) {
+            ensure_windows_tcp_timestamps_enabled();
+        }
         let log_path = paths.data_dir.join("winws.log");
         let log = File::create(&log_path).ok();
         let stderr_cfg = log.as_ref().and_then(|f| f.try_clone().ok())
@@ -2586,6 +2627,9 @@ pub(crate) fn start_zapret2_scoped(
         }
 
         let args = scoped_winws_args(paths, &winws2_path, args, scope)?;
+        if args_use_tcp_timestamps(&args) {
+            ensure_windows_tcp_timestamps_enabled();
+        }
         let log_path = paths.data_dir.join("winws2.log");
         let (stdout_cfg, stderr_cfg) = match File::create(&log_path) {
             Ok(f) => match f.try_clone() {
@@ -4977,6 +5021,23 @@ nameserver invalid-ip
             parse_resolv_conf_nameservers(resolv),
             vec!["127.0.0.53", "1.1.1.1", "2606:4700:4700::1111"]
         );
+    }
+
+    #[test]
+    fn detects_tcp_timestamps_in_zapret1_and_zapret2_args() {
+        let s = |v: &str| v.to_string();
+        assert!(args_use_tcp_timestamps(&[s(
+            "--lua-desync=fake:blob=stun2:tcp_ts=-600000:repeats=6"
+        )]));
+        assert!(!args_use_tcp_timestamps(&[s(
+            "--lua-desync=fake:blob=stun2:tcp_seq=2:tcp_ack=-66000:tcp_ts_up:repeats=6"
+        )]));
+        assert!(args_use_tcp_timestamps(&[s("--dpi-desync-fooling=ts")]));
+        assert!(args_use_tcp_timestamps(&[s("--dpi-desync-fooling=md5sig,ts")]));
+        assert!(args_use_tcp_timestamps(&[s("--dup-fooling=ts")]));
+        assert!(args_use_tcp_timestamps(&[s("--dup-fooling=badseq,ts")]));
+        assert!(!args_use_tcp_timestamps(&[s("--dpi-desync-fooling=badseq")]));
+        assert!(!args_use_tcp_timestamps(&[s("--lua-desync=multisplit:pos=1")]));
     }
 }
 

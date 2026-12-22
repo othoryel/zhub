@@ -30,6 +30,87 @@ async fn tele2drive_installed() -> bool {
 }
 
 #[tauri::command]
+async fn tele2drive_version_info(
+    online: bool,
+) -> Result<zhub_core::tele2drive::Tele2DriveVersionInfo, String> {
+    zhub_core::tele2drive::version_info(online)
+        .await
+        .map_err(String::from)
+}
+
+#[tauri::command]
+async fn resolve_host_ip(host: String) -> Option<String> {
+    use std::collections::HashMap;
+    use std::net::IpAddr;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    const CACHE_TTL: Duration = Duration::from_secs(300);
+    const MAX_CACHE_ENTRIES: usize = 512;
+
+    static HOST_IP_CACHE: OnceLock<tokio::sync::Mutex<HashMap<String, (String, Instant)>>> =
+        OnceLock::new();
+
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty()
+        || clean.len() > 253
+        || clean.parse::<IpAddr>().is_ok()
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+
+    let cache = HOST_IP_CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+    {
+        let mut map = cache.lock().await;
+        if let Some((ip, ts)) = map.get(&clean) {
+            if ts.elapsed() < CACHE_TTL {
+                return Some(ip.clone());
+            }
+            map.remove(&clean);
+        }
+    }
+
+    let resolved = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((clean.as_str(), 443)),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|iter| {
+        let mut fallback = None;
+        for addr in iter {
+            let ip = addr.ip();
+            if ip.is_loopback() || ip.is_unspecified() {
+                continue;
+            }
+            if ip.is_ipv4() {
+                return Some(ip.to_string());
+            }
+            if fallback.is_none() {
+                fallback = Some(ip.to_string());
+            }
+        }
+        fallback
+    });
+
+    if let Some(ip) = &resolved {
+        let mut map = cache.lock().await;
+        if map.len() >= MAX_CACHE_ENTRIES {
+            map.retain(|_, (_, ts)| ts.elapsed() < CACHE_TTL);
+            if map.len() >= MAX_CACHE_ENTRIES {
+                map.clear();
+            }
+        }
+        map.insert(clean, (ip.clone(), Instant::now()));
+    }
+    resolved
+}
+
+#[tauri::command]
 async fn install_tele2drive(progress: tauri::ipc::Channel<u8>) -> Result<bool, String> {
     zhub_core::tele2drive::install(|percent| {
         let _ = progress.send(percent);
@@ -1407,6 +1488,47 @@ async fn apply_game_fix(
 
 #[tauri::command(rename_all = "snake_case")]
 #[cfg_attr(windows, allow(unused_variables))]
+async fn check_strategy_updates(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+) -> Result<zhub_core::types::StrategyUpdateReport, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon
+            .call("check_strategy_updates", serde_json::json!({}))
+            .await;
+    }
+    Ok(mgr.check_strategy_updates().await)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn sync_upstream_strategies(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    filenames: Vec<String>,
+) -> Result<zhub_core::types::StrategySyncOutcome, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        let mut outcome: zhub_core::types::StrategySyncOutcome = daemon
+            .call(
+                "sync_upstream_strategies",
+                serde_json::json!({ "filenames": filenames }),
+            )
+            .await?;
+        daemon_client::overlay_local_gui_state(&mut outcome.state, &mgr, true);
+        return Ok(outcome);
+    }
+    let mut outcome = mgr
+        .sync_upstream_strategies(filenames)
+        .await
+        .map_err(|e| e.to_string())?;
+    outcome.state.capabilities.daemon_connected = false;
+    Ok(outcome)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
 async fn update_flowseal_ipset(
     mgr: State<'_, Arc<AppManager>>,
     daemon: State<'_, Arc<LinuxDaemonClient>>,
@@ -2501,6 +2623,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             tele2drive_installed,
+            tele2drive_version_info,
+            resolve_host_ip,
             install_tele2drive,
             open_tele2drive,
             take_tray_target,
@@ -2525,6 +2649,8 @@ pub fn run() {
             import_strategy,
             export_strategy_link,
             check_updates,
+            check_strategy_updates,
+            sync_upstream_strategies,
             prepare_app_update,
             install_app_update,
             install_official_zapret,

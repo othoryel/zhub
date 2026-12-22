@@ -3,10 +3,10 @@ import {
   Activity,
   Check,
   ChevronDown,
-  ChevronUp,
   Crosshair,
   Download,
   Gamepad2,
+  Globe,
   Headphones,
   Info,
   Loader2,
@@ -46,6 +46,7 @@ const FACEIT_FIX_IDS = new Set([
 ]);
 
 const VOICE_FIX_IDS = new Set(['discord_voice_fix']);
+const CLOUD_SERVICE_FIX_IDS = new Set(['cloudflare_16kb_universal', 'streaming_media_ai_fix']);
 const RIOT_FIX_IDS = new Set(['league_riot_fix', 'valorant_lowping']);
 
 type FaceitMode = 'bypass' | 'exclude' | 'off';
@@ -68,6 +69,7 @@ function gamesUiCopy(lang: ResolvedLang) {
         unifiedGamesHint:
           'Включайте только то, чем пользуетесь. Все переключатели работают вместе и применяются сразу.',
         sectionVoice: 'Голос и связь',
+        sectionCloudServices: 'Облака, CDN и сервисы',
         sectionRiot: 'Riot Games',
         sectionOnlineGames: 'Онлайн-игры и лаунчеры',
         badgeBypass: 'Обход',
@@ -102,6 +104,30 @@ function gamesUiCopy(lang: ResolvedLang) {
             title: 'Valorant (Riot Vanguard)',
             desc: 'Пускает Valorant напрямую мимо Zapret, чтобы античит Vanguard и пинг в матче не дёргались.',
           },
+          cloudflare_16kb_universal: {
+            title: 'Cloudflare, AWS, Hetzner (16 КБ)',
+            desc: 'Обход зависания и обрыва соединений после ~16–20 КБ на Cloudflare, AWS, Hetzner, DigitalOcean и OVH.',
+          },
+          battlenet_blizzard_fix: {
+            title: 'Battle.net (Overwatch 2, Diablo IV, WoW, CoD)',
+            desc: 'Если Battle.net бесконечно грузит вход, обновления или выкидывает из европейских матчей.',
+          },
+          rockstar_gta_fix: {
+            title: 'Rockstar Games (GTA Online, RDR2)',
+            desc: 'Если лаунчер уходит в офлайн, не пускает в Social Club или обрывает сессию GTA Online.',
+          },
+          helldivers_poe2_rust_fix: {
+            title: 'Helldivers 2, PoE 2, Rust, Photon',
+            desc: 'Если не пускает на серверы Helldivers 2, сбрасывает вход в Path of Exile 2 или рвёт кооп-лобби.',
+          },
+          minecraft_mods_fix: {
+            title: 'Minecraft, Hypixel, Modrinth, CurseForge',
+            desc: 'Скины и сессии Mojang, скачивание сборок модов (16 КБ) и подключение к Hypixel/Minehut.',
+          },
+          streaming_media_ai_fix: {
+            title: 'Twitch 1080p, SoundCloud, Figma, Notion',
+            desc: 'Снимает DPI-замедление CDN (Twitch, SoundCloud, Steam Workshop, Patreon, Figma, Notion).',
+          },
         } as Record<string, { title: string; desc: string }>,
       };
     default:
@@ -122,6 +148,7 @@ function gamesUiCopy(lang: ResolvedLang) {
         unifiedGamesHint:
           'Toggle only what you use. All switches work together and apply right away.',
         sectionVoice: 'Voice & Chat',
+        sectionCloudServices: 'Cloud, CDN & Services',
         sectionRiot: 'Riot Games',
         sectionOnlineGames: 'Online Games & Launchers',
         badgeBypass: 'Bypass',
@@ -140,6 +167,12 @@ function gamesUiCopy(lang: ResolvedLang) {
           roblox_bypass: { title: 'Roblox', desc: 'Helps load avatars, open the website and join games.' },
           discord_voice_fix: { title: 'Discord Voice', desc: 'Helps when voice stalls at RTC Connecting or shows 5000 ms latency.' },
           warframe_dbd_ubisoft: { title: 'Warframe, Ubisoft, Fortnite & Tarkov', desc: 'Helps launchers sign in, check for updates and find matches.' },
+          cloudflare_16kb_universal: { title: 'Cloudflare, AWS & Hetzner (16 KB)', desc: 'Bypasses connection stalls/drops after ~16–20 KB on Cloudflare, AWS, Hetzner, DigitalOcean & OVH.' },
+          battlenet_blizzard_fix: { title: 'Battle.net (OW2, Diablo IV, WoW, CoD)', desc: 'Helps Battle.net sign in, download updates and connect to EU servers.' },
+          rockstar_gta_fix: { title: 'Rockstar Games (GTA Online, RDR2)', desc: 'Helps Rockstar Launcher stay online and connect to Social Club / GTA Online.' },
+          helldivers_poe2_rust_fix: { title: 'Helldivers 2, PoE 2, Rust & Photon', desc: 'Helps Helldivers 2, Path of Exile 2, Rust and Photon co-op lobbies connect.' },
+          minecraft_mods_fix: { title: 'Minecraft, Hypixel, Modrinth & CurseForge', desc: 'Fixes Mojang auth/skins, modpack CDN downloads (16 KB) and Hypixel access.' },
+          streaming_media_ai_fix: { title: 'Twitch 1080p, SoundCloud, Figma & Notion', desc: 'Reduces DPI throttling on Twitch, SoundCloud, Steam Workshop, Patreon, Figma & Notion.' },
         } as Record<string, { title: string; desc: string }>,
       };
   }
@@ -307,9 +340,13 @@ export function GameFixesPanel() {
 
   const otherFixes = state.game_fixes_catalog.filter((f) => !FACEIT_FIX_IDS.has(f.id));
   const voiceFixes = otherFixes.filter((f) => VOICE_FIX_IDS.has(f.id));
+  const cloudServiceFixes = otherFixes.filter((f) => CLOUD_SERVICE_FIX_IDS.has(f.id));
   const riotFixes = otherFixes.filter((f) => RIOT_FIX_IDS.has(f.id));
   const onlineGameFixes = otherFixes.filter(
-    (f) => !VOICE_FIX_IDS.has(f.id) && !RIOT_FIX_IDS.has(f.id),
+    (f) =>
+      !VOICE_FIX_IDS.has(f.id) &&
+      !CLOUD_SERVICE_FIX_IDS.has(f.id) &&
+      !RIOT_FIX_IDS.has(f.id),
   );
   const activeOtherCount = otherFixes.filter((f) => enabledFixSet.has(f.id)).length;
 
@@ -740,6 +777,18 @@ export function GameFixesPanel() {
             </div>
           )}
 
+          {cloudServiceFixes.length > 0 && (
+            <div className="border-t border-[var(--border-subtle)]">
+              <div className="px-5 py-2 bg-[var(--bg-canvas)]/45 border-b border-[var(--border-subtle)] flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-tertiary)]">
+                <Globe className="w-3.5 h-3.5 shrink-0" strokeWidth={1.6} />
+                <span>{copy.sectionCloudServices}</span>
+              </div>
+              <div className="divide-y divide-[var(--border-subtle)]">
+                {cloudServiceFixes.map(renderFixRow)}
+              </div>
+            </div>
+          )}
+
           {riotFixes.length > 0 && (
             <div className="border-t border-[var(--border-subtle)]">
               <div className="px-5 py-2 bg-[var(--bg-canvas)]/45 border-b border-[var(--border-subtle)] flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-tertiary)]">
@@ -877,11 +926,12 @@ export function GameFixesPanel() {
             </div>
           </div>
 
-          {serverToolOpen ? (
-            <ChevronUp className="w-4 h-4 text-[var(--text-secondary)] shrink-0" strokeWidth={1.6} />
-          ) : (
-            <ChevronDown className="w-4 h-4 text-[var(--text-secondary)] shrink-0" strokeWidth={1.6} />
-          )}
+          <ChevronDown
+            className={`w-4 h-4 text-[var(--text-secondary)] shrink-0 transition-transform duration-[160ms] ${
+              serverToolOpen ? 'rotate-180' : ''
+            }`}
+            strokeWidth={1.6}
+          />
         </button>
 
         {serverToolOpen && (
@@ -1107,11 +1157,12 @@ export function GameFixesPanel() {
             </div>
           </div>
 
-          {advancedOpen ? (
-            <ChevronUp className="w-4 h-4 text-[var(--text-secondary)] shrink-0" strokeWidth={1.6} />
-          ) : (
-            <ChevronDown className="w-4 h-4 text-[var(--text-secondary)] shrink-0" strokeWidth={1.6} />
-          )}
+          <ChevronDown
+            className={`w-4 h-4 text-[var(--text-secondary)] shrink-0 transition-transform duration-[160ms] ${
+              advancedOpen ? 'rotate-180' : ''
+            }`}
+            strokeWidth={1.6}
+          />
         </button>
 
         {advancedOpen && (

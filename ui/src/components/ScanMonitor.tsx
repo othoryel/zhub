@@ -3,7 +3,6 @@ import {
   AlertCircle,
   Check,
   ChevronDown,
-  ChevronUp,
   Loader2,
   SkipForward,
   Square,
@@ -13,6 +12,7 @@ import {
 import { t, type ResolvedLang } from '../i18n';
 import { useZhubStore } from '../store';
 import type { ScanCandidateLog } from '../types';
+import { Button, Tooltip } from './ui';
 
 export interface ScanMonitorProps {
   embedded?: boolean;
@@ -119,24 +119,27 @@ function CandidateFeed({
             {entry.services.length > 0 && (
               <div className="hidden sm:flex items-center gap-1" aria-label="Service probes">
                 {entry.services.map((svc) => (
-                  <span
+                  <Tooltip
                     key={svc.id}
-                    title={
+                    content={
                       svc.ok
                         ? `${svc.id}: ${svc.ms} ${t(lang, 'common.ms')}`
                         : svc.degraded
                           ? `${svc.id}: ${svc.ms} ${t(lang, 'common.ms')} (${t(lang, 'services.probeSlow')})`
                           : `${svc.id}: ${t(lang, 'services.probeFail')}${svc.ms > 0 ? ` · ${svc.ms} ${t(lang, 'common.ms')}` : ''}`
                     }
-                    className="w-2 h-2 rounded-full shrink-0"
-                    style={{
-                      backgroundColor: svc.ok
-                        ? 'var(--status-ok)'
-                        : svc.degraded
-                          ? 'var(--status-warn)'
-                          : 'var(--status-err)',
-                    }}
-                  />
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{
+                        backgroundColor: svc.ok
+                          ? 'var(--status-ok)'
+                          : svc.degraded
+                            ? 'var(--status-warn)'
+                            : 'var(--status-err)',
+                      }}
+                    />
+                  </Tooltip>
                 ))}
               </div>
             )}
@@ -249,14 +252,15 @@ export function ScanMonitor({ embedded = false }: ScanMonitorProps) {
                   {scan.done}/{scan.total} · {pct}%
                 </span>
               )}
-              <button
-                type="button"
+              <Button
+                variant="ghost"
+                size="sm"
                 onClick={cancelScan}
-                className="btn-ghost !min-h-[26px] !px-2 !text-[12px] text-[var(--status-err)]"
+                className="text-[var(--status-err)]"
               >
                 <Square className="w-3 h-3" strokeWidth={1.6} />
                 <span>{t(lang, 'home.stopScan')}</span>
-              </button>
+              </Button>
             </div>
           </div>
 
@@ -367,34 +371,36 @@ export function ScanMonitor({ embedded = false }: ScanMonitorProps) {
 
         <div className="flex items-center gap-1.5 shrink-0">
           {scan.entries.length > 0 && (
-            <button
-              type="button"
+            <Button
+              variant="ghost"
+              size="sm"
               onClick={() => setExpanded((v) => !v)}
               aria-expanded={expanded}
-              className="btn-ghost !min-h-[28px] !px-2 !text-[12px]"
             >
               <span>
                 {expanded
                   ? t(lang, 'scan.hideDetails')
                   : t(lang, 'scan.detailsToggle', { count: scan.entries.length })}
               </span>
-              {expanded ? (
-                <ChevronUp className="w-3.5 h-3.5" strokeWidth={1.6} />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.6} />
-              )}
-            </button>
+              <ChevronDown
+                className={`w-3.5 h-3.5 transition-transform duration-[160ms] ease-[var(--ease-out)] ${
+                  expanded ? 'rotate-180' : ''
+                }`}
+                strokeWidth={1.7}
+              />
+            </Button>
           )}
 
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="sm"
+            iconOnly
             onClick={dismissScanSummary}
             aria-label={t(lang, 'common.close')}
-            title={t(lang, 'common.close')}
-            className="p-1 rounded-[var(--control-radius)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-active)] transition-colors"
+            tooltip={t(lang, 'common.close')}
           >
             <X className="w-3.5 h-3.5" strokeWidth={1.6} />
-          </button>
+          </Button>
         </div>
       </div>
 

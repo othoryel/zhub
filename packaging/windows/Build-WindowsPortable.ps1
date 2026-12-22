@@ -23,7 +23,7 @@ try {
     }
     $writer = [IO.StreamWriter]::new($zip.CreateEntry('README.txt').Open())
     try {
-        $writer.WriteLine('ZHub 1.1.3 for Windows 10/11 x64')
+        $writer.WriteLine('ZHub 1.2.0 for Windows 10/11 x64')
         $writer.WriteLine('Extract the entire folder and run zhub.exe. Windows asks for administrator approval.')
         $writer.WriteLine('Keep zhub-startup.exe beside zhub.exe for optional sign-in startup.')
         $writer.WriteLine('VPN components are available in VPN > VPN components.')

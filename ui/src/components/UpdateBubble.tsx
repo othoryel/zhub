@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { Download, Loader2, X } from 'lucide-react';
 import { useZhubStore } from '../store';
+import { Button } from './ui';
 
 export const showUpdate = () => window.dispatchEvent(new Event('zhub:show-update'));
 
@@ -63,10 +64,10 @@ export function UpdateBubble() {
     </p>
     {error && <div className="mb-2 text-xs break-words text-[var(--status-err)]">{error}</div>}
     {(phase==='ready'||phase==='error') && <div className="flex gap-2">
-      <button className="btn-primary" onClick={()=>phase==='error'?again(x=>x+1):void install()}>
+      <Button variant="primary" size="sm" onClick={()=>phase==='error'?again(x=>x+1):void install()}>
         {phase==='error'?tr('Повторить','Retry'):tr('Установить','Install')}
-      </button>
-      <button className="btn-secondary" onClick={()=>hide(true)}>{tr('Позже','Later')}</button>
+      </Button>
+      <Button variant="secondary" size="sm" onClick={()=>hide(true)}>{tr('Позже','Later')}</Button>
     </div>}
   </aside>;
 }

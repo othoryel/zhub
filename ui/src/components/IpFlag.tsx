@@ -1,58 +1,111 @@
 /// <reference types="vite/client" />
 import { memo, useEffect, useState } from 'react';
+import { api } from '../api';
 import { addressBytes, lookupCountry } from '../utils/ipCountry';
+import { Tooltip } from './ui';
+
 const icons = import.meta.glob<string>('../../node_modules/country-flag-icons/3x2/*.svg', {
   eager: true,
   query: '?inline',
   import: 'default',
 });
+
 const dbs = new Map<number, Promise<Uint8Array>>();
+const resolvedHosts = new Map<string, Promise<string | null>>();
+const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\.[a-z]{2,}$/i;
+
+function resolveDomain(host: string): Promise<string | null> {
+  const key = host.trim().toLowerCase().replace(/\.$/, '');
+  const existing = resolvedHosts.get(key);
+  if (existing) return existing;
+  const p = api
+    .resolveHostIp(key)
+    .then((ip) => {
+      if (!ip) resolvedHosts.delete(key);
+      return ip;
+    })
+    .catch(() => {
+      resolvedHosts.delete(key);
+      return null;
+    });
+  resolvedHosts.set(key, p);
+  return p;
+}
+
 export const IpFlag = memo(function IpFlag({ ip }: { ip: string }) {
-  const [result, setResult] = useState({ ip: '', cc: '' });
+  const [result, setResult] = useState<{ input: string; cc: string; resolvedIp: string | null }>({
+    input: '',
+    cc: '',
+    resolvedIp: null,
+  });
+
   useEffect(() => {
-    const addr = addressBytes(ip);
-    if (!addr) return;
-    const n = addr.length === 4 ? 4 : 6;
+    const raw = ip.trim();
+    if (!raw) return;
     let active = true;
-    if (!dbs.has(n))
-      dbs.set(
-        n,
-        fetch('/country' + n + '.dat')
-          .then((r) => {
-            if (!r.ok) throw Error();
-            return r.arrayBuffer();
-          })
-          .then((b) => new Uint8Array(b)),
-      );
-    void dbs
-      .get(n)!
-      .then((db) => {
-        if (active) setResult({ ip, cc: lookupCountry(addr, db) });
-      })
-      .catch(() => dbs.delete(n));
+
+    const lookupForAddr = async (targetIp: string, wasDomain: boolean) => {
+      const addr = addressBytes(targetIp);
+      if (!addr) return;
+      const n = addr.length === 4 ? 4 : 6;
+      if (!dbs.has(n)) {
+        dbs.set(
+          n,
+          fetch('/country' + n + '.dat')
+            .then((r) => {
+              if (!r.ok) throw Error();
+              return r.arrayBuffer();
+            })
+            .then((b) => new Uint8Array(b)),
+        );
+      }
+      try {
+        const db = await dbs.get(n)!;
+        const cc = lookupCountry(addr, db);
+        if (active && cc) {
+          setResult({ input: raw, cc, resolvedIp: wasDomain ? targetIp : null });
+        }
+      } catch {
+        dbs.delete(n);
+      }
+    };
+
+    const directAddr = addressBytes(raw);
+    if (directAddr) {
+      void lookupForAddr(raw, false);
+    } else if (HOSTNAME_RE.test(raw)) {
+      void resolveDomain(raw).then((resolved) => {
+        if (active && resolved) {
+          void lookupForAddr(resolved, true);
+        }
+      });
+    }
+
     return () => {
       active = false;
     };
   }, [ip]);
-  if (!result.cc || result.ip !== ip) return null;
+
+  if (!result.cc || result.input !== ip.trim()) return null;
   const cc = result.cc;
   const icon = icons['../../node_modules/country-flag-icons/3x2/' + cc + '.svg'];
+  const tip = result.resolvedIp ? `${cc} · ${result.resolvedIp}` : `${cc} · DB-IP`;
+
   return (
-    <span title={cc + ' · IP geolocation by DB-IP'}>
-      {' '}
-      (
-      {icon ? (
-        <img
-          alt={cc}
-          width={17}
-          height={12}
-          style={{ display: 'inline-block', verticalAlign: 'middle', borderRadius: 2 }}
-          src={icon}
-        />
-      ) : (
-        cc
-      )}
-      )
-    </span>
+    <Tooltip content={tip}>
+      <span className="ml-1.5 inline-flex items-center align-middle shrink-0">
+        {icon ? (
+          <img
+            alt={cc}
+            width={16}
+            height={11}
+            className="inline-block rounded-[2px] border border-white/10"
+            src={icon}
+          />
+        ) : (
+          <span className="font-mono text-[10.5px] text-[var(--text-tertiary)]">{cc}</span>
+        )}
+      </span>
+    </Tooltip>
   );
 });

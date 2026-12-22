@@ -426,16 +426,22 @@ export function EffectsCanvas() {
 
     const scheduleSurfaceRefresh = () => {
       if (paused || document.hidden || refreshTimer !== null) return;
-      refreshTimer = window.setTimeout(refreshSurfaces, 60);
+      refreshTimer = window.setTimeout(refreshSurfaces, 180);
     };
 
     if (!paused) {
       refreshSurfaces();
     }
 
+    let lastW = window.innerWidth;
+    let lastH = window.innerHeight;
     const resizeObserver = new ResizeObserver(() => {
       if (paused || document.hidden) return;
-      resizeCanvas();
+      if (window.innerWidth !== lastW || window.innerHeight !== lastH) {
+        lastW = window.innerWidth;
+        lastH = window.innerHeight;
+        resizeCanvas();
+      }
       scheduleSurfaceRefresh();
     });
     resizeObserver.observe(document.body);
@@ -446,7 +452,12 @@ export function EffectsCanvas() {
     });
     const rootEl = document.getElementById('root');
     if (rootEl) {
-      mutationObserver.observe(rootEl, { childList: true, subtree: true });
+      mutationObserver.observe(rootEl, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['hidden', 'class', 'style', 'aria-expanded'],
+      });
     }
 
     const onScroll = (e: Event) => {

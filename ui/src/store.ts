@@ -131,16 +131,26 @@ export interface ToastItem {
   kind: 'info' | 'ok' | 'error';
 }
 
+export type ZapretTabId = 'strategies' | 'fixes' | 'config';
+export type SettingsTabId = 'general' | 'engine' | 'history' | 'backup';
+export type ServicesTabId = 'catalog' | 'check' | 'watch';
+
 interface ZhubStore {
   state: AppState | null;
   loading: boolean;
   error: string | null;
   toast: ToastItem | null;
   activePage: PageId;
+  zapretTab: ZapretTabId;
+  settingsTab: SettingsTabId;
+  servicesTab: ServicesTabId;
   homeTab: 'zapret' | 'vpn' | 'combined' | 'off' | null;
   combinedChoice: string;
   selectHomeTab: (tab: 'zapret' | 'vpn' | 'combined' | 'off') => void;
   selectCombinedProfile: (id: string) => void;
+  setZapretTab: (tab: ZapretTabId) => void;
+  setSettingsTab: (tab: SettingsTabId) => void;
+  setServicesTab: (tab: ServicesTabId) => void;
   windowPaused: boolean;
   downloadProgress: DownloadProgress | null;
   lang: ResolvedLang;
@@ -243,7 +253,12 @@ function applyThemeToDom(state: AppState): void {
   if (dt.accent_fg) root.style.setProperty('--accent-fg', dt.accent_fg);
 }
 
-export const useZhubStore = create<ZhubStore>((set, get) => ({
+export const useZhubStore = create<ZhubStore>((set, get) => {
+  const initialPage = getPageFromHash() ?? loadInitialActivePage();
+  const initialZapretTab =
+    initialPage === 'games' ? 'fixes' : initialPage === 'zapret' ? 'config' : 'strategies';
+  const initialSettingsTab = initialPage === 'history' ? 'history' : 'general';
+  return {
   state: null,
   loading: true,
   error: null,
@@ -252,7 +267,21 @@ export const useZhubStore = create<ZhubStore>((set, get) => ({
   selectHomeTab: (homeTab) => set({ homeTab }),
   combinedChoice: '',
   selectCombinedProfile: (combinedChoice) => set({ combinedChoice }),
-  activePage: getPageFromHash() ?? loadInitialActivePage(),
+  activePage: initialPage,
+  zapretTab: initialZapretTab,
+  settingsTab: initialSettingsTab,
+  servicesTab: 'catalog',
+  setZapretTab: (tab) => {
+    const page: PageId = tab === 'fixes' ? 'games' : tab === 'config' ? 'zapret' : 'strategies';
+    set({ zapretTab: tab });
+    get().setPage(page);
+  },
+  setSettingsTab: (tab) => {
+    const page: PageId = tab === 'history' ? 'history' : 'settings';
+    set({ settingsTab: tab });
+    get().setPage(page);
+  },
+  setServicesTab: (tab) => set({ servicesTab: tab }),
   windowPaused: typeof document !== 'undefined' ? document.hidden : false,
   downloadProgress: null,
   lang: 'ru',
@@ -367,7 +396,19 @@ export const useZhubStore = create<ZhubStore>((set, get) => ({
   },
 
   setPage(page: PageId) {
-    if (page === get().activePage) return;
+    const tabPatch: Partial<Pick<ZhubStore, 'zapretTab' | 'settingsTab'>> = {};
+    if (page === 'strategies') tabPatch.zapretTab = 'strategies';
+    else if (page === 'games') tabPatch.zapretTab = 'fixes';
+    else if (page === 'zapret') tabPatch.zapretTab = 'config';
+    else if (page === 'history') tabPatch.settingsTab = 'history';
+    else if (page === 'settings' && get().activePage !== 'settings') {
+      if (get().settingsTab === 'history') tabPatch.settingsTab = 'general';
+    }
+
+    if (page === get().activePage) {
+      if (Object.keys(tabPatch).length > 0) set(tabPatch);
+      return;
+    }
     navCurrentIdx += 1;
     navMaxIdx = navCurrentIdx;
     if (typeof window !== 'undefined') {
@@ -378,7 +419,7 @@ export const useZhubStore = create<ZhubStore>((set, get) => ({
       }
     }
     saveActivePage(page);
-    set({ activePage: page });
+    set({ activePage: page, ...tabPatch });
   },
 
   syncPageFromHistory(page: PageId, idx?: number) {
@@ -387,8 +428,16 @@ export const useZhubStore = create<ZhubStore>((set, get) => ({
       if (idx > navMaxIdx) navMaxIdx = idx;
     }
     saveActivePage(page);
-    if (get().activePage !== page) {
-      set({ activePage: page });
+    const tabPatch: Partial<Pick<ZhubStore, 'zapretTab' | 'settingsTab'>> = {};
+    if (page === 'strategies') tabPatch.zapretTab = 'strategies';
+    else if (page === 'games') tabPatch.zapretTab = 'fixes';
+    else if (page === 'zapret') tabPatch.zapretTab = 'config';
+    else if (page === 'history') tabPatch.settingsTab = 'history';
+    else if (page === 'settings' && get().settingsTab === 'history') {
+      tabPatch.settingsTab = 'general';
+    }
+    if (get().activePage !== page || Object.keys(tabPatch).length > 0) {
+      set({ activePage: page, ...tabPatch });
     }
   },
 
@@ -895,4 +944,5 @@ export const useZhubStore = create<ZhubStore>((set, get) => ({
       get().showToast(t(get().lang, 'toast.errorPrefix', { msg }), 'error');
     }
   },
-}));
+};
+});

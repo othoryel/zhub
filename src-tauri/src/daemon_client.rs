@@ -140,6 +140,8 @@ mod platform_impl {
             | "install_official_zapret"
             | "install_singbox"
             | "update_flowseal_ipset"
+            | "check_strategy_updates"
+            | "sync_upstream_strategies"
             | "run_check"
             | "test_game_fixes"
             | "diagnose_network"

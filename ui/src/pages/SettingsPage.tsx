@@ -1,14 +1,17 @@
 import { showUpdate } from '../components/UpdateBubble';
-import { StartupOptions } from './HomePage';
+import { StartupOptions } from '../components/StartupOptions';
+import { HistoryPage } from './HistoryPage';
+import { Button, PageHeader, SectionCard, Switch, Tabs, type TabItem } from '../components/ui';
+import type { SettingsTabId } from '../store';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  ArrowUpRight,
   Check,
   CheckCircle2,
   Copy,
   Download,
-  ExternalLink,
   Eye,
   EyeOff,
   FileUp,
@@ -49,47 +52,6 @@ const PRESET_SWATCHES = [
   { hex: '#f43f5e', name: 'Crimson' },
   { hex: '#6366f1', name: 'Indigo' },
 ];
-
-function ToggleSwitch({
-  checked,
-  onChange,
-  ariaLabel,
-  disabled = false,
-}: {
-  checked: boolean;
-  onChange: (next: boolean) => void;
-  ariaLabel: string;
-  disabled?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={ariaLabel}
-      aria-disabled={disabled}
-      disabled={disabled}
-      onClick={() => {
-        if (!disabled) onChange(!checked);
-      }}
-      className={`relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full border transition-colors ${
-        disabled ? 'opacity-50 cursor-not-allowed' : ''
-      } ${
-        checked
-          ? 'border-[var(--accent)] bg-[var(--accent)]'
-          : 'border-[var(--border-strong)] bg-[var(--bg-input)]'
-      }`}
-    >
-      <span
-        className={`inline-block h-[16px] w-[16px] rounded-full transition-transform duration-150 ${
-          checked
-            ? 'translate-x-[18px] bg-[var(--accent-fg)]'
-            : 'translate-x-[2px] bg-[var(--text-secondary)]'
-        }`}
-      />
-    </button>
-  );
-}
 
 function SeverityIcon({ severity, ok }: { severity: string; ok: boolean }) {
   if (severity === 'error' || (!ok && severity !== 'warn' && severity !== 'info')) {
@@ -166,6 +128,10 @@ export function SettingsPage() {
   const checkUpdates = useZhubStore((s) => s.checkUpdates);
   const installOfficialZapret = useZhubStore((s) => s.installOfficialZapret);
   const reconnectDaemon = useZhubStore((s) => s.reconnectDaemon);
+  const recoverNetwork = useZhubStore((s) => s.recoverNetwork);
+  const settingsTab = useZhubStore((s) => s.settingsTab);
+  const setSettingsTab = useZhubStore((s) => s.setSettingsTab);
+  const [recoverConfirm, setRecoverConfirm] = useState(false);
 
   const [refreshingTheme, setRefreshingTheme] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
@@ -385,14 +351,47 @@ export function SettingsPage() {
     ? Math.max(0, Math.min(100, Math.round(downloadProgress.percent)))
     : 0;
 
-  return (
-    <div className="space-y-5">
-      {/* Header */}
-      <h1 className="text-[20px] font-medium tracking-[-0.015em] text-[var(--text-primary)] leading-tight">
-        {t(lang, 'settings.title')}
-      </h1>
+  const settingsTabs: TabItem<SettingsTabId>[] = [
+    { id: 'general', label: ru ? 'Основные' : 'General', icon: Palette },
+    { id: 'engine', label: ru ? 'Движок и сеть' : 'Engine & network', icon: Power },
+    { id: 'history', label: ru ? 'История' : 'History', icon: Activity },
+    { id: 'backup', label: ru ? 'Копии и обновления' : 'Backup & updates', icon: Lock },
+  ];
 
-      {/* 1. Appearance & Language */}
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        title={t(lang, 'settings.title')}
+        subtitle={
+          ru
+            ? 'Оформление, автозапуск, движок Zapret, журнал событий и резервные копии.'
+            : 'Appearance, startup, Zapret engine, event history, and encrypted backups.'
+        }
+      />
+
+      {state.updates.zhub_update_available ? (
+        <div className="surface-card px-4 py-3 flex flex-wrap items-center justify-between gap-3 border-[var(--accent)]/35 bg-[var(--accent-soft)]/40">
+          <div className="text-[13px] text-[var(--text-primary)]">
+            {ru
+              ? `Доступно обновление ZHub ${state.updates.zhub_latest ?? ''}`.trim()
+              : `ZHub update ${state.updates.zhub_latest ?? ''} is available`.trim()}
+          </div>
+          <Button variant="primary" size="sm" onClick={showUpdate}>
+            {ru ? 'Обновить ZHub' : 'Update ZHub'}
+          </Button>
+        </div>
+      ) : null}
+
+      <Tabs
+        items={settingsTabs}
+        value={settingsTab}
+        onChange={setSettingsTab}
+        ariaLabel={t(lang, 'settings.title')}
+        variant="underline"
+      />
+
+      {/* Tab: General — Appearance & Language */}
+      <div hidden={settingsTab !== 'general'} className="space-y-4">
       <section data-snow-surface="true" className="surface-card overflow-hidden">
         <div className="px-5 py-3.5 flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
           <Palette className="w-4 h-4 text-[var(--text-secondary)]" strokeWidth={1.6} />
@@ -495,7 +494,6 @@ export function SettingsPage() {
                     className="w-4 h-4 rounded-full border border-[var(--border-strong)] shrink-0"
                     style={{ backgroundColor: state.detected_theme.accent }}
                   />
-                  <span className="tag-mono">{state.detected_theme.source_label}</span>
                   <span className="font-mono text-[12px] text-[var(--text-tertiary)] tabular-nums">
                     {state.detected_theme.accent} · WCAG{' '}
                     {state.detected_theme.contrast_ratio.toFixed(1)}:1
@@ -643,14 +641,17 @@ export function SettingsPage() {
               {t(lang, 'settings.notificationsDesc')}
             </div>
           </div>
-          <ToggleSwitch
+          <Switch
             checked={state.notifications}
             onChange={(next) => void updateSettings({ notifications: next })}
             ariaLabel={t(lang, 'settings.notifications')}
           />
         </div>
       </section>
+      </div>
 
+      {/* Tab: Engine & Network — System, Autostart, Zapret Engine, Recovery */}
+      <div hidden={settingsTab !== 'engine'} className="space-y-4">
       {/* 2. System & Autostart */}
       <section data-snow-surface="true" className="surface-card overflow-hidden">
         <div className="px-5 py-3.5 flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
@@ -744,7 +745,7 @@ export function SettingsPage() {
               ) : null}
             </div>
           </div>
-          <ToggleSwitch
+          <Switch
             checked={state.autostart}
             onChange={(next) => void updateSettings({ autostart: next })}
             ariaLabel={t(lang, 'settings.autostart')}
@@ -758,7 +759,7 @@ export function SettingsPage() {
             <div className='text-[13.5px] font-medium text-[var(--text-primary)]'>{t(lang, 'settings.autoFixSites')}</div>
             <div className='text-[12px] text-[var(--text-tertiary)] mt-0.5'>{t(lang, 'settings.autoFixSitesDesc')}</div>
           </div>
-          <ToggleSwitch checked={state.auto_fix_sites ?? true} onChange={(next) => void updateSettings({ auto_fix_sites: next })} ariaLabel={t(lang, 'settings.autoFixSites')} />
+          <Switch checked={state.auto_fix_sites ?? true} onChange={(next) => void updateSettings({ auto_fix_sites: next })} ariaLabel={t(lang, 'settings.autoFixSites')} />
         </div>
 
         {/* Row 2: Start Minimized to Tray */}
@@ -775,7 +776,7 @@ export function SettingsPage() {
               {t(lang, 'settings.startMinimizedDesc')}
             </div>
           </div>
-          <ToggleSwitch
+          <Switch
             checked={state.start_minimized}
             disabled={!state.autostart}
             onChange={(next) => void updateSettings({ start_minimized: next })}
@@ -795,36 +796,17 @@ export function SettingsPage() {
                 : t(lang, 'settings.minimizeTaskbarDesc')}
             </div>
           </div>
-          <div
-            role="radiogroup"
-            aria-label={t(lang, 'settings.minimizeAction')}
-            className="inline-flex p-0.5 rounded-[9px] border border-[var(--border-subtle)] bg-[var(--bg-input)] gap-0.5 shrink-0"
-          >
-            {(
-              [
-                { value: true, label: t(lang, 'settings.minimizeTray') },
-                { value: false, label: t(lang, 'settings.minimizeTaskbar') },
-              ] as const
-            ).map((opt) => {
-              const selected = state.minimize_to_tray === opt.value;
-              return (
-                <button
-                  key={String(opt.value)}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  onClick={() => void updateSettings({ minimize_to_tray: opt.value })}
-                  className={`px-3 py-1 rounded-[7px] text-[12.5px] font-medium transition-colors whitespace-nowrap ${
-                    selected
-                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-[var(--specular-top)]'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
+          <Tabs
+            variant="segmented"
+            size="sm"
+            ariaLabel={t(lang, 'settings.minimizeAction')}
+            value={state.minimize_to_tray ? 'tray' : 'taskbar'}
+            onChange={(v) => void updateSettings({ minimize_to_tray: v === 'tray' })}
+            items={[
+              { id: 'taskbar', label: t(lang, 'settings.minimizeTaskbar') },
+              { id: 'tray', label: t(lang, 'settings.minimizeTray') },
+            ]}
+          />
         </div>
 
         {/* Row 4: Close Button Behavior (Tray Smart-Unload vs Full Quit) */}
@@ -1131,7 +1113,7 @@ export function SettingsPage() {
                   className="btn-ghost !min-h-[32px] !px-2.5 !text-[12.5px]"
                 >
                   <span className="sr-only">{t(lang, 'settings.openRelease')}</span>
-                  <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.6} />
+                  <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.6} />
                 </button>
               )}
             </div>
@@ -1265,7 +1247,7 @@ export function SettingsPage() {
 
       <VpnComponents />
 
-      {/* 3. Diagnostics */}
+      {/* Diagnostics */}
       <section data-snow-surface="true" className="surface-card overflow-hidden">
         <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
@@ -1338,6 +1320,53 @@ export function SettingsPage() {
         )}
       </section>
 
+      {/* Emergency Network Recovery (moved from HomePage) */}
+      <SectionCard
+        padding="sm"
+        title={ru ? 'Аварийное восстановление сети' : 'Emergency network recovery'}
+        subtitle={
+          ru
+            ? 'Если пропал интернет или застряли маршруты — полностью останавливает Zapret, VPN и очищает временные правила.'
+            : 'If internet access breaks or routes get stuck, stops Zapret and VPN and clears temporary routing rules.'
+        }
+        actions={
+          <Button
+            variant="danger"
+            size="sm"
+            onClick={() => {
+              if (!recoverConfirm) {
+                setRecoverConfirm(true);
+                return;
+              }
+              setRecoverConfirm(false);
+              void recoverNetwork();
+            }}
+          >
+            {recoverConfirm
+              ? ru
+                ? 'Точно остановить всё?'
+                : 'Really stop everything?'
+              : ru
+                ? 'Восстановить сеть'
+                : 'Recover network'}
+          </Button>
+        }
+      >
+        <p className="text-[12px] text-[var(--text-tertiary)] leading-relaxed">
+          {ru
+            ? 'Ваши сохранённые стратегии, профили VPN и правила приложений не удаляются.'
+            : 'Your saved strategies, VPN profiles, and app routing rules are preserved.'}
+        </p>
+      </SectionCard>
+      </div>
+
+      {/* Tab: History */}
+      <div hidden={settingsTab !== 'history'}>
+        <HistoryPage embedded />
+      </div>
+
+      {/* Tab: Backup & Updates */}
+      <div hidden={settingsTab !== 'backup'} className="space-y-4">
       <section data-snow-surface="true" className="surface-card overflow-hidden">
         <div className="flex items-center flex-wrap gap-3 px-5 py-4 border-b border-[var(--border-subtle)]">
           <div className="grid place-items-center w-9 h-9 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
@@ -1427,6 +1456,7 @@ export function SettingsPage() {
           )}
         </div>
       </section>
+      </div>
     </div>
   );
 }

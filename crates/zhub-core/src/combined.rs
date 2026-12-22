@@ -389,16 +389,32 @@ fn add_process_rules(
     cfg["route"]["find_process"] = json!(true);
 }
 
+fn is_empty_direct_outbound(cfg: &Value, tag: &str) -> bool {
+    cfg["outbounds"]
+        .as_array()
+        .and_then(|outbounds| outbounds.iter().find(|o| o["tag"] == tag))
+        .and_then(|o| o.as_object())
+        .is_some_and(|obj| {
+            obj.get("type").and_then(Value::as_str) == Some("direct")
+                && obj.keys().all(|k| k == "type" || k == "tag")
+        })
+}
+
 fn ensure_dns_server(cfg: &mut Value, tag: &str, detour: &str) {
+    let omit_detour = is_empty_direct_outbound(cfg, detour);
     let servers = cfg["dns"]["servers"]
         .as_array_mut()
         .expect("sing-box DNS template");
     if servers.iter().any(|s| s["tag"] == tag) {
         return;
     }
-    servers.push(json!({
-        "type": "udp", "tag": tag, "server": "1.1.1.1", "detour": detour
-    }));
+    let mut entry = json!({
+        "type": "udp", "tag": tag, "server": "1.1.1.1"
+    });
+    if !omit_detour {
+        entry["detour"] = json!(detour);
+    }
+    servers.push(entry);
 }
 
 /// Domain rules are appended after process rules, so an explicit process
@@ -496,11 +512,6 @@ pub(crate) async fn prepare(
         .unwrap()
         .push(json!({"type":"direct", "tag":"bypass"}));
     add_process_rules(&mut cfg, routes, output);
-    add_domain_rules(&mut cfg, domains, output, |r| match r {
-        "vpn" => "dns",
-        "direct" => "dns-direct",
-        _ => "dns-zapret",
-    });
 
     #[cfg(windows)]
     let scope = {
@@ -527,6 +538,13 @@ pub(crate) async fn prepare(
         cfg["outbounds"][0]["routing_mark"] = json!(crate::linux_fw::COMBINED_MARK);
         CaptureScope {}
     };
+    // Add domain DNS rules after platform-specific outbound setup so
+    // is_empty_direct_outbound inspects the finalized outbounds.
+    add_domain_rules(&mut cfg, domains, output, |r| match r {
+        "vpn" => "dns",
+        "direct" => "dns-direct",
+        _ => "dns-zapret",
+    });
     if profile.kind == "local-split" {
         // Routing-only TUN. There is no remote endpoint and no VPN DNS detour.
         cfg["outbounds"].as_array_mut().unwrap().remove(1);
@@ -608,6 +626,60 @@ mod tests {
             .unwrap()
             .iter()
             .any(|r| r["domain_suffix"][0] == "example.org" && r["server"] == "dns"));
+    }
+
+    #[tokio::test]
+    async fn combined_dns_never_detours_to_empty_direct_outbound() {
+        let domains = vec![
+            domain_rule("zapret.example", "zapret"),
+            domain_rule("direct.example", "direct"),
+            domain_rule("vpn.example", "vpn"),
+        ];
+        let (cfg, _guard) = prepare(&sample(), vec![], domains.clone(), "zapret")
+            .await
+            .unwrap();
+        let servers = cfg["dns"]["servers"].as_array().unwrap();
+        let dns_zapret = servers.iter().find(|s| s["tag"] == "dns-zapret").unwrap();
+        let dns_direct = servers.iter().find(|s| s["tag"] == "dns-direct").unwrap();
+        #[cfg(windows)]
+        {
+            assert!(dns_zapret.get("detour").is_none(), "{dns_zapret}");
+            assert_eq!(dns_direct["detour"], "bypass");
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(dns_zapret["detour"], "direct");
+            assert!(dns_direct.get("detour").is_none(), "{dns_direct}");
+        }
+
+        let vpn_cfg = vpn_only(
+            &sample(),
+            vec![],
+            vec![domain_rule("direct.example", "direct")],
+            "vpn",
+        )
+        .unwrap();
+        let vpn_dns_direct = vpn_cfg["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["tag"] == "dns-direct")
+            .unwrap();
+        assert!(vpn_dns_direct.get("detour").is_none(), "{vpn_dns_direct}");
+
+        if let Some(bin) = std::env::var_os("ZHUB_TEST_SING_BOX") {
+            for check_cfg in [cfg, vpn_cfg] {
+                let tmp = tempfile::tempdir().unwrap();
+                let path = tmp.path().join("dns-check.json");
+                std::fs::write(&path, check_cfg.to_string()).unwrap();
+                let status = std::process::Command::new(&bin)
+                    .args(["check", "-c"])
+                    .arg(&path)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "sing-box check failed for {check_cfg}");
+            }
+        }
     }
 
     #[tokio::test]

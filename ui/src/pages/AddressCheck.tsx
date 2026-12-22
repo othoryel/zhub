@@ -1,11 +1,6 @@
-import { IpFlag } from '../components/IpFlag';
-import { reportState } from '../utils/siteChecks';
-import { addSite, siteRoot, RelatedChecks, type DomainSaved } from './CustomDomains';
 import { useState } from 'react';
 import {
-  ArrowRight,
   Check,
-  ChevronDown,
   CircleAlert,
   CircleCheck,
   Eye,
@@ -17,10 +12,18 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { IpFlag } from '../components/IpFlag';
+import { Button, Disclosure } from '../components/ui';
 import { useZhubStore } from '../store';
-import type { CustomEndpointProbeResult, ServiceCatalogItem, SiteDoctorReport, WatchEntry } from '../types';
+import type {
+  CustomEndpointProbeResult,
+  ServiceCatalogItem,
+  SiteDoctorReport,
+  WatchEntry,
+} from '../types';
 import { parseTarget, stageText } from '../utils/networkView';
-import './NetworkTools.css';
+import { reportState } from '../utils/siteChecks';
+import { addSite, RelatedChecks, siteRoot, type DomainSaved } from './CustomDomains';
 
 export function watchEntryDomain(entry: WatchEntry, catalog: ServiceCatalogItem[]): string {
   const item = entry.catalog_id ? catalog.find((c) => c.id === entry.catalog_id) : undefined;
@@ -35,7 +38,7 @@ export function watchEntryDomain(entry: WatchEntry, catalog: ServiceCatalogItem[
 type Result = SiteDoctorReport | CustomEndpointProbeResult;
 
 function resultView(result: Result, ru: boolean) {
-  const ms = (value: number) => value + (ru ? ' мс' : ' ms');
+  const ms = (value: number) => `${value}${ru ? ' мс' : ' ms'}`;
   if ('verdict' in result) {
     const labels: Record<string, string> = ru
       ? {
@@ -74,11 +77,14 @@ function resultView(result: Result, ru: boolean) {
     value: ok === false ? (ru ? 'Ошибка' : 'Failed') : time != null ? ms(time) : 'OK',
   });
   const steps = [];
-  if (result.target_kind === 'domain') steps.push(step('DNS', !!result.resolved_ips.length, result.dns_ms));
+  if (result.target_kind === 'domain') {
+    steps.push(step('DNS', Boolean(result.resolved_ips.length), result.dns_ms));
+  }
   if (result.failure_stage !== 'dns') steps.push(step('TCP', result.tcp_ok, result.tcp_ms));
   if (result.tls_ok != null) steps.push(step('TLS', result.tls_ok, result.tls_ms));
-  if (result.http_status != null)
+  if (result.http_status != null) {
     steps.push({ name: 'HTTP', ok: result.http_status < 400, value: String(result.http_status) });
+  }
   if (result.udp_ok != null) steps.push(step('UDP', result.udp_ok, result.udp_ms));
   return {
     ok: result.ok,
@@ -120,7 +126,9 @@ export function AddressCheck({
   const current = result && resultView(result, ru);
   const site = result && 'verdict' in result ? result : null;
   const entries = state.watchlist ?? [];
-  const watched = entries.find((e) => siteRoot(watchEntryDomain(e, state.catalog)) === siteRoot(target?.host ?? ''));
+  const watched = entries.find(
+    (e) => siteRoot(watchEntryDomain(e, state.catalog)) === siteRoot(target?.host ?? ''),
+  );
   const editable = !watched?.excluded && !watched?.pinned_route;
   const canRepair = site && ['broken', 'degraded'].includes(site.verdict);
   const reset = (input: string) => {
@@ -166,7 +174,7 @@ export function AddressCheck({
     }
     setBusy(repair ? 'fix' : 'watch');
     try {
-      const entry = watched ?? await addSite(target.host, true, site);
+      const entry = watched ?? (await addSite(target.host, true, site));
       if (!entry) {
         setError(text('Не удалось добавить сайт.', 'Could not add this site.'));
         return;
@@ -185,84 +193,108 @@ export function AddressCheck({
   const redirect = current?.status != null && [301, 302, 303, 307, 308].includes(current.status);
   const host = current?.host;
   const watchText = watched ? text('В наблюдении', 'Watching') : text('Наблюдать', 'Watch');
+
   return (
-    <div className="net-pane">
+    <div className="p-4 space-y-3.5">
       <form
-        className="net-form"
+        className="flex flex-wrap items-center gap-2.5"
         onSubmit={(e) => {
           e.preventDefault();
           void check(value.trim());
         }}
       >
-        <div className="net-address">
-          <Globe size={17} />
+        <div className="flex items-center gap-2 flex-1 min-w-[220px] h-10 px-3 rounded-[var(--control-radius)] border border-[var(--border-subtle)] bg-[var(--bg-input)] focus-within:border-[var(--accent)] focus-within:shadow-[0_0_0_2px_var(--accent-soft)] transition-colors">
+          <Globe className="w-4 h-4 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.6} aria-hidden="true" />
           <input
             aria-label={text('Адрес для проверки', 'Address to check')}
             placeholder={text('Сайт, ссылка или IP с портом', 'Website, URL or IP with port')}
-            disabled={!!busy}
+            disabled={Boolean(busy)}
             value={value}
             onChange={(e) => reset(e.target.value)}
             autoComplete="off"
             spellCheck={false}
+            className="flex-1 min-w-0 bg-transparent border-0 outline-none text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
           />
-          {value && (
+          {value ? (
             <button
-              className="net-clear"
               type="button"
               aria-label={text('Очистить', 'Clear')}
               onClick={() => reset('')}
-              disabled={!!busy}
+              disabled={Boolean(busy)}
+              className="p-1 rounded-[5px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
             >
-              <X size={15} />
+              <X className="w-3.5 h-3.5" strokeWidth={1.7} aria-hidden="true" />
             </button>
-          )}
+          ) : null}
         </div>
-        <button className="btn-primary" type="submit" disabled={!value.trim() || !!busy}>
-          {busy === 'check' ? <Loader2 className="animate-spin" size={16} /> : <Search size={16} />}
-          {busy === 'check' ? text('Проверяем…', 'Checking…') : text('Проверить', 'Check')}
-        </button>
-        {target?.kind === 'site' && (
-          <button
-            type="button"
-            disabled={!!busy}
-            className="btn-secondary"
+        <Button type="submit" variant="primary" disabled={!value.trim() || Boolean(busy)}>
+          {busy === 'check' ? (
+            <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.7} aria-hidden="true" />
+          ) : (
+            <Search className="w-4 h-4" strokeWidth={1.7} aria-hidden="true" />
+          )}
+          <span>{busy === 'check' ? text('Проверяем…', 'Checking…') : text('Проверить', 'Check')}</span>
+        </Button>
+        {target?.kind === 'site' ? (
+          <Button
+            variant="secondary"
+            disabled={Boolean(busy)}
             onClick={() => void watch(false)}
           >
-            {watched ? <Check size={16} /> : <Eye size={16} />}
-            {watchText}
-          </button>
-        )}
+            {watched ? (
+              <Check className="w-4 h-4" strokeWidth={1.7} aria-hidden="true" />
+            ) : (
+              <Eye className="w-4 h-4" strokeWidth={1.7} aria-hidden="true" />
+            )}
+            <span>{watchText}</span>
+          </Button>
+        ) : null}
       </form>
-      {error && (
-        <div role="alert" style={{ color: 'var(--status-err)' }}>
+
+      {error ? (
+        <div role="alert" className="text-[12.5px] text-[var(--status-err)]">
           {error}
         </div>
-      )}
-      {!result && !busy && !error && (
-        <div className="net-examples">
-          {recent.length ? text('Недавние', 'Recent') : text('Примеры', 'Examples')}
+      ) : null}
+
+      {!result && !busy && !error ? (
+        <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--text-tertiary)]">
+          <span>{recent.length ? text('Недавние:', 'Recent:') : text('Примеры:', 'Examples:')}</span>
           {(recent.length ? recent : ['youtube.com', '1.1.1.1:443', '8.8.8.8:53']).map((addr) => (
-            <button key={addr} type="button" onClick={() => void check(addr)}>
+            <button
+              key={addr}
+              type="button"
+              onClick={() => void check(addr)}
+              className="px-2 py-0.5 rounded-[var(--tag-radius)] border border-[var(--border-subtle)] bg-[var(--bg-input)] font-mono text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--accent)] hover:border-[var(--border-strong)] transition-colors"
+            >
               {addr}
             </button>
           ))}
         </div>
-      )}
-      {current && result && (
-        <div className="net-result" aria-live="polite">
-          <div className="net-verdict">
+      ) : null}
+
+      {current && result ? (
+        <div className="pt-3.5 border-t border-[var(--border-subtle)] space-y-3" aria-live="polite">
+          <div className="flex flex-wrap items-center gap-3">
             <span
-              className="net-status-icon"
-              style={{ color: 'var(--status-' + tone + ')', background: 'var(--status-' + tone + '-soft)' }}
+              className="w-9 h-9 rounded-full grid place-items-center shrink-0"
+              style={{
+                color: `var(--status-${tone})`,
+                backgroundColor: `var(--status-${tone}-soft)`,
+              }}
             >
-              {current.ok && !partial ? <CircleCheck size={19} /> : <CircleAlert size={19} />}
+              {current.ok && !partial ? (
+                <CircleCheck className="w-[18px] h-[18px]" strokeWidth={1.7} aria-hidden="true" />
+              ) : (
+                <CircleAlert className="w-[18px] h-[18px]" strokeWidth={1.7} aria-hidden="true" />
+              )}
             </span>
-            <div className="net-result-copy">
-              <strong>
+            <div className="flex-1 min-w-0">
+              <strong className="block text-[14.5px] font-semibold text-[var(--text-primary)] leading-snug">
                 {partial ? text('Сайт доступен частично', 'Partial site access') : current.title}
               </strong>
-              <div>
-                {'target_kind' in result && (
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[12px] text-[var(--text-secondary)] font-mono tabular-nums">
+                {'target_kind' in result ? (
                   <span>
                     {(result.resolved_ips.length
                       ? result.resolved_ips
@@ -276,36 +308,38 @@ export function AddressCheck({
                       </span>
                     ))}
                   </span>
-                )}
-                {current.elapsed != null && (
+                ) : null}
+                {current.elapsed != null ? (
                   <span>
                     {current.elapsed} {ru ? 'мс' : 'ms'}
                   </span>
-                )}
-                {current.status != null && <span>HTTP {current.status}</span>}
-                {redirect && <span>{text('Перенаправление', 'Redirect')}</span>}
-                {!current.ok && ['dns', 'tcp', 'tls', 'http', 'udp'].includes(current.stage) && (
-                  <span>
+                ) : null}
+                {current.status != null ? <span>HTTP {current.status}</span> : null}
+                {redirect ? <span>{text('Перенаправление', 'Redirect')}</span> : null}
+                {!current.ok && ['dns', 'tcp', 'tls', 'http', 'udp'].includes(current.stage) ? (
+                  <span className="text-[var(--status-err)]">
                     {text('Сбой на этапе ', 'Failed at ')}
                     {current.stage.toUpperCase()}
                   </span>
-                )}
+                ) : null}
               </div>
             </div>
-            {canRepair && editable && state.mode !== 'off' && (
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={!!busy}
+            {canRepair && editable && state.mode !== 'off' ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={Boolean(busy)}
+                loading={busy === 'fix'}
                 onClick={() => void watch(true)}
               >
-                {busy === 'fix' ? <Loader2 className="animate-spin" size={15} /> : <Wrench size={15} />}
-                {text('Исправить', 'Fix')}
-              </button>
-            )}
+                <Wrench className="w-3.5 h-3.5" strokeWidth={1.6} aria-hidden="true" />
+                <span>{text('Исправить', 'Fix')}</span>
+              </Button>
+            ) : null}
           </div>
-          {canRepair && (
-            <p className="net-hint">
+
+          {canRepair ? (
+            <p className="text-[12.5px] text-[var(--text-tertiary)] leading-relaxed">
               {!editable
                 ? text(
                     'У сайта задан маршрут или отключена автоматика. Измените это в наблюдении.',
@@ -321,49 +355,71 @@ export function AddressCheck({
                       'Fixing adds the site to monitoring. ZHub tries Zapret first, then a VPN for this domain only.',
                     )}
             </p>
-          )}
-          {host && (site || ('target_kind' in result && result.target_kind === 'domain')) && (
-            state.custom_domains.some(d => siteRoot(d) === siteRoot(host))
-              ? <span className="net-hint">{text('В общем списке', 'In the service list')}</span>
-              : <button type="button" className="net-link" disabled={!!busy} onClick={async () => {
+          ) : null}
+
+          {host && (site || ('target_kind' in result && result.target_kind === 'domain')) ? (
+            state.custom_domains.some((d) => siteRoot(d) === siteRoot(host)) ? (
+              <span className="text-[12px] text-[var(--text-tertiary)] block">
+                {text('Уже в общем списке сервисов', 'Already in the service list')}
+              </span>
+            ) : (
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={Boolean(busy)}
+                onClick={async () => {
                   setBusy('watch');
                   try {
                     if (await addSite(host, false, site)) onSaved(siteRoot(host), site);
                     else setError(text('Не удалось сохранить сайт.', 'Could not save this site.'));
-                  } finally { setBusy(null); }
-                }}><Plus size={14}/>{text('Добавить в общий список', 'Add to service list')}<ArrowRight size={13}/></button>
-          )}
-          {site && <RelatedChecks report={site} ru={ru} />}
-          <details className="net-details">
-            <summary>
-              <ChevronDown size={14} />
-              {text('Подробности проверки', 'Check details')}
-            </summary>
-            <div className="net-steps">
+                  } finally {
+                    setBusy(null);
+                  }
+                }}
+              >
+                <Plus className="w-3.5 h-3.5" strokeWidth={1.7} aria-hidden="true" />
+                <span>{text('Добавить в общий список', 'Add to service list')}</span>
+              </Button>
+            )
+          ) : null}
+
+          {site ? <RelatedChecks report={site} ru={ru} /> : null}
+
+          <Disclosure variant="inline" title={text('Подробности проверки', 'Check details')}>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               {current.steps.map((step) => (
-                <div key={step.name}>
-                  <span
-                    className="net-dot"
-                    style={{
-                      background:
-                        step.ok == null
-                          ? 'var(--text-muted)'
-                          : step.ok
-                            ? 'var(--status-ok)'
-                            : 'var(--status-err)',
-                    }}
-                  />
-                  <span>{step.name}</span>
-                  <b>{step.value}</b>
+                <div
+                  key={step.name}
+                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-[var(--control-radius)] border border-[var(--border-subtle)] bg-[var(--bg-input)] text-[12px]"
+                >
+                  <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{
+                        backgroundColor:
+                          step.ok == null
+                            ? 'var(--text-muted)'
+                            : step.ok
+                              ? 'var(--status-ok)'
+                              : 'var(--status-err)',
+                      }}
+                    />
+                    <span>{step.name}</span>
+                  </span>
+                  <strong className="font-mono font-medium tabular-nums text-[var(--text-primary)]">
+                    {step.value}
+                  </strong>
                 </div>
               ))}
             </div>
-            {current.detail && !/^HTTP \d+( OK)?$/.test(current.detail) && (
-              <p className="net-hint">{current.detail}</p>
-            )}
-          </details>
+            {current.detail && !/^HTTP \d+( OK)?$/.test(current.detail) ? (
+              <p className="text-[12px] text-[var(--text-tertiary)] mt-2 break-words">
+                {current.detail}
+              </p>
+            ) : null}
+          </Disclosure>
         </div>
-      )}
+      ) : null}
     </div>
   );
 }

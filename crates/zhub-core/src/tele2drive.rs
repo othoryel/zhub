@@ -186,6 +186,93 @@ pub fn installed() -> bool {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Tele2DriveVersionInfo {
+    pub installed: bool,
+    pub current: Option<String>,
+    pub latest: Option<String>,
+    pub update: bool,
+}
+
+#[cfg(windows)]
+fn format_version_parts(parts: [u32; 4]) -> String {
+    if parts[3] == 0 {
+        format!("{}.{}.{}", parts[0], parts[1], parts[2])
+    } else {
+        format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3])
+    }
+}
+
+fn asset_version(name: &str) -> Option<String> {
+    let raw = name
+        .strip_prefix("TeleDrive-")?
+        .strip_suffix("-x86_64.AppImage")
+        .or_else(|| name.strip_prefix("TeleDrive-")?.strip_suffix(".exe"))?;
+    let trimmed = raw.trim().trim_start_matches('v');
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+pub async fn version_info(online: bool) -> Result<Tele2DriveVersionInfo, &'static str> {
+    #[cfg(windows)]
+    let (is_installed, current_parts, current) = tokio::task::spawn_blocking(|| {
+        let info = windows_install();
+        let parts = info.flatten();
+        (info.is_some(), parts, parts.map(format_version_parts))
+    })
+    .await
+    .map_err(|_| "storage")?;
+    #[cfg(not(windows))]
+    let (is_installed, current) = tokio::task::spawn_blocking(|| (installed(), None::<String>))
+        .await
+        .map_err(|_| "storage")?;
+
+    if !online {
+        return Ok(Tele2DriveVersionInfo {
+            installed: is_installed,
+            current,
+            latest: None,
+            update: false,
+        });
+    }
+
+    let asset = latest().await?;
+    let latest_ver = asset_version(&asset.name);
+
+    #[cfg(windows)]
+    let update = if !is_installed {
+        true
+    } else if let Some(cur) = current_parts {
+        let latest_parts = latest_ver.as_deref().and_then(version_parts);
+        latest_parts.is_some_and(|l| cur < l)
+    } else {
+        false
+    };
+    #[cfg(not(windows))]
+    let update = if !is_installed {
+        true
+    } else {
+        let expected = asset.hash().ok().map(str::to_owned);
+        tokio::task::spawn_blocking(move || match (destination(), expected) {
+            (Ok(target), Some(expected)) => {
+                std::fs::read_to_string(target.with_extension("sha256"))
+                    .ok()
+                    .as_deref()
+                    != Some(expected.as_str())
+            }
+            _ => false,
+        })
+        .await
+        .unwrap_or(false)
+    };
+
+    Ok(Tele2DriveVersionInfo {
+        installed: is_installed,
+        current,
+        latest: latest_ver,
+        update,
+    })
+}
+
 async fn download(asset: &Asset, path: &Path, progress: impl Fn(u8)) -> Result<(), &'static str> {
     let client = crate::updater::build_download_client().map_err(|_| "network")?;
     let mut res = client
@@ -525,6 +612,16 @@ mod tests {
             let mut r = release();
             r.assets[0].browser_download_url = "https://example.org".into();
             assert!(r.select(windows).is_err());
+        }
+        assert_eq!(asset_version("TeleDrive-1.8.1.exe").as_deref(), Some("1.8.1"));
+        assert_eq!(
+            asset_version("TeleDrive-1.8.1-x86_64.AppImage").as_deref(),
+            Some("1.8.1")
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(format_version_parts([1, 8, 1, 0]), "1.8.1");
+            assert_eq!(format_version_parts([1, 8, 1, 2]), "1.8.1.2");
         }
     }
     #[tokio::test]

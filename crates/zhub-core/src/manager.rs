@@ -1214,8 +1214,7 @@ impl AppManager {
         state.strategies = catalog::list_strategies(Some(&paths.custom_strategies_dir));
         state.game_fixes_catalog = game_fixes::builtin_game_fixes();
         state.available_fakes = game_fixes::list_available_fakes(&paths.fake_dir);
-        let exclude_existing =
-            platform::read_hostlist_file(&paths.lists_dir.join("zapret-hosts-user-exclude.txt"));
+        let exclude_existing = game_fixes::read_user_exclude_domains(&paths);
         if let Ok(loaded_cnt) = game_fixes::apply_game_settings_to_disk(
             &paths,
             &state.game_settings,
@@ -2051,7 +2050,7 @@ impl AppManager {
             let _ = self.mutate_and_persist(|st| st.zapret_install = install);
             return Err(ZhubError::NotFound(format!("Install {engine} before enabling Zapret")));
         }
-        let exclude = platform::read_hostlist_file(&self.paths.lists_dir.join("zapret-hosts-user-exclude.txt"));
+        let exclude = game_fixes::read_user_exclude_domains(&self.paths);
         game_fixes::apply_game_settings_to_disk(&self.paths, &state.game_settings, &state.custom_domains, &exclude)?;
         if engine == "zapret2" {
             zapret_config::compile_zapret2_args_with_options(
@@ -2752,10 +2751,16 @@ impl AppManager {
         })?;
 
         if let Some(domains) = custom_domains_updated {
-            let exclude_domains = platform::read_hostlist_file(
-                &self.paths.lists_dir.join("zapret-hosts-user-exclude.txt"),
-            );
-            let _ = platform::write_hostlists(&self.paths, &domains, &exclude_domains);
+            let game_settings = self.state.read().expect("state lock").game_settings.clone();
+            let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
+            if let Err(err) = game_fixes::apply_game_settings_to_disk(
+                &self.paths,
+                &game_settings,
+                &domains,
+                &exclude_domains,
+            ) {
+                tracing::warn!("failed to sync custom domains to disk: {err}");
+            }
         }
 
         if schedule_touched {
@@ -5136,8 +5141,7 @@ impl AppManager {
         } else {
             platform::read_hostlist_file(&self.paths.lists_dir.join("zapret-hosts-user.txt"))
         };
-        let exclude_domains =
-            platform::read_hostlist_file(&self.paths.lists_dir.join("zapret-hosts-user-exclude.txt"));
+        let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
 
         if zapret_config::is_zapret2_text(&raw) {
             let win_args = zapret_config::compile_zapret2_args_with_options(
@@ -5209,8 +5213,15 @@ impl AppManager {
         zapret_config::validate_config(&req.config)?;
         let _op = self.op_lock.lock().await;
 
+        let game_settings = self.state.read().expect("state lock").game_settings.clone();
         let rendered = render_strategy_config(&req.config, &self.paths)?;
-        platform::write_hostlists(&self.paths, &req.custom_domains, &req.exclude_domains)?;
+        game_fixes::write_user_exclude_domains(&self.paths, &req.exclude_domains)?;
+        game_fixes::apply_game_settings_to_disk(
+            &self.paths,
+            &game_settings,
+            &req.custom_domains,
+            &req.exclude_domains,
+        )?;
         platform::atomic_write_bytes(&self.current_config_path(), rendered.as_bytes(), false)?;
 
         let should_restart = req.apply_now && self.state.read().expect("state lock").zapret_active;
@@ -5632,9 +5643,7 @@ impl AppManager {
             next_settings.custom_game_exclude_ips = dedup_strings(normalized);
         }
 
-        let exclude_domains = platform::read_hostlist_file(
-            &self.paths.lists_dir.join("zapret-hosts-user-exclude.txt"),
-        );
+        let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
         let loaded_cnt = game_fixes::apply_game_settings_to_disk(
             &self.paths,
             &next_settings,
@@ -5745,9 +5754,7 @@ impl AppManager {
             next_settings.enabled_fixes.retain(|id| id != &fix.id);
         }
 
-        let exclude_domains = platform::read_hostlist_file(
-            &self.paths.lists_dir.join("zapret-hosts-user-exclude.txt"),
-        );
+        let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
         let loaded_cnt = game_fixes::apply_game_settings_to_disk(
             &self.paths,
             &next_settings,
@@ -5800,9 +5807,7 @@ impl AppManager {
         next_settings.ipset_mode = "loaded".to_string();
         next_settings.ipset_updated_at = Some(now_unix_secs());
 
-        let exclude_domains = platform::read_hostlist_file(
-            &self.paths.lists_dir.join("zapret-hosts-user-exclude.txt"),
-        );
+        let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
         let loaded_cnt = game_fixes::apply_game_settings_to_disk(
             &self.paths,
             &next_settings,
@@ -5824,6 +5829,37 @@ impl AppManager {
 
         self.restart_zapret_if_active().await?;
         Ok(updated)
+    }
+
+    pub async fn check_strategy_updates(&self) -> StrategyUpdateReport {
+        updater::check_strategy_updates(&self.paths).await
+    }
+
+    pub async fn sync_upstream_strategies(
+        &self,
+        filenames: Vec<String>,
+    ) -> ZhubResult<StrategySyncOutcome> {
+        let _op = self.op_lock.lock().await;
+        let (added, updated, skipped) =
+            updater::sync_upstream_strategies(&self.paths, &filenames).await?;
+        let refreshed = catalog::list_strategies(Some(&self.paths.custom_strategies_dir));
+        let state = self.mutate_and_persist(|st| {
+            st.strategies = refreshed;
+            if added > 0 || updated > 0 {
+                push_history(
+                    st,
+                    "strategy",
+                    format!("Synced upstream strategies (added: {added}, updated: {updated})"),
+                    true,
+                );
+            }
+        })?;
+        Ok(StrategySyncOutcome {
+            added,
+            updated,
+            skipped,
+            state,
+        })
     }
 
     pub async fn test_game_fixes(&self) -> ZhubResult<GameTestReport> {
@@ -5937,9 +5973,7 @@ impl AppManager {
             next_settings.custom_game_exclude_ips.push(cidr.clone());
         }
 
-        let exclude_domains = platform::read_hostlist_file(
-            &self.paths.lists_dir.join("zapret-hosts-user-exclude.txt"),
-        );
+        let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
         let loaded_cnt = game_fixes::apply_game_settings_to_disk(
             &self.paths,
             &next_settings,
@@ -5996,9 +6030,7 @@ impl AppManager {
             entry != &trimmed && normalized_alt.as_deref() != Some(entry.as_str())
         });
 
-        let exclude_domains = platform::read_hostlist_file(
-            &self.paths.lists_dir.join("zapret-hosts-user-exclude.txt"),
-        );
+        let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
         let loaded_cnt = game_fixes::apply_game_settings_to_disk(
             &self.paths,
             &next_settings,
@@ -6119,9 +6151,7 @@ impl AppManager {
             _ => unreachable!(),
         }
 
-        let exclude_domains = platform::read_hostlist_file(
-            &self.paths.lists_dir.join("zapret-hosts-user-exclude.txt"),
-        );
+        let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
         let loaded_cnt = game_fixes::apply_game_settings_to_disk(
             &self.paths,
             &next_settings,

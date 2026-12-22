@@ -210,7 +210,7 @@ function createDefaultZapretConfig(): ZapretConfig {
 function createInitialMockState(): AppState {
   const ts = nowSec();
   return {
-    version: '1.1.3',
+    version: '1.2.0',
     platform: MOCK_IS_LINUX ? 'linux' : 'windows',
     distro: MOCK_IS_LINUX ? 'arch' : null,
     distro_pretty: MOCK_IS_LINUX ? 'Arch Linux' : null,
@@ -506,8 +506,8 @@ function createInitialMockState(): AppState {
       lua_ready: true,
     },
     updates: {
-      zhub_current: '1.1.3',
-      zhub_latest: '1.1.3',
+      zhub_current: '1.2.0',
+      zhub_latest: '1.2.0',
       zhub_update_available: false,
       zhub_release_url: 'https://github.com/othoryel/zhub/releases',
       zhub_release_notes: '',
@@ -972,6 +972,27 @@ function normalizeMockGameCidr(raw: string): string {
 export const api = {
   async tele2driveInstalled(): Promise<boolean> {
     return isTauri() ? invoke<boolean>('tele2drive_installed') : false;
+  },
+
+  async tele2driveVersionInfo(online: boolean): Promise<{
+    installed: boolean;
+    current: string | null;
+    latest: string | null;
+    update: boolean;
+  }> {
+    if (isTauri()) {
+      return invoke('tele2drive_version_info', { online });
+    }
+    return { installed: true, current: '1.8.0', latest: online ? '1.8.1' : null, update: online };
+  },
+
+  async resolveHostIp(host: string): Promise<string | null> {
+    if (!isTauri()) return null;
+    try {
+      return await invoke<string | null>('resolve_host_ip', { host });
+    } catch {
+      return null;
+    }
   },
 
   async installTele2drive(onProgress: (percent: number) => void): Promise<boolean> {
@@ -1475,10 +1496,10 @@ export const api = {
     if (isTauri()) return invoke<AppState>('check_updates');
     mockState.updates = {
       ...mockState.updates,
-      zhub_current: '1.1.3',
-      zhub_latest: '1.1.3',
+      zhub_current: '1.2.0',
+      zhub_latest: '1.2.0',
       zhub_update_available: false,
-      zhub_release_url: 'https://github.com/othoryel/zhub/releases/tag/v1.1.3',
+      zhub_release_url: 'https://github.com/othoryel/zhub/releases/tag/v1.2.0',
       zhub_release_notes: 'Improved DPI diagnostics, faster strategy scanner, UI polish.',
       zapret_installed: mockState.zapret_install.v1_version,
       zapret_latest: 'v72.14',
@@ -2373,6 +2394,45 @@ export const api = {
     });
   },
 
+  async checkStrategyUpdates(): Promise<import('./types').StrategyUpdateReport> {
+    if (isTauri()) {
+      return invoke<import('./types').StrategyUpdateReport>('check_strategy_updates');
+    }
+    await sleep(450);
+    return {
+      checked_at: nowSec(),
+      flowseal_tag: '2.0.0',
+      zapret2_installed: 'v1.0.9',
+      zapret2_latest: 'v1.0.9',
+      zapret2_update_available: false,
+      zapret1_installed: 'v72.13',
+      zapret1_latest: 'v72.13',
+      zapret1_update_available: false,
+      remote_count: 24,
+      up_to_date_count: 24,
+      new_presets: [],
+      updated_presets: [],
+      error: '',
+    };
+  },
+
+  async syncUpstreamStrategies(
+    filenames: string[],
+  ): Promise<import('./types').StrategySyncOutcome> {
+    if (isTauri()) {
+      return invoke<import('./types').StrategySyncOutcome>('sync_upstream_strategies', {
+        filenames,
+      });
+    }
+    await sleep(350);
+    const state = bumpAndEmit({
+      name: 'strategy',
+      detail: `Synced upstream strategies (${filenames.length})`,
+      ok: true,
+    });
+    return { added: filenames.length, updated: 0, skipped: 0, state };
+  },
+
   async testGameFixes(): Promise<GameTestReport> {
     if (isTauri()) return invoke<GameTestReport>('test_game_fixes');
     await sleep(450);
@@ -2548,6 +2608,12 @@ export const api = {
       local_listening: tg.running,
       tested_at: nowSec(),
     };
+  },
+
+  async phoneProxyRule(allow: boolean): Promise<void> {
+    if (isTauri()) {
+      await invoke<void>('phone_proxy_rule', { allow });
+    }
   },
 };
 

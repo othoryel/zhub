@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { AlertTriangle, Check, Copy, Download, Loader2, RefreshCw } from 'lucide-react';
 import { t } from '../i18n';
 import { useZhubStore } from '../store';
+import { Button } from './ui';
 
 interface DownloadProgressBarProps {
   label: string;
@@ -153,11 +154,11 @@ export function ZapretBanner() {
                 </p>
                 <div className="flex flex-wrap items-center gap-2 pt-0.5">
                   <code className="tag-mono select-all">{DAEMON_ENABLE_CMD}</code>
-                  <button
-                    type="button"
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     onClick={handleCopyCmd}
-                    className="btn-ghost !min-h-[26px] !px-2 !text-[11.5px]"
-                    title={t(lang, copiedCmd ? 'common.copied' : 'common.copy')}
+                    tooltip={t(lang, copiedCmd ? 'common.copied' : 'common.copy')}
                   >
                     {copiedCmd ? (
                       <Check className="w-3.5 h-3.5 text-[var(--status-ok)]" strokeWidth={1.8} />
@@ -165,7 +166,7 @@ export function ZapretBanner() {
                       <Copy className="w-3.5 h-3.5" strokeWidth={1.6} />
                     )}
                     <span>{t(lang, copiedCmd ? 'common.copied' : 'common.copy')}</span>
-                  </button>
+                  </Button>
                 </div>
                 <p className="text-[11.5px] text-[var(--text-tertiary)]">
                   {t(lang, 'banner.daemonCmdHint')}

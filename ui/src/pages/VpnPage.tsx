@@ -19,11 +19,12 @@ import {
   X,
 } from 'lucide-react';
 import { trafficInfo } from '../utils/networkView';
-import './NetworkTools.css';
 import { Hint } from '../components/Hint';
 import { acceptsCombined, missingComponent } from '../utils/routing';
+import { Button, PageHeader, StatusBadge, Tooltip } from '../components/ui';
 import { VpnComponents } from '../components/VpnComponents';
 import { api } from '../api';
+import { formatBytes } from '../utils/format';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import type { AppState } from '../types';
 import { t, type ResolvedLang } from '../i18n';
@@ -108,12 +109,6 @@ function formatProtocolBadge(kind: string): string {
     default:
       return k ? k.toUpperCase() : 'VPN';
   }
-}
-
-function formatBytes(bytes: number, ru: boolean): string {
-  const scale = Math.max(0, Math.min(4, Math.floor(Math.log(Math.max(1, bytes)) / Math.log(1024))));
-  const units = ru ? ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'] : ['B', 'KB', 'MB', 'GB', 'TB'];
-  return (bytes / (1024 ** scale)).toLocaleString(ru ? 'ru-RU' : 'en-US', {maximumFractionDigits: 1}) + ' ' + units[scale];
 }
 
 function subDate(ts: number, ru: boolean, time = false): string {
@@ -516,16 +511,23 @@ export function VpnPage() {
 
   return (
     <div className="space-y-5">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-[20px] font-medium tracking-[-0.015em] text-[var(--text-primary)] leading-tight">
-          {t(lang, 'vpn.title')}
-        </h1>
-
-        <button type="button" className="btn-secondary" aria-expanded={componentsOpen} onClick={()=>setComponentsOpen(!componentsOpen)}>
-          {lang==='ru'?'Компоненты VPN':'VPN components'}
-        </button>
-      </div>
+      <PageHeader
+        title={t(lang, 'vpn.title')}
+        subtitle={
+          lang === 'ru'
+            ? 'Подписки, отдельные серверы и компоненты подключения (sing-box, OpenVPN, AmneziaWG).'
+            : 'Subscriptions, individual servers, and VPN components (sing-box, OpenVPN, AmneziaWG).'
+        }
+        actions={
+          <Button
+            variant="secondary"
+            aria-expanded={componentsOpen}
+            onClick={() => setComponentsOpen(!componentsOpen)}
+          >
+            {lang === 'ru' ? 'Компоненты VPN' : 'VPN components'}
+          </Button>
+        }
+      />
       {Array.from(new Set(state.profiles.map(p => missingComponent(p.kind, state.capabilities))))
         .filter(Boolean).map(name => (
           <div key={name} role="status" className="surface-card flex items-center justify-between gap-3 bg-[var(--status-warn-soft)] px-4 py-3 text-[var(--status-warn)]">
@@ -779,47 +781,123 @@ export function VpnPage() {
               <section
                 key={group.key}
                 data-snow-surface="true"
-                className="surface-card overflow-hidden vpn-group"
+                className="surface-card overflow-hidden"
               >
-                <div className="vpn-heading">
-                  <button type="button" className="vpn-summary" aria-expanded={!isCollapsed}
-                    onClick={() => toggleGroup(group.key)}>
-                    <ChevronDown size={16} className={isCollapsed ? '-rotate-90' : ''} />
-                    <span className="vpn-identity">
-                      <span className="vpn-title">
-                        {hasConnected && <span className="net-dot" style={{background:'var(--status-ok)'}} />}
-                        <strong title={group.title}>{group.title}</strong>
-                      </span>
-                      <span className="vpn-meta">
-                        <span className="vpn-count">{serverCount(group.profiles.length, ru)}</span>
-                        {group.sourceHost && <span className="vpn-source" title={group.sourceHost}>{group.sourceHost}</span>}
-                      </span>
-                    </span>
-                    {group.isSubscription && <span className="vpn-calendar">
-                      {expiry && <span style={{color: expired ? 'var(--status-err)' : 'var(--text-secondary)'}}>
-                        <CalendarDays size={13} />{expired ? (ru ? 'Истекла ' : 'Expired ') : (ru ? 'До ' : 'Until ')}{subDate(expiry, ru)}
-                      </span>}
-                      {subMeta?.last_error ? (
-                        <span style={{color:'var(--status-err)'}} title={subMeta.last_error}><AlertTriangle size={13} />
-                          {ru ? 'Сбой обновления' : 'Refresh failed'}
-                        </span>
-                      ) : refresh && <span title={new Date(refresh * 1000).toLocaleString(ru ? 'ru-RU' : 'en-US')}>
-                        <Clock3 size={13} />{ru ? 'Обновление ' : 'Refresh '}{subDate(refresh, ru, true)}
-                      </span>}
-                    </span>}
-                    {traffic && <span className="vpn-quota" title={serverCount(group.profiles.length, ru) + ' · ' + (ru ? 'Лимит ' : 'Limit ') + formatBytes(subMeta!.total!, ru)}>
-                      <span>{ru ? 'Осталось ' : ''}<b>{formatBytes(traffic.remaining, ru)}</b>{ru ? '' : ' left'}</span>
-                      <span className="vpn-bar"><span style={{width: traffic.percent + '%', background: traffic.percent <= 10 ? 'var(--status-warn)' : 'var(--accent)'}} /></span>
-                    </span>}
+                <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:bg-[var(--bg-hover)] transition-colors">
+                  <button
+                    type="button"
+                    className="flex-1 min-w-[200px] flex flex-wrap items-center justify-between gap-3 text-left focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)] rounded-[6px]"
+                    aria-expanded={!isCollapsed}
+                    onClick={() => toggleGroup(group.key)}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {hasConnected ? (
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: 'var(--status-ok)' }}
+                            aria-hidden="true"
+                          />
+                        ) : null}
+                        <strong className="text-[14px] font-medium text-[var(--text-primary)] truncate">
+                          {group.title}
+                        </strong>
+                        <StatusBadge tone="muted" label={serverCount(group.profiles.length, ru)} />
+                      </div>
+                      {group.sourceHost ? (
+                        <div className="text-[12px] text-[var(--text-tertiary)] truncate mt-0.5">
+                          {group.sourceHost}
+                        </div>
+                      ) : null}
+                    </div>
+
+                    {group.isSubscription ? (
+                      <div className="flex flex-col gap-0.5 text-[12px] text-[var(--text-tertiary)] shrink-0">
+                        {expiry ? (
+                          <span
+                            className="inline-flex items-center gap-1.5"
+                            style={{
+                              color: expired ? 'var(--status-err)' : 'var(--text-secondary)',
+                            }}
+                          >
+                            <CalendarDays size={13} aria-hidden="true" />
+                            <span>
+                              {expired
+                                ? ru
+                                  ? 'Истекла '
+                                  : 'Expired '
+                                : ru
+                                  ? 'До '
+                                  : 'Until '}
+                              {subDate(expiry, ru)}
+                            </span>
+                          </span>
+                        ) : null}
+                        {subMeta?.last_error ? (
+                          <Tooltip content={subMeta.last_error}>
+                            <span className="inline-flex items-center gap-1.5 text-[var(--status-err)]">
+                              <AlertTriangle size={13} aria-hidden="true" />
+                              <span>{ru ? 'Сбой обновления' : 'Refresh failed'}</span>
+                            </span>
+                          </Tooltip>
+                        ) : refresh ? (
+                          <span className="inline-flex items-center gap-1.5">
+                            <Clock3 size={13} aria-hidden="true" />
+                            <span>
+                              {ru ? 'Обновление ' : 'Refresh '}
+                              {subDate(refresh, ru, true)}
+                            </span>
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {traffic ? (
+                      <Tooltip
+                        content={`${serverCount(group.profiles.length, ru)} · ${
+                          ru ? 'Лимит ' : 'Limit '
+                        }${formatBytes(subMeta!.total!, ru)}`}
+                      >
+                        <div className="min-w-[116px] space-y-1 text-[12px] text-[var(--text-secondary)] shrink-0">
+                          <div>
+                            {ru ? 'Осталось ' : ''}
+                            <b className="font-medium text-[var(--text-primary)] tabular-nums">
+                              {formatBytes(traffic.remaining, ru)}
+                            </b>
+                            {ru ? '' : ' left'}
+                          </div>
+                          <div className="h-1 w-full rounded-full bg-[var(--border-strong)] overflow-hidden">
+                            <div
+                              className="h-full rounded-full"
+                              style={{
+                                width: `${traffic.percent}%`,
+                                backgroundColor:
+                                  traffic.percent <= 10 ? 'var(--status-warn)' : 'var(--accent)',
+                              }}
+                            />
+                          </div>
+                        </div>
+                      </Tooltip>
+                    ) : null}
+
+                    <ChevronDown
+                      size={16}
+                      className={`shrink-0 text-[var(--text-tertiary)] transition-transform duration-[160ms] ease-[var(--ease-out)] ${
+                        isCollapsed ? '' : 'rotate-180'
+                      }`}
+                      aria-hidden="true"
+                    />
                   </button>
-                  <div className="vpn-actions">
+
+                  <div className="flex items-center gap-1.5 shrink-0">
                     {group.isSubscription && group.subscriptionId && (
+                      <Tooltip content={copy.refreshSub}>
                       <button
                         type="button"
                         disabled={Boolean(refreshingSubId)}
                         onClick={() => void handleRefreshSubscription(group.subscriptionId!)}
                         className="btn-secondary !min-h-[28px] !px-2.5 !text-[12px]"
-                        title={copy.refreshSub} aria-label={copy.refreshSub}
+                        aria-label={copy.refreshSub}
                       >
                         <RefreshCw
                           className={`w-3.5 h-3.5 text-[var(--text-secondary)] ${
@@ -829,14 +907,16 @@ export function VpnPage() {
                         />
                         <span>{copy.refreshSub}</span>
                       </button>
+                      </Tooltip>
                     )}
 
+                    <Tooltip content={copy.pingGroup}>
                     <button
                       type="button"
                       disabled={Boolean(pingingGroupKey)}
                       onClick={() => void handlePingGroup(group)}
                       className="btn-secondary !min-h-[28px] !px-2.5 !text-[12px]"
-                      title={copy.pingGroup} aria-label={copy.pingGroup}
+                      aria-label={copy.pingGroup}
                     >
                       {isPingingGroup ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.6} />
@@ -848,13 +928,14 @@ export function VpnPage() {
                       )}
                       <span>{copy.pingGroup}</span>
                     </button>
+                    </Tooltip>
 
+                    <Tooltip content={isConfirmingDelete ? copy.confirmDelete : copy.deleteGroup}>
                     <button
                       type="button"
                       disabled={isDeletingGroup}
                       onClick={() => void handleDeleteGroupClick(group.key)}
                       aria-label={copy.deleteGroup}
-                      title={isConfirmingDelete ? copy.confirmDelete : copy.deleteGroup}
                       className={
                         isConfirmingDelete
                           ? 'inline-flex items-center gap-1 min-h-[28px] px-2.5 rounded-[8px] text-[12px] font-medium bg-[var(--status-err-soft)] text-[var(--status-err)] transition-colors'
@@ -868,6 +949,7 @@ export function VpnPage() {
                       )}
                       {isConfirmingDelete && <span>{copy.confirmDelete}</span>}
                     </button>
+                    </Tooltip>
                   </div>
                 </div>
 
@@ -922,6 +1004,7 @@ export function VpnPage() {
                           </div>
 
                           <div className="flex items-center gap-2 shrink-0">
+                            <Tooltip content={prof.ping?.error || ''}>
                             <span
                               className={`font-mono text-[12px] tabular-nums w-[64px] text-right shrink-0 ${
                                 prof.ping
@@ -932,7 +1015,6 @@ export function VpnPage() {
                                     : 'text-[var(--status-err)]'
                                   : 'text-[var(--text-muted)]'
                               }`}
-                              title={prof.ping?.error || undefined}
                             >
                               {prof.ping
                                 ? prof.ping.ok && prof.ping.ms !== null
@@ -940,6 +1022,7 @@ export function VpnPage() {
                                   : t(lang, 'common.error')
                                 : '—'}
                             </span>
+                            </Tooltip>
 
                             <button
                               type="button"
@@ -958,10 +1041,10 @@ export function VpnPage() {
                               <span>{t(lang, 'vpn.ping')}</span>
                             </button>
 
+                            <Tooltip content={unsupported ? t(lang, 'combined.profileHelp') : missing ?? ''}>
                             <button
                               type="button"
                               disabled={Boolean(connectingId) || (!isConnected && (unsupported || !!missing))}
-                              title={unsupported ? t(lang, 'combined.profileHelp') : missing ?? undefined}
                               onClick={() => void handleToggleConnect(prof.id, isConnected)}
                               className={
                                 isConnected
@@ -978,6 +1061,7 @@ export function VpnPage() {
                                 {isConnected ? copy.disconnect : t(lang, 'vpn.connect')}
                               </span>
                             </button>
+                            </Tooltip>
 
                             <button
                               type="button"

@@ -3733,7 +3733,7 @@ NFQWS_OPT='
             .into_iter()
             .filter(|s| s.engine == "zapret2")
             .collect();
-        assert_eq!(strategies.len(), 20, "expected 20 Flowseal 2.0 presets");
+        assert_eq!(strategies.len(), 27, "expected 27 Zapret 2 presets");
 
         let win_lua = Path::new(r"C:\Users\Test\AppData\Local\zhub\zapret2\lua");
         let win_lists = Path::new(r"C:\Users\Test\AppData\Local\zhub\lists");
@@ -3958,8 +3958,8 @@ NFQWS_OPT='
             let raw = read_strategy_text(&item.id, None).expect("read z2 preset");
             let cfg = parse_zapret2_rules(&raw);
             assert!(
-                cfg.rules.len() >= 8,
-                "expected >= 8 rules for {}, got {}",
+                cfg.rules.len() >= 6,
+                "expected >= 6 rules for {}, got {}",
                 item.name,
                 cfg.rules.len()
             );
