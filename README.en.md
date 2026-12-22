@@ -6,7 +6,7 @@ ZapretHub (ZHub) runs Zapret 2 and a VPN on Windows and Arch Linux. Choose a rou
 
 [Download for Windows and Linux](https://github.com/othoryel/zhub/releases/latest)
 
-**Updates since 1.1.** ZHub checks stable releases on startup and every six hours, downloads the package and verifies its SHA-256 against GitHub. Select Install in the notification or Update ZHub in Settings. Installation may interrupt connections. Windows uses Setup even from Portable. Linux requires a system installation in /usr/local/bin and pkexec. From 1.1.2, the Linux updater restarts the interface on success. Restart manually when upgrading from earlier builds. Upgrade from the original 1.1 build or earlier manually once.
+**Updates since 1.1.** ZHub checks stable releases on startup and every two minutes (less often after network errors), downloads the package and verifies its SHA-256 against GitHub. Select Install in the notification or Update ZHub in Settings. Installation may interrupt connections. Windows uses Setup even from Portable. Linux requires a system installation in /usr/local/bin and pkexec. From 1.1.2, the Linux updater restarts the interface on success. Restart manually when upgrading from earlier builds. Upgrade from the original 1.1 build or earlier manually once.
 
 ![ZHub routes Firefox through the VPN, Discord through Zapret and Steam directly.](docs/zhub-banner.en.svg)
 

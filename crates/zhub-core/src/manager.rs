@@ -1193,6 +1193,9 @@ impl AppManager {
 
         // Populate live fields
         state.version = ZHUB_VERSION.to_string();
+        state.updates.zhub_current = ZHUB_VERSION.to_string();
+        state.updates.zhub_update_available = state.updates.zhub_latest.as_deref()
+            .is_some_and(|tag| updater::is_newer_version(ZHUB_VERSION, tag));
         state.platform = if cfg!(windows) {
             "windows".to_string()
         } else {
@@ -1544,19 +1547,39 @@ impl AppManager {
             }
         });
 
-        // Non-blocking startup update check after 2s delay.
-        let mgr_updates = Arc::clone(self);
+        // A single task owns both timers, so a full check and a lightweight
+        // release poll never run concurrently or catch up in bursts after sleep.
+        let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let weak = Arc::downgrade(&mgr_updates);
-            drop(mgr_updates);
+            let mut full_due = Instant::now();
+            let mut failures = 0u32;
             loop {
                 let Some(manager) = weak.upgrade() else { break };
-                if let Err(err) = manager.check_updates().await {
-                    tracing::debug!("scheduled check_updates failed: {err}");
+                let mut delay = updater::RELEASE_POLL;
+                if Instant::now() >= full_due {
+                    if let Err(err) = manager.check_updates().await {
+                        tracing::debug!("scheduled check_updates failed: {err}");
+                    }
+                    full_due = Instant::now() + Duration::from_secs(6 * 3600);
+                } else {
+                    let current = manager.state.read().expect("state lock").updates.zhub_latest.clone();
+                    match updater::poll_release(current.as_deref()).await {
+                        Ok(release) => {
+                            failures = 0;
+                            if let Some(tag) = release {
+                                let url = format!("https://github.com/othoryel/zhub/releases/tag/{tag}");
+                                manager.publish_release(current, tag, url, String::new());
+                            }
+                        }
+                        Err(wait) => {
+                            delay = wait.max(updater::RELEASE_POLL * (1 << failures));
+                            failures = (failures + 1).min(3);
+                        }
+                    }
                 }
                 drop(manager);
-                tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+                tokio::time::sleep(delay.min(full_due.saturating_duration_since(Instant::now()))).await;
             }
         });
 
@@ -5376,6 +5399,21 @@ impl AppManager {
         zapret_config::encode_strategy_link(&friendly_name, &cfg)
     }
 
+    fn publish_release(&self, previous: Option<String>, tag: String, url: String, notes: String) {
+        let snapshot = {
+            let mut st = self.state.write().expect("state lock");
+            // Do not overwrite a newer manual check that completed during this request.
+            if st.updates.zhub_latest != previous || previous.as_ref() == Some(&tag) { return; }
+            st.updates.zhub_update_available = updater::is_newer_version(ZHUB_VERSION, &tag);
+            st.updates.zhub_latest = Some(tag);
+            st.updates.zhub_release_url = url;
+            st.updates.zhub_release_notes = notes;
+            st.revision = st.revision.saturating_add(1);
+            st.clone()
+        };
+        let _ = self.events.send(AppEvent::StateChanged(snapshot));
+    }
+
     pub async fn check_updates(&self) -> ZhubResult<AppState> {
         let active_engine = self.state.read().expect("state lock").zapret_engine.clone();
         let install = platform::detect_zapret_install_for_engine(&self.paths, &active_engine);
@@ -5389,6 +5427,13 @@ impl AppManager {
         let (distro, distro_pretty) = platform::detect_linux_distro();
         let fw_backend = crate::linux_fw::detect_firewall_backend();
         self.mutate_and_persist(|st| {
+            let mut status = status;
+            if status.zhub_latest.is_none() {
+                status.zhub_latest = st.updates.zhub_latest.clone();
+                status.zhub_release_notes = st.updates.zhub_release_notes.clone();
+                status.zhub_release_url = st.updates.zhub_release_url.clone();
+                status.zhub_update_available = st.updates.zhub_update_available;
+            }
             st.updates = status;
             st.zapret_install = install;
             st.distro = distro;
@@ -7962,6 +8007,24 @@ fn render_strategy_config(cfg: &ZapretConfig, paths: &AppPaths) -> ZhubResult<St
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn release_poll_only_notifies_once_and_preserves_component_status() {
+        let root = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(root.path()));
+        let mut events = mgr.subscribe();
+        let before = mgr.get_state().updates;
+        let new = "v999.1.0".to_string();
+        mgr.publish_release(before.zhub_latest.clone(), new.clone(), "url".into(), "notes".into());
+        let AppEvent::StateChanged(st) = events.try_recv().unwrap() else { panic!() };
+        assert!(st.updates.zhub_update_available);
+        assert_eq!(st.updates.zapret_latest, before.zapret_latest);
+        assert_eq!(st.updates.checked_at, before.checked_at);
+        mgr.publish_release(Some(new.clone()), new.clone(), String::new(), String::new());
+        mgr.publish_release(before.zhub_latest, "v2.0".into(), String::new(), String::new());
+        assert!(events.try_recv().is_err());
+        assert_eq!(mgr.get_state().updates.zhub_latest, Some(new));
+    }
 
     #[test]
     fn strategy_config_uses_platform_appropriate_root() {

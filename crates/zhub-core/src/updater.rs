@@ -296,6 +296,54 @@ fn read_installed_zapret2_version(paths: &AppPaths) -> Option<String> {
     }
 }
 
+pub(crate) const RELEASE_POLL: Duration = Duration::from_secs(120);
+
+const LATEST_PAGE: &str = "https://github.com/othoryel/zhub/releases/latest";
+const TAG_PAGE: &str = "https://github.com/othoryel/zhub/releases/tag/";
+
+fn release_tag(location: &str) -> Option<&str> {
+    let tag = location.strip_prefix(TAG_PAGE)?;
+    let raw = tag.strip_prefix('v')?;
+    if !(2..=3).contains(&raw.split('.').count())
+        || !raw.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    parse_semver_lenient(raw)?;
+    Some(tag)
+}
+
+/// The public "latest" link redirects to a tag. Do not fetch the HTML or
+/// spend the shared, unauthenticated API quota on unchanged releases.
+pub(crate) async fn poll_release(current: Option<&str>) -> Result<Option<String>, Duration> {
+    crate::init_crypto_provider();
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(API_TIMEOUT_SECS))
+        .redirect(Policy::none())
+        .build().map_err(|_| RELEASE_POLL)?;
+    poll_page(&client, LATEST_PAGE, current).await
+}
+
+async fn poll_page(
+    client: &reqwest::Client,
+    url: &str,
+    current: Option<&str>,
+) -> Result<Option<String>, Duration> {
+    let response = client.head(url).send().await.map_err(|_| RELEASE_POLL)?;
+    let headers = response.headers();
+    if let Some(wait) = headers.get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()) {
+        return Err(Duration::from_secs(wait.max(RELEASE_POLL.as_secs())));
+    }
+    if matches!(response.status().as_u16(), 403 | 429) {
+        return Err(Duration::from_secs(900));
+    }
+    if !response.status().is_redirection() { return Err(RELEASE_POLL); }
+    let tag = headers.get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok()).and_then(release_tag).ok_or(RELEASE_POLL)?;
+    Ok((current != Some(tag)).then(|| tag.to_owned()))
+}
+
 async fn fetch_zhub_latest(
     client: &reqwest::Client,
 ) -> Result<(String, String, String), String> {
@@ -1992,6 +2040,52 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
     use zip::write::SimpleFileOptions;
+
+    #[tokio::test]
+    async fn release_poll_uses_only_head_and_respects_rate_limits() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/latest", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for status in ["302 Found", "302 Found", "429 Too Many Requests"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                let mut used = 0;
+                while !buf[..used].ends_with(b"\r\n\r\n") {
+                    let n = socket.read(&mut buf[used..]).await.unwrap();
+                    assert!(n > 0);
+                    used += n;
+                }
+                assert!(buf.starts_with(b"HEAD /latest "));
+                let header = if status.starts_with("429") {
+                    "Retry-After: 600".to_string()
+                } else { format!("Location: {TAG_PAGE}v9.0.1") };
+                let response = format!("HTTP/1.1 {status}\r\n{header}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        crate::init_crypto_provider();
+        let client = reqwest::Client::builder().no_proxy().redirect(Policy::none())
+            .timeout(Duration::from_secs(3)).build().unwrap();
+        let tag = poll_page(&client, &url, None).await.unwrap().unwrap();
+        assert_eq!(tag, "v9.0.1");
+        assert!(poll_page(&client, &url, Some(&tag)).await.unwrap().is_none());
+        assert_eq!(poll_page(&client, &url, None).await.unwrap_err(), Duration::from_secs(600));
+        server.await.unwrap();
+        assert_eq!(release_tag(&format!("{TAG_PAGE}v1.1")), Some("v1.1"));
+        for bad in ["v2.0.0-beta", "v2.0.0/extra", "v2.3.4?test", "v1..3"] {
+            assert!(release_tag(&format!("{TAG_PAGE}{bad}")).is_none());
+        }
+        assert!(release_tag("https://example.org/releases/tag/v2.0.0").is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live GitHub"]
+    async fn release_poll_live() {
+        let tag = poll_release(None).await.unwrap().unwrap();
+        eprintln!("GitHub latest: {tag}");
+        assert_eq!(poll_release(Some(&tag)).await.unwrap(), None);
+    }
 
     fn sha256_hex(data: &[u8]) -> String {
         let mut h = Sha256::new();
