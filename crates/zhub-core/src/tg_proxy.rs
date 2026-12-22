@@ -1391,6 +1391,7 @@ async fn stop_running_proxy(
 struct TgProxyStats {
     // A successful HTTP 101 is not proof that the DC will answer MTProto.
     // Temporarily prefer direct TCP on the next connection to a silent WS DC.
+    failed_tcp: std::sync::Mutex<std::collections::HashMap<i16, (u16, Instant)>>,
     bypass_ws: std::sync::Mutex<std::collections::HashMap<i16, Instant>>,
     running: AtomicBool,
     active_connections: AtomicU64,
@@ -1404,6 +1405,21 @@ struct TgProxyStats {
 }
 
 impl TgProxyStats {
+    fn tcp_ports(&self, dc: i16) -> [u16; 2] {
+        let avoid_443 = self.failed_tcp.lock().is_ok_and(|map| {
+            map.get(&dc).is_some_and(|(port, at)| *port == 443 && at.elapsed() < Duration::from_secs(60))
+        });
+        if avoid_443 { [80, 443] } else { [443, 80] }
+    }
+
+    fn tcp_failed(&self, dc: i16, port: u16) {
+        if dc_default_tcp_ip(dc.unsigned_abs()).is_some() {
+            if let Ok(mut map) = self.failed_tcp.lock() {
+                map.insert(dc, (port, Instant::now()));
+            }
+        }
+    }
+
     fn prefer_tcp(&self, dc: i16) -> bool {
         self.bypass_ws.lock().is_ok_and(|map| map.get(&dc).is_some_and(|at| at.elapsed() < Duration::from_secs(60)))
     }
@@ -1945,13 +1961,13 @@ async fn connect_upstream_route(
     info: &HandshakeInfo,
     fallback_cfproxy: bool,
     cf_domains: &[String],
-    prefer_tcp: bool,
+    stats: &TgProxyStats,
 ) -> Option<UpstreamRoute> {
     use futures_util::{future::BoxFuture, FutureExt};
     let path = if info.is_test_dc { "/apiws_test" } else { "/apiws" };
     let pinned = if info.is_test_dc { None } else { dc_ws_redirect_ip(info.dc_id) };
     let mut routes: Vec<BoxFuture<'_, Option<UpstreamRoute>>> = Vec::new();
-    let ws_delay = if prefer_tcp { 1200 } else { 0 };
+    let ws_delay = if stats.prefer_tcp(info.dc_idx) { 1200 } else { 0 };
     for (i, domain) in ws_domains(info.dc_id, info.is_media).into_iter().enumerate() {
         routes.push(async move {
             tokio::time::sleep(Duration::from_millis(ws_delay + 150 * i as u64)).await;
@@ -1978,12 +1994,19 @@ async fn connect_upstream_route(
     // A test DC must never be redirected to a production TCP endpoint.
     if !info.is_test_dc {
         if let Some(ip) = dc_default_tcp_ip(info.dc_id) {
-            routes.push(async move {
-                tokio::time::sleep(Duration::from_millis(1200 - ws_delay)).await;
-                let tcp = TcpStream::connect((ip, 443)).await.ok()?;
-                let _ = tcp.set_nodelay(true);
-                Some(UpstreamRoute::DirectTcp(tcp))
-            }.boxed());
+            for (i, port) in stats.tcp_ports(info.dc_idx).into_iter().enumerate() {
+                routes.push(async move {
+                    #[cfg(test)]
+                    if port == 443 && std::env::var_os("ZHUB_TEST_ALT_PORT").is_some() {
+                        return None;
+                    }
+                    let delay = 1200 - ws_delay + 600 * i as u64;
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let tcp = TcpStream::connect((ip, port)).await.ok()?;
+                    let _ = tcp.set_nodelay(true);
+                    Some(UpstreamRoute::DirectTcp(tcp))
+                }.boxed());
+            }
         }
     }
     tokio::time::timeout(Duration::from_secs(8), first_available(routes)).await.ok().flatten()
@@ -2032,7 +2055,7 @@ async fn handle_client_connection(
 
     let route = tokio::select! {
         _ = cancel.cancelled() => return,
-        r = connect_upstream_route(&info, fallback_cfproxy, &cf_domains, stats.prefer_tcp(info.dc_idx)) => r,
+        r = connect_upstream_route(&info, fallback_cfproxy, &cf_domains, &stats) => r,
     };
 
     let Some(route) = route else {
@@ -2052,7 +2075,7 @@ async fn handle_client_connection(
         }
         UpstreamRoute::DirectTcp(upstream) => {
             stats.tcp_connections.fetch_add(1, Ordering::Relaxed);
-            let _ = relay_tcp(client, upstream, relay_init, crypto, stats, cancel).await;
+            let _ = relay_tcp(client, upstream, info.dc_idx, relay_init, crypto, stats, cancel).await;
         }
     }
 }
@@ -2157,12 +2180,22 @@ async fn relay_ws(
 async fn relay_tcp(
     client: TcpStream,
     mut upstream: TcpStream,
+    dc: i16,
     relay_init: [u8; 64],
     crypto: CryptoCtx,
     stats: Arc<TgProxyStats>,
     cancel: CancellationToken,
 ) -> ZhubResult<()> {
-    upstream.write_all(&relay_init).await?;
+    let port = upstream.peer_addr()?.port();
+    if let Err(err) = upstream.write_all(&relay_init).await {
+        stats.tcp_failed(dc, port);
+        return Err(err.into());
+    }
+    // Idle clients may preconnect. Start the deadline only on actual payload.
+    let sent = tokio::sync::Notify::new();
+    let first_sent = &sent;
+    let answered = AtomicBool::new(false);
+    let response = &answered;
     stats.bytes_up.fetch_add(64, Ordering::Relaxed);
 
     let (mut clt_read, mut clt_write) = client.into_split();
@@ -2177,6 +2210,7 @@ async fn relay_tcp(
 
     let stats_up = Arc::clone(&stats);
     let up_fut = async move {
+        let mut first = true;
         let mut buf = vec![0u8; IO_BUF_SIZE];
         loop {
             let n = clt_read.read(&mut buf).await?;
@@ -2186,6 +2220,10 @@ async fn relay_tcp(
             let slice = &mut buf[..n];
             clt_dec.apply_keystream(slice);
             tg_enc.apply_keystream(slice);
+            if first {
+                first_sent.notify_one();
+                first = false;
+            }
             up_write.write_all(slice).await?;
             stats_up.bytes_up.fetch_add(n as u64, Ordering::Relaxed);
         }
@@ -2202,6 +2240,7 @@ async fn relay_tcp(
                 break;
             }
             let slice = &mut buf[..n];
+            response.store(true, Ordering::Relaxed);
             tg_dec.apply_keystream(slice);
             clt_enc.apply_keystream(slice);
             clt_write.write_all(slice).await?;
@@ -2212,12 +2251,20 @@ async fn relay_tcp(
     };
 
     tokio::select! {
-        _ = cancel.cancelled() => {}
-        _ = up_fut => {}
-        _ = down_fut => {}
+        _ = cancel.cancelled() => return Ok(()),
+        result = up_fut => return result,
+        result = down_fut => {
+            if answered.load(Ordering::Relaxed) { return result; }
+        }
+        _ = async {
+            sent.notified().await;
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            if answered.load(Ordering::Relaxed) { std::future::pending::<()>().await; }
+        } => {}
     }
-
-    Ok(())
+    // Let Telegram reconnect with a fresh session. Never replay client data.
+    stats.tcp_failed(dc, port);
+    Err(ZhubError::Network(format!("No initial TCP response from Telegram DC {dc}")))
 }
 
 async fn probe_dc_ws(connect_ip: &str, domain: &str) -> (bool, Option<u32>, String) {
@@ -2330,6 +2377,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn silent_media_tcp_expires_after_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut user = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let client = listener.accept().await.unwrap().0;
+        let upstream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let mut server = listener.accept().await.unwrap().0;
+        let ctx = CryptoCtx::new(&[1; 48], &[2; 16], &[3; 64]);
+        let stats = Arc::new(TgProxyStats::default());
+        let task = tokio::spawn(relay_tcp(client, upstream, -2, [3; 64], ctx, stats.clone(), CancellationToken::new()));
+        user.write_all(&[5; 32]).await.unwrap();
+        server.read_exact(&mut [0; 96]).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
+        assert!(matches!(result, Err(ZhubError::Network(_))));
+        assert!(stats.failed_tcp.lock().unwrap().contains_key(&-2));
+        stats.tcp_failed(-2, 443);
+        assert_eq!(stats.tcp_ports(-2), [80, 443]);
+        assert_eq!(stats.tcp_ports(2), [443, 80]);
+        stats.tcp_failed(-2, 80);
+        assert_eq!(stats.tcp_ports(-2), [443, 80]);
+    }
+
+    #[tokio::test]
     #[ignore = "requires live Telegram endpoints"]
     async fn live_telegram_roundtrip() {
         crate::init_crypto_provider();
@@ -2344,7 +2413,10 @@ mod tests {
         };
         let addr = rt.start(&settings).await.unwrap();
         let mut failures = vec![];
-        for dc in 1..=5 {
+        for dc in [1,2,3,4,5,-1,-2,-3,-4,-5] {
+            if std::env::var_os("ZHUB_TEST_ALT_PORT").is_some() {
+                rt.stats.tcp_failed(dc, 443);
+            }
             let client = async {
                 let mut stream = TcpStream::connect(addr).await?;
                 let hs = build_client_handshake(&secret, PROTO_TAG_SECURE, dc);
@@ -2373,7 +2445,7 @@ mod tests {
             if !matches!(result, Ok(Ok(true))) { failures.push(dc); }
         }
         if std::env::var_os("ZHUB_TEST_STALL_WS").is_some() {
-            assert_eq!(rt.status(&settings).tcp_connections, 5);
+            assert_eq!(rt.status(&settings).tcp_connections, 10);
         }
         rt.stop().await;
         assert!(failures.is_empty(), "failed DCs {failures:?}");

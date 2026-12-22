@@ -70,6 +70,25 @@ jobs:
       - name: Build desktop app and daemon
         run: cargo build --release --locked -p zhub-tauri -p zhub-daemon --features zhub-tauri/custom-protocol
 
+      - name: Package Linux x86_64
+        if: runner.os == 'Linux'
+        run: |
+          git archive --prefix=ZHub/ HEAD | tar -xf -
+          mkdir -p ZHub/bin
+          install -m755 target/release/{zhub,zhub-daemon,tg-ws-proxy} ZHub/bin/
+          cp -r ui/dist ZHub/ui/
+          tar -czf ZHub-Linux-x86_64.tar.gz ZHub
+
+      - name: Attach Linux package
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: zhub-linux-x64
+          path: ZHub-Linux-x86_64.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
       - name: Attach Windows executable
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
