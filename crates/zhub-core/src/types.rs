@@ -1317,6 +1317,7 @@ impl Default for AppState {
                 "discord".to_string(),
                 "steam".to_string(),
                 "google".to_string(),
+                "github".to_string(),
             ],
             favorite_services: vec!["youtube".to_string(), "discord".to_string()],
             favorite_strategies: Vec::new(),
