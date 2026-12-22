@@ -92,6 +92,18 @@ for (const platform of ['windows', 'linux']) {
 }
 
 for (const lang of ['ru', 'en']) {
+  test('Phone sharing uses a LAN address in ' + lang, async () => {
+    const state = structuredClone(sample);
+    Object.assign(state.tg_proxy, {
+      running: true, host: '0.0.0.0', lan_ip: '192.168.1.8',
+      lan_tme_link: 'https://t.me/proxy?server=192.168.1.8&port=1443'
+    });
+    const screen = await render('Telegram', lang, state);
+    assert.ok(screen.includes(lang === 'ru' ? 'Ссылка для телефона' : 'Phone link'));
+    assert.ok(screen.includes('192.168.1.8'));
+    assert.ok(screen.includes('iPhone'));
+  });
+
   test('TeleDrive shows an actionable collapsed bridge without leaking the config in ' + lang, async () => {
     const state = structuredClone(sample);
     const tg = state.tg_proxy;

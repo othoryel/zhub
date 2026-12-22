@@ -1445,7 +1445,7 @@ impl AppManager {
                 return status;
             }
         }
-        let status = match tg_proxy::tele2drive_config_root() {
+        let status = match tg_proxy::tele2drive_config_root(&self.paths.data_dir) {
             Some(root) => match tg_proxy::sync_tele2drive_config(&root, settings, listener_ok) {
                 Ok(status) => status,
                 Err(err) => Tele2DriveStatus {
@@ -1488,7 +1488,7 @@ impl AppManager {
                 return status;
             }
         }
-        let status = match tg_proxy::tele2drive_config_root() {
+        let status = match tg_proxy::tele2drive_config_root(&self.paths.data_dir) {
             Some(root) => {
                 match tg_proxy::replace_foreign_tele2drive_config(&root, settings, listener_ok) {
                     Ok(status) => status,

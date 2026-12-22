@@ -53,6 +53,50 @@ pub struct AppPaths {
     pub backup_dir: PathBuf,
 }
 
+// Move whole directories on the same volume. Never merge partial profiles,
+// follow a directory link, or start with an empty profile after a failed move.
+fn adopt_directory(old: &Path, new: PathBuf) -> PathBuf {
+    if old == new || new.symlink_metadata().is_ok() { return new; }
+    match old.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return new,
+        Ok(m) if m.is_dir() && !m.is_symlink() => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if m.file_attributes() & 0x400 != 0 { return old.to_owned(); }
+            }
+        }
+        _ => return old.to_owned(),
+    }
+    let Some(parent) = new.parent() else { return old.to_owned() };
+    if fs::create_dir_all(parent).and_then(|_| fs::rename(old, &new)).is_ok()
+        || (new.is_dir() && !old.exists()) {
+        return new;
+    }
+    tracing::warn!("ZHub directory migration deferred; keeping previous location");
+    old.to_owned()
+}
+
+#[test]
+fn migration_preserves_nested_files_and_never_replaces_existing_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old");
+    let new = dir.path().join("ZHub/data/config");
+    fs::create_dir_all(old.join("strategies")).unwrap();
+    fs::write(old.join("strategies/custom"), b"keep").unwrap();
+    fs::write(old.join("secrets.json"), b"private").unwrap();
+    assert_eq!(adopt_directory(&old, new.clone()), new);
+    assert!(!old.exists());
+    assert_eq!(fs::read(new.join("strategies/custom")).unwrap(), b"keep");
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("secrets.json"), b"other").unwrap();
+    assert_eq!(adopt_directory(&old, new.clone()), new);
+    assert_eq!(fs::read(new.join("secrets.json")).unwrap(), b"private");
+    assert_eq!(fs::read(old.join("secrets.json")).unwrap(), b"other");
+    let blocked = new.join("secrets.json/config");
+    assert_eq!(adopt_directory(&old, blocked), old);
+}
+
 impl AppPaths {
     pub fn discover() -> Self {
         let elevated = is_elevated();
@@ -71,6 +115,7 @@ impl AppPaths {
             })
         };
 
+        let custom = env_path("ZHUB_CONFIG_DIR").is_some() || env_path("ZHUB_DATA_DIR").is_some();
         #[cfg(windows)]
         let (base_cfg, base_data, zapret_dir) = {
             let cfg = env_path("ZHUB_CONFIG_DIR").unwrap_or_else(|| {
@@ -87,6 +132,17 @@ impl AppPaths {
                     .unwrap_or_else(|| cfg.clone())
                     .join("zhub")
             });
+            #[cfg(windows)]
+            let data = if custom || cfg!(test) || !data.is_absolute() {
+                data
+            } else {
+                adopt_directory(&data, data.with_file_name("Programs").join("ZHub/data"))
+            };
+            let cfg = if custom || cfg!(test) || !data.is_absolute() || data == cfg {
+                cfg
+            } else {
+                adopt_directory(&cfg, data.join("config"))
+            };
             let zapret = env_path("ZHUB_ZAPRET_DIR").unwrap_or_else(|| data.join("zapret"));
             (cfg, data, zapret)
         };
@@ -116,6 +172,11 @@ impl AppPaths {
                     .unwrap_or_else(|| cfg.clone())
                     .join("zhub")
             });
+            let cfg = if custom || cfg!(test) || !data.is_absolute() || data == cfg {
+                cfg
+            } else {
+                adopt_directory(&cfg, data.join("config"))
+            };
             let zapret = env_path("ZHUB_ZAPRET_DIR").unwrap_or_else(|| data.join("zapret"));
             (cfg, data, zapret)
         };
@@ -137,6 +198,11 @@ impl AppPaths {
             config_dir: base_cfg,
             data_dir: base_data,
         }
+    }
+
+    #[cfg(windows)]
+    pub fn webview_dir(&self, legacy: &Path) -> PathBuf {
+        adopt_directory(legacy, self.data_dir.join("webview"))
     }
 
     pub fn ensure_dirs(&self) -> ZhubResult<()> {
@@ -1874,6 +1940,73 @@ fn system_singbox_is_supported(bin: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(windows)]
+fn component_in(root: &Path, exe: &str) -> Option<PathBuf> {
+    if !matches!(root.components().next(), Some(std::path::Component::Prefix(prefix))
+        if matches!(prefix.kind(), std::path::Prefix::Disk(_))) || !root.is_absolute() {
+        return None;
+    }
+    [root.join(exe), root.join("bin").join(exe)]
+        .into_iter().find(|p| is_executable_file(p))
+}
+
+#[cfg(windows)]
+fn windows_component(product: &str, exe: &str, service: &str) -> Option<PathBuf> {
+    use winreg::{enums::*, RegKey};
+    let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
+    for root in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
+        .into_iter().filter_map(std::env::var_os).map(PathBuf::from)
+    {
+        if let Some(path) = component_in(&root.join(product), exe) { return Some(path); }
+    }
+    for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        let open = |key: &str| machine.open_subkey_with_flags(key, KEY_READ | view);
+        for (key, value) in [
+            (format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}"), ""),
+            (format!(r"SYSTEM\CurrentControlSet\Services\{service}"), "ImagePath"),
+            (format!(r"SOFTWARE\{product}"), ""),
+        ] {
+            if let Ok(raw) = open(&key).and_then(|k| k.get_value::<String,_>(value)) {
+                let text = raw.trim();
+                let path = Path::new(text.strip_prefix('"').and_then(|s| s.split('"').next()).unwrap_or(text));
+                if let Some(parent) = path.parent().filter(|_| path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))) {
+                    if let Some(file) = component_in(parent, exe) { return Some(file); }
+                }
+                if let Some(file) = component_in(path, exe) { return Some(file); }
+            }
+        }
+        let Ok(uninstall) = open(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall") else { continue };
+        for key in uninstall.enum_keys().flatten() {
+            let Ok(item) = uninstall.open_subkey(&key) else { continue };
+            let Ok(label) = item.get_value::<String,_>("DisplayName") else { continue };
+            if !label.to_ascii_lowercase().starts_with(&product.to_ascii_lowercase()) { continue; }
+            if let Ok(dir) = item.get_value::<String,_>("InstallLocation") {
+                if let Some(file) = component_in(Path::new(dir.trim_matches('"')), exe) { return Some(file); }
+            }
+            if let Ok(icon) = item.get_value::<String,_>("DisplayIcon") {
+                let path = Path::new(icon.split(',').next()?.trim_matches('"'));
+                if let Some(file) = path.parent().and_then(|dir| component_in(dir, exe)) { return Some(file); }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn detect_component_by_binary_not_display_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let custom = dir.path().join("Custom VPN");
+    fs::create_dir_all(custom.join("bin")).unwrap();
+    fs::write(custom.join("awg.exe"), b"cli").unwrap();
+    assert!(component_in(&custom, "amneziawg.exe").is_none());
+    for name in ["amneziawg.exe", "openvpn.exe", "sing-box.exe"] {
+        let bin = custom.join("bin").join(name);
+        fs::write(&bin, b"test").unwrap();
+        assert_eq!(component_in(&custom, name), Some(bin));
+    }
+}
+
 pub fn find_singbox(paths: &AppPaths) -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -1887,7 +2020,7 @@ pub fn find_singbox(paths: &AppPaths) -> Option<PathBuf> {
                 return Some(candidate);
             }
         }
-        find_in_path("sing-box")
+        windows_component("sing-box", bin, "sing-box").or_else(|| find_in_path("sing-box"))
     }
 
     #[cfg(not(windows))]
@@ -1940,6 +2073,12 @@ pub fn find_openvpn(paths: &AppPaths) -> Option<PathBuf> {
     for installed in [r"C:\Program Files\OpenVPN\bin\openvpn.exe",r"C:\Program Files (x86)\OpenVPN\bin\openvpn.exe"] {
         if is_executable_file(Path::new(installed)) { return Some(PathBuf::from(installed)); }
     }
+    #[cfg(windows)]
+    if let Some(path) = windows_component("OpenVPN", bin, "OpenVPNService") { return Some(path); }
+    #[cfg(not(windows))]
+    for fixed in ["/usr/sbin/openvpn", "/usr/local/sbin/openvpn", "/usr/bin/openvpn", "/usr/local/bin/openvpn"] {
+        if is_executable_file(Path::new(fixed)) { return Some(fixed.into()); }
+    }
     find_in_path("openvpn")
 }
 
@@ -1956,7 +2095,8 @@ pub fn find_amneziawg(paths: &AppPaths) -> Option<PathBuf> {
                 return Some(candidate);
             }
         }
-        find_in_path("amneziawg")
+        windows_component("AmneziaWG", "amneziawg.exe", "AmneziaWGManager")
+            .or_else(|| find_in_path("amneziawg"))
     }
     #[cfg(not(windows))]
     {
@@ -1964,6 +2104,8 @@ pub fn find_amneziawg(paths: &AppPaths) -> Option<PathBuf> {
             paths.data_dir.join("bin").join("awg-quick"),
             PathBuf::from("/usr/bin/awg-quick"),
             PathBuf::from("/usr/local/bin/awg-quick"),
+            PathBuf::from("/usr/sbin/awg-quick"),
+            PathBuf::from("/usr/local/sbin/awg-quick"),
         ] {
             if is_executable_file(&candidate) {
                 return Some(candidate);

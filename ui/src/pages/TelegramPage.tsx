@@ -19,6 +19,7 @@ import {
   Sliders,
   Smartphone,
 } from 'lucide-react';
+import { invoke } from '@tauri-apps/api/core';
 import { openExternalUrl } from '../api';
 import { formatRelativeTime, t, type ResolvedLang } from '../i18n';
 import { useZhubStore } from '../store';
@@ -221,6 +222,14 @@ export function TelegramPage() {
 
   if (!state || !tg) return null;
 
+  const configureFirewall = async (allow: boolean) => {
+    try {
+      await invoke('phone_proxy_rule', { allow });
+      showToast(allow
+        ? (lang === 'ru' ? 'Разрешено только в частной сети Windows' : 'Allowed on private Windows networks only')
+        : (lang === 'ru' ? 'Правило удалено' : 'Rule removed'), 'ok');
+    } catch (e) { showToast(String(e), 'error'); }
+  };
   const running = tg.running;
   const isLanMode = tg.host === '0.0.0.0' || tg.host === '::';
   const connectHost = isLanMode ? '127.0.0.1' : tg.host;
@@ -391,7 +400,8 @@ export function TelegramPage() {
 
           <button
             type="button"
-            onClick={() => void handleCopy('main-link', tg.tg_link)}
+            disabled={isLanMode && (!lanProxyLink || !running)}
+            onClick={() => void handleCopy('main-link', isLanMode ? lanProxyLink! : tg.tg_link)}
             className="btn-secondary"
           >
             {copiedKey === 'main-link' ? (
@@ -399,7 +409,7 @@ export function TelegramPage() {
             ) : (
               <Copy className="w-4 h-4 text-[var(--text-secondary)]" strokeWidth={1.6} aria-hidden="true" />
             )}
-            <span>{copiedKey === 'main-link' ? t(lang, 'tg.copied') : t(lang, 'tg.copyLink')}</span>
+            <span>{copiedKey === 'main-link' ? t(lang, 'tg.copied') : isLanMode ? (lang === 'ru' ? 'Ссылка для телефона' : 'Phone link') : t(lang, 'tg.copyLink')}</span>
           </button>
 
           <button
@@ -473,8 +483,23 @@ export function TelegramPage() {
           </div>
 
           {isLanMode && <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
-            {lang === 'ru' ? 'В публичной сети выберите «Только этот ПК».' : 'Use “This PC only” on public networks.'}
+            {!lanIp
+              ? (lang === 'ru' ? 'Не найден локальный адрес. Подключите ПК к домашней сети.' : 'No LAN address. Connect the PC to your home network.')
+              : (lang === 'ru' ? `Телефон и ПК должны быть в одной сети. На iPhone разрешите Telegram доступ к локальной сети. Адрес для телефона — ${lanIp}:${tg.port}. В публичной сети выберите «Только этот ПК».`
+                : `Use the same home network. On iPhone, allow Telegram to access the local network. Phone address: ${lanIp}:${tg.port}. Use “This PC only” on public networks.`)}
           </p>}
+          {state.platform === 'windows' && (
+            <details className="text-[12px] text-[var(--text-secondary)]">
+              <summary className="cursor-pointer">{lang === 'ru' ? 'Телефон не подключается? Брандмауэр Windows' : 'Phone cannot connect? Windows Firewall'}</summary>
+              <p className="my-2">{lang === 'ru'
+                ? 'Разрешает входящие подключения к прокси только из локальной подсети в частной сети. Нужны права администратора. После смены IP или порта примените заново.'
+                : 'Allow incoming proxy connections only from the local subnet on private networks. Requires administrator rights. Reapply after an IP or port change.'}</p>
+              <div className="flex flex-wrap gap-2">
+                <button className="btn-secondary" disabled={!running || !isLanMode || !lanIp} onClick={() => void configureFirewall(true)}>{lang === 'ru' ? 'Разрешить в частной сети' : 'Allow on private network'}</button>
+                <button className="btn-secondary" onClick={() => void configureFirewall(false)}>{lang === 'ru' ? 'Удалить правило' : 'Remove rule'}</button>
+              </div>
+            </details>
+          )}
         </div>
 
         {/* Compact 4-Metric Telemetry Row */}

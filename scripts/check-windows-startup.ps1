@@ -82,11 +82,11 @@ try {
         }
       }
     } catch {
-      $events = Get-Content "$env:LOCALAPPDATA/zhub/window-startup.log" -Tail 8 -ErrorAction SilentlyContinue
+      $events = Get-Content "$env:LOCALAPPDATA/Programs/ZHub/data/window-startup.log" -Tail 8 -ErrorAction SilentlyContinue
       Write-Host "::error::ZHub $mode at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message) | $($events -join ' / ')"
       throw
     } finally {
-      Get-Content "$env:LOCALAPPDATA/zhub/window-startup.log" -ErrorAction SilentlyContinue
+      Get-Content "$env:LOCALAPPDATA/Programs/ZHub/data/window-startup.log" -ErrorAction SilentlyContinue
       if ($app -and !$app.HasExited) {
         $app.Kill($true)
         if (!$app.WaitForExit(5000)) { throw "ZHub did not stop after $mode test" }

@@ -81,7 +81,7 @@ export function VpnComponents() {
     setBusy(id);
     try {
       if (id === 'check') {
-        if (isTauri() && linux) useZhubStore.getState().applyState(await invoke<AppState>('refresh_vpn_components'));
+        if (isTauri()) useZhubStore.getState().applyState(await invoke<AppState>('refresh_vpn_components'));
         await check(true);
         return;
       }
@@ -125,7 +125,7 @@ export function VpnComponents() {
       )}
       {items.map(({ id, name, repo, note, present }) => {
         const info = versions[id];
-        const found = info?.found ?? present;
+        const found = Boolean(info?.found || present);
         const active =
           (state?.tunnel_started_at && id === 'singbox') ||
           (state?.active_profile &&
@@ -175,7 +175,7 @@ export function VpnComponents() {
               )}
             </div>
             <div className="flex items-center gap-1 shrink-0">
-              {(!found || info?.update || (id === 'singbox' && !info?.current && !active)) && (
+              {(!found || info?.update) && (
                 <button
                   className="btn-secondary !text-[12.5px]"
                   title={active ? (ru ? 'Сначала отключите соединение' : 'Disconnect first') : note}

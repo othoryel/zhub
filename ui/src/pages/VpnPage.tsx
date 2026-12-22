@@ -24,6 +24,8 @@ import { Hint } from '../components/Hint';
 import { acceptsCombined, missingComponent } from '../utils/routing';
 import { VpnComponents } from '../components/VpnComponents';
 import { api } from '../api';
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import type { AppState } from '../types';
 import { t, type ResolvedLang } from '../i18n';
 import { useZhubStore } from '../store';
 import type { VpnProfileSummary } from '../types';
@@ -213,6 +215,18 @@ function vpnCopy(lang: ResolvedLang, isLinux: boolean) {
 }
 
 export function VpnPage() {
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    const refresh = () => {
+      void invoke<AppState>('refresh_vpn_components').then(next => {
+        if (active) useZhubStore.getState().applyState(next);
+      }).catch(() => { /* Keep the last known state if the daemon is reconnecting. */ });
+    };
+    refresh();
+    window.addEventListener('focus', refresh);
+    return () => { active = false; window.removeEventListener('focus', refresh); };
+  }, []);
   const state = useZhubStore((s) => s.state);
   const lang = useZhubStore((s) => s.lang);
   const applyState = useZhubStore((s) => s.applyState);

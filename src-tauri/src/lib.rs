@@ -249,12 +249,13 @@ fn build_main_window(
     #[cfg(windows)]
     let builder = {
         // A failed WebView must not flash an empty native window on every attempt.
-        let builder = builder.visible(false);
+        let webview = app.state::<Arc<AppManager>>().paths().webview_dir(&app.path().app_local_data_dir()?);
+        let builder = builder.visible(false).data_directory(webview.clone());
         let fallback = app.state::<WindowLifecycle>().0.lock().unwrap().fallback;
         if fallback {
             window_log("creating recovery window");
             builder
-                .data_directory(app.path().app_local_data_dir()?.join("recovery-webview"))
+                .data_directory(webview.join("recovery-webview"))
                 .additional_browser_args("--disable-gpu")
         } else {
             window_log("creating main window");
@@ -1667,6 +1668,46 @@ async fn replace_tele2drive_config(
     Ok(st)
 }
 
+/// Opt-in, scoped to the current proxy executable, private network and LAN endpoint.
+/// No command strings, addresses, ports or executable names come from the webview.
+#[tauri::command]
+async fn phone_proxy_rule(mgr: State<'_, Arc<AppManager>>, allow: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if !zhub_core::platform::is_elevated() {
+            return Err("Administrator privileges required".into());
+        }
+        let tg = mgr.get_state().tg_proxy;
+        let ip = tg.lan_ip.as_deref().and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+        if allow && (!tg.running || tg.host != "0.0.0.0" || !ip.is_some_and(|ip| ip.is_private())) {
+            return Err("Enable the Wi-Fi proxy first".into());
+        }
+        let mut exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        if tg.helper_running { exe.set_file_name("tg-ws-proxy.exe"); }
+        let port = tg.port;
+        tauri::async_runtime::spawn_blocking(move || {
+            let rule = "name=ZHub TG WS Proxy (private LAN)";
+            let netsh = || {
+                let mut cmd = std::process::Command::new(r"C:\Windows\System32\netsh.exe");
+                cmd.creation_flags(0x08000000).args(["advfirewall","firewall"]);
+                cmd
+            };
+            let removed = netsh().args(["delete","rule",rule,"dir=in"]).output().map_err(|e| e.to_string())?;
+            if !allow {
+                return if removed.status.success() { Ok(()) } else { Err("Rule not found or access denied".to_string()) };
+            }
+            let status = netsh().args(["add","rule",rule,"dir=in","action=allow","protocol=TCP",
+                "profile=private","remoteip=LocalSubnet","enable=yes"])
+                .arg(format!("program={}",exe.display())).arg(format!("localport={port}"))
+                .arg(format!("localip={}",ip.unwrap())).output().map_err(|e| e.to_string())?;
+            if status.status.success() { Ok(()) } else { Err("Windows Firewall rejected the rule".to_string()) }
+        }).await.map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    { let _ = (mgr, allow); Err("Windows only".into()) }
+}
+
 #[tauri::command(rename_all = "snake_case")]
 #[cfg_attr(windows, allow(unused_variables))]
 async fn test_tg_proxy(
@@ -2503,6 +2544,7 @@ pub fn run() {
             toggle_tg_proxy,
             update_tg_proxy_settings,
             regenerate_tg_proxy_secret,
+            phone_proxy_rule,
             test_tg_proxy,
             replace_tele2drive_config,
             list_installed_apps,

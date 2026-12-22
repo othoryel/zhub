@@ -202,17 +202,22 @@ fn remove_owned_tele2drive_files(config_path: &Path, marker_path: &Path) {
     }
 }
 
-pub fn tele2drive_config_root() -> Option<PathBuf> {
-    #[cfg(unix)]
-    if let Some(path) = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    {
-        return Some(path);
+pub fn tele2drive_config_root(data: &Path) -> Option<PathBuf> {
+    let root = data.join("bridge");
+    if let Some(old) = dirs::config_dir() {
+        let (_, config, marker) = tele2drive_paths(&old);
+        let dir = old.join("tg-ws-proxy");
+        if !root.join("tg-ws-proxy").exists() && tele2drive_marker_is_file(&marker)
+            && dir.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.is_symlink())
+            && dir.read_dir().is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| {
+                (e.path() == config || e.path() == marker) && e.file_type().is_ok_and(|t| t.is_file())
+            })))
+        {
+            let _ = std::fs::create_dir_all(&root)
+                .and_then(|_| std::fs::rename(dir, root.join("tg-ws-proxy")));
+        }
     }
-    dirs::config_dir().or_else(|| {
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
-    })
+    Some(root)
 }
 
 fn publish_tele2drive_config_internal(
@@ -577,7 +582,39 @@ fn windows_lan_address() -> Option<std::net::Ipv4Addr> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_lan_address() -> Option<std::net::Ipv4Addr> {
+    // A VPN default route points to the tunnel, not the phone's Wi-Fi network.
+    // Copy values while libc owns the getifaddrs list and release it once.
+    unsafe {
+        let mut list = std::ptr::null_mut();
+        if libc::getifaddrs(&mut list) != 0 { return None; }
+        let mut row = list;
+        let mut best = None;
+        while !row.is_null() {
+            let item = &*row;
+            row = item.ifa_next;
+            if item.ifa_name.is_null() || item.ifa_addr.is_null()
+                || (*item.ifa_addr).sa_family as i32 != libc::AF_INET
+                || item.ifa_flags & libc::IFF_UP as u32 == 0 { continue; }
+            let name = std::ffi::CStr::from_ptr(item.ifa_name).to_bytes();
+            let priority = if name.starts_with(b"wl") { 0 }
+                else if name.starts_with(b"en") || name.starts_with(b"eth") { 1 }
+                else { continue };
+            let addr = &*item.ifa_addr.cast::<libc::sockaddr_in>();
+            let ip = std::net::Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes());
+            if phone_address(ip) && best.is_none_or(|b| (priority, ip) < b) {
+                best = Some((priority, ip));
+            }
+        }
+        libc::freeifaddrs(list);
+        best.map(|(_, ip)| ip)
+    }
+}
+
 pub fn detect_lan_ipv4() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Some(ip) = linux_lan_address() { return Some(ip.to_string()); }
     #[cfg(windows)]
     if let Some(ip) = windows_lan_address() {
         return Some(ip.to_string());
@@ -1352,6 +1389,9 @@ async fn stop_running_proxy(
 
 #[derive(Default)]
 struct TgProxyStats {
+    // A successful HTTP 101 is not proof that the DC will answer MTProto.
+    // Temporarily prefer direct TCP on the next connection to a silent WS DC.
+    bypass_ws: std::sync::Mutex<std::collections::HashMap<i16, Instant>>,
     running: AtomicBool,
     active_connections: AtomicU64,
     total_connections: AtomicU64,
@@ -1364,6 +1404,16 @@ struct TgProxyStats {
 }
 
 impl TgProxyStats {
+    fn prefer_tcp(&self, dc: i16) -> bool {
+        self.bypass_ws.lock().is_ok_and(|map| map.get(&dc).is_some_and(|at| at.elapsed() < Duration::from_secs(60)))
+    }
+
+    fn ws_silent(&self, dc: i16) {
+        if dc_default_tcp_ip(dc.unsigned_abs()).is_some() {
+            if let Ok(mut map) = self.bypass_ws.lock() { map.insert(dc, Instant::now()); }
+        }
+    }
+
     fn set_error(&self, err: Option<String>) {
         if let Ok(mut slot) = self.last_error.write() {
             *slot = err;
@@ -1895,14 +1945,16 @@ async fn connect_upstream_route(
     info: &HandshakeInfo,
     fallback_cfproxy: bool,
     cf_domains: &[String],
+    prefer_tcp: bool,
 ) -> Option<UpstreamRoute> {
     use futures_util::{future::BoxFuture, FutureExt};
     let path = if info.is_test_dc { "/apiws_test" } else { "/apiws" };
     let pinned = if info.is_test_dc { None } else { dc_ws_redirect_ip(info.dc_id) };
     let mut routes: Vec<BoxFuture<'_, Option<UpstreamRoute>>> = Vec::new();
+    let ws_delay = if prefer_tcp { 1200 } else { 0 };
     for (i, domain) in ws_domains(info.dc_id, info.is_media).into_iter().enumerate() {
         routes.push(async move {
-            tokio::time::sleep(Duration::from_millis(150 * i as u64)).await;
+            tokio::time::sleep(Duration::from_millis(ws_delay + 150 * i as u64)).await;
             direct_ws(&domain, pinned, path).await.map(UpstreamRoute::DirectWs)
         }.boxed());
     }
@@ -1912,7 +1964,7 @@ async fn connect_upstream_route(
         for (i, base) in cf_domains.iter().take(4).enumerate() {
             let host = format!("kws{dc}{suffix}.{base}");
             routes.push(async move {
-                tokio::time::sleep(Duration::from_millis(650 + i as u64 * 450)).await;
+                tokio::time::sleep(Duration::from_millis(ws_delay + 650 + i as u64 * 450)).await;
                 for tls in [true, false] {
                     let attempt = RawWebSocket::connect(&host, &host, path, tls, CF_CONNECT_TIMEOUT);
                     if let Ok(Ok(ws)) = tokio::time::timeout(CF_CONNECT_TIMEOUT, attempt).await {
@@ -1927,7 +1979,7 @@ async fn connect_upstream_route(
     if !info.is_test_dc {
         if let Some(ip) = dc_default_tcp_ip(info.dc_id) {
             routes.push(async move {
-                tokio::time::sleep(Duration::from_millis(1200)).await;
+                tokio::time::sleep(Duration::from_millis(1200 - ws_delay)).await;
                 let tcp = TcpStream::connect((ip, 443)).await.ok()?;
                 let _ = tcp.set_nodelay(true);
                 Some(UpstreamRoute::DirectTcp(tcp))
@@ -1980,7 +2032,7 @@ async fn handle_client_connection(
 
     let route = tokio::select! {
         _ = cancel.cancelled() => return,
-        r = connect_upstream_route(&info, fallback_cfproxy, &cf_domains) => r,
+        r = connect_upstream_route(&info, fallback_cfproxy, &cf_domains, stats.prefer_tcp(info.dc_idx)) => r,
     };
 
     let Some(route) = route else {
@@ -1992,11 +2044,11 @@ async fn handle_client_connection(
     match route {
         UpstreamRoute::DirectWs(ws) => {
             stats.ws_connections.fetch_add(1, Ordering::Relaxed);
-            let _ = relay_ws(client, ws, relay_init, info.proto_tag, crypto, stats, cancel).await;
+            let _ = relay_ws(client, ws, relay_init, &info, crypto, stats, cancel).await;
         }
         UpstreamRoute::CfWs(ws) => {
             stats.cf_connections.fetch_add(1, Ordering::Relaxed);
-            let _ = relay_ws(client, ws, relay_init, info.proto_tag, crypto, stats, cancel).await;
+            let _ = relay_ws(client, ws, relay_init, &info, crypto, stats, cancel).await;
         }
         UpstreamRoute::DirectTcp(upstream) => {
             stats.tcp_connections.fetch_add(1, Ordering::Relaxed);
@@ -2009,13 +2061,22 @@ async fn relay_ws(
     client: TcpStream,
     ws: RawWebSocket,
     relay_init: [u8; 64],
-    proto_tag: [u8; 4],
+    info: &HandshakeInfo,
     crypto: CryptoCtx,
     stats: Arc<TgProxyStats>,
     cancel: CancellationToken,
 ) -> ZhubResult<()> {
     // First binary frame carries the 64-byte MTProto obfuscated2 relay_init header
-    ws.send_binary(&relay_init).await?;
+    let dc = info.dc_idx;
+    let proto_tag = info.proto_tag;
+    if let Err(e) = ws.send_binary(&relay_init).await {
+        stats.ws_silent(dc);
+        return Err(e);
+    }
+    let sent = tokio::sync::Notify::new();
+    let first_sent = &sent;
+    let answered = AtomicBool::new(false);
+    let response = &answered;
     stats.bytes_up.fetch_add(64, Ordering::Relaxed);
 
     let (mut ws_reader, ws_writer) = ws.into_parts();
@@ -2031,6 +2092,7 @@ async fn relay_ws(
     let writer_up = Arc::clone(&ws_writer);
     let stats_up = Arc::clone(&stats);
     let up_fut = async move {
+        let mut first = true;
         let mut splitter = MsgSplitter::new(proto_tag);
         let mut buf = vec![0u8; IO_BUF_SIZE];
         loop {
@@ -2045,6 +2107,7 @@ async fn relay_ws(
                 let len = pkt.len() as u64;
                 tg_enc.apply_keystream(&mut pkt);
                 writer_up.lock().await.send_binary(&pkt).await?;
+                if first { first = false; first_sent.notify_one(); }
                 stats_up.bytes_up.fetch_add(len, Ordering::Relaxed);
             }
         }
@@ -2058,6 +2121,7 @@ async fn relay_ws(
             if msg.is_empty() {
                 continue;
             }
+            response.store(true, Ordering::Relaxed);
             let len = msg.len() as u64;
             tg_dec.apply_keystream(&mut msg);
             clt_enc.apply_keystream(&mut msg);
@@ -2071,10 +2135,22 @@ async fn relay_ws(
     tokio::select! {
         _ = cancel.cancelled() => {}
         _ = up_fut => {}
-        _ = down_fut => {}
+        _ = down_fut => {
+            if !answered.load(Ordering::Relaxed) { stats.ws_silent(dc); }
+        }
+        _ = async {
+            sent.notified().await;
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            if answered.load(Ordering::Relaxed) { std::future::pending::<()>().await; }
+        } => {
+            stats.ws_silent(dc);
+            return Err(ZhubError::Network("Telegram did not answer the initial request".into()));
+        }
     }
 
-    let _ = ws_writer.lock().await.send_close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        ws_writer.lock().await.send_close().await
+    }).await;
     Ok(())
 }
 
@@ -2643,6 +2719,18 @@ mod tests {
         let (tg, tme) = build_proxy_links("0.0.0.0", 1443, &"a".repeat(32));
         assert!(tg.starts_with("tg://proxy?server=127.0.0.1&port=1443&secret=ddaaaa"));
         assert!(tme.starts_with("https://t.me/proxy?server=127.0.0.1&port=1443&secret=ddaaaa"));
+    }
+
+    #[test]
+    fn silent_ws_fallback_is_temporary_and_dc_specific() {
+        let stats = TgProxyStats::default();
+        stats.ws_silent(-2);
+        assert!(stats.prefer_tcp(-2));
+        assert!(!stats.prefer_tcp(2));
+        stats.ws_silent(10002);
+        assert!(!stats.prefer_tcp(10002));
+        stats.bypass_ws.lock().unwrap().insert(-2, Instant::now() - Duration::from_secs(61));
+        assert!(!stats.prefer_tcp(-2));
     }
 
     #[test]
