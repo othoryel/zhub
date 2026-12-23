@@ -1,10 +1,10 @@
 [Русский](README.md) · **English**
 
-# ZHub 1.2.0 · Windows + Linux
+# ZHub 1.2.1 (Windows) / 1.2.0 (Linux)
 
 ZapretHub (ZHub) runs Zapret 2 and a VPN on Windows and Arch Linux. Choose a route for each app, then start either service or both with one click.
 
-[Download for Windows and Linux](https://github.com/othoryel/zhub/releases/latest)
+[Windows 1.2.1](https://github.com/othoryel/zhub/releases/tag/v1.2.1) · [Linux 1.2.0](https://github.com/othoryel/zhub/releases/tag/v1.2.0) · [Changelog](CHANGELOG.md)
 
 **Updates since 1.1.** ZHub checks stable releases on startup and every two minutes (less often after network errors), downloads the package and verifies its SHA-256 against GitHub. Select Install in the notification or Update ZHub in Settings. Installation may interrupt connections. Windows uses Setup even from Portable. Linux requires a system installation in /usr/local/bin and pkexec. From 1.2.0, the Linux updater restarts the interface on success. Restart manually when upgrading from earlier builds. Upgrade from the original 1.1 build or earlier manually once.
 
@@ -16,7 +16,7 @@ ZapretHub (ZHub) runs Zapret 2 and a VPN on Windows and Arch Linux. Choose a rou
 
 Back up settings before updating. An update can interrupt active connections. If a combined VPN session fails, ZHub tries to restore Zapret alone. Traffic can then leave without VPN protection.
 
-**Windows 10/11 x64.** [Verify the checksum](#sha256) and run the unsigned `ZHub-1.2.0-Setup-x64.exe`. Setup closes the installed copy. Launch, desktop shortcut and sign-in startup are independent finish options. For Portable, extract all four executables together and run `zhub.exe`.
+**Windows 10/11 x64.** [Verify the checksum](#sha256) and run the unsigned `ZHub-1.2.1-Setup-x64.exe`. Setup closes the installed copy. Launch, desktop shortcut and sign-in startup are independent finish options. For Portable, extract all four executables together and run `zhub.exe`.
 
 **Linux x86_64.** Extract `ZHub-1.2.0-Linux-x86_64.tar.gz`, enter the `ZHub` directory and run as a regular user.
 
@@ -39,7 +39,7 @@ Compare the result with the matching entry in the supplied `SHA256SUMS.txt`.
 **Windows PowerShell**
 
 ```powershell
-Get-FileHash .\ZHub-1.2.0-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\ZHub-1.2.1-Setup-x64.exe -Algorithm SHA256
 ```
 
 **Arch Linux**

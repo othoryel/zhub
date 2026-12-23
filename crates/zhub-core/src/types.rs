@@ -171,6 +171,14 @@ pub fn display_host_for_url(url: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub struct AwgJunkConfig {
+    pub jc: u8,
+    pub jmin: u16,
+    pub jmax: u16,
+}
+
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "snake_case")]
 pub struct VpnProfileSecret {
@@ -188,6 +196,9 @@ pub struct VpnProfileSecret {
     pub source_url: Option<String>,
     #[serde(default)]
     pub source_group: Option<String>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awg_junk: Option<AwgJunkConfig>,
 }
 
 impl fmt::Debug for VpnProfileSecret {
@@ -879,6 +890,10 @@ fn default_youtube_ws_mode() -> String {
     "disabled".to_string()
 }
 
+fn default_twitch_1080p_mode() -> String {
+    "off".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub struct GameSettings {
@@ -906,6 +921,22 @@ pub struct GameSettings {
     pub ipset_entries_count: u32,
     #[serde(default)]
     pub ipset_updated_at: Option<u64>,
+    #[serde(default = "default_twitch_1080p_mode")]
+    pub twitch_1080p_mode: String,
+    #[serde(default)]
+    pub twitch_sni_ip: String,
+    #[serde(default)]
+    pub twitch_sni_active_ip: Option<String>,
+    #[serde(default)]
+    pub twitch_sni_last_ms: Option<u32>,
+    #[serde(default = "default_game_profile")]
+    pub game_profile: String,
+    #[serde(default)]
+    pub geo_services: Vec<String>,
+}
+
+fn default_game_profile() -> String {
+    "default".to_string()
 }
 
 impl Default for GameSettings {
@@ -923,8 +954,26 @@ impl Default for GameSettings {
             custom_game_exclude_ips: Vec::new(),
             ipset_entries_count: 0,
             ipset_updated_at: None,
+            twitch_1080p_mode: default_twitch_1080p_mode(),
+            twitch_sni_ip: String::new(),
+            twitch_sni_active_ip: None,
+            twitch_sni_last_ms: None,
+            game_profile: default_game_profile(),
+            geo_services: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub struct TwitchSniProbeResult {
+    pub ip: String,
+    pub region: String,
+    pub ok: bool,
+    pub usher_ok: bool,
+    pub gql_ok: bool,
+    pub ms: u32,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -940,6 +989,7 @@ pub struct GameSettingsPatch {
     pub enabled_fixes: Option<Vec<String>>,
     pub custom_game_ips: Option<Vec<String>>,
     pub custom_game_exclude_ips: Option<Vec<String>>,
+    pub game_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

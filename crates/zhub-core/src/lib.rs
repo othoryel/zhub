@@ -14,11 +14,14 @@ pub mod probe;
 pub mod tele2drive;
 pub mod tg_proxy;
 pub mod theme;
+pub mod twitch_1080p;
 pub mod types;
 pub mod updater;
 pub mod app_update;
 pub mod components;
 pub mod vpn;
+pub mod warp;
+pub mod warp_relay;
 pub mod zapret_config;
 
 pub use error::{ZhubError, ZhubResult};

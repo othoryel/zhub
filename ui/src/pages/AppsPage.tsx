@@ -247,6 +247,9 @@ export function AppsPage() {
         const bRule = b.detected_process && rulesByKey.has(ruleKey(b)) ? 0 : 1;
         if (aRule !== bRule) return aRule - bRule;
         if (a.detected_process !== b.detected_process) return a.detected_process ? -1 : 1;
+        const ar = a.source === 'running' ? 0 : 1;
+        const br = b.source === 'running' ? 0 : 1;
+        if (ar !== br) return ar - br;
         const pa = appPriorityRank(a);
         const pb = appPriorityRank(b);
         if (pa !== pb) return pa - pb;
@@ -388,6 +391,7 @@ export function AppsPage() {
       process: rule.process,
       manual: true,
       detected: true,
+      isRunning: false,
     })),
     ...filteredApps.map((app) => ({
       name: app.name,
@@ -395,6 +399,7 @@ export function AppsPage() {
       process: rulesByKey.get(ruleKey(app))?.process ?? app.process,
       manual: false,
       detected: app.detected_process,
+      isRunning: app.source === 'running',
     })),
   ];
   const defaultLabel = ru ? 'По умолчанию' : 'Default route';
@@ -596,7 +601,7 @@ export function AppsPage() {
             {loadingApps ? '…' : ru ? 'Нет подходящих приложений' : 'No matching apps'}
           </div>
         )}
-        {rows.map(({ name, path, process, manual, detected }, idx) => {
+        {rows.map(({ name, path, process, manual, detected, isRunning }, idx) => {
           const key = processKey(process);
           const override = rulesByKey.get(key);
           const Icon = manual ? Terminal : AppWindow;
@@ -610,17 +615,27 @@ export function AppsPage() {
                 size={17}
                 aria-hidden="true"
               />
-              <div className="min-w-0 flex-1">
-                <Tooltip content={name}>
-                  <div className="text-[14px] font-medium leading-relaxed truncate">
-                    {name}
-                  </div>
-                </Tooltip>
-                <Tooltip content={path || process}>
-                  <div className="text-[11.5px] font-mono leading-relaxed text-[var(--text-tertiary)] truncate">
-                    {manual ? (ru ? 'Вручную' : 'Manual') : path || process}
-                  </div>
-                </Tooltip>
+              <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                <div className="min-w-0 flex items-center gap-2">
+                  <Tooltip content={name} className="min-w-0">
+                    <div className="text-[14px] font-medium leading-snug text-[var(--text-primary)] truncate">
+                      {name}
+                    </div>
+                  </Tooltip>
+                  {isRunning && (
+                    <span className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] bg-[var(--status-ok-soft)] text-[var(--status-ok)] text-[10.5px] font-medium leading-none">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--status-ok)]" aria-hidden="true" />
+                      <span>{ru ? 'Запущен' : 'Running'}</span>
+                    </span>
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <Tooltip content={path || process}>
+                    <div className="text-[11.5px] font-mono leading-snug text-[var(--text-tertiary)] truncate">
+                      {manual ? (ru ? 'Вручную' : 'Manual') : path || process}
+                    </div>
+                  </Tooltip>
+                </div>
               </div>
               {savedKey === key && <Check size={14} className="text-[var(--status-ok)] shrink-0" aria-hidden="true" />}
               {override && (
@@ -716,7 +731,17 @@ export function AppsPage() {
                   <div className="text-[14px] font-medium leading-relaxed truncate">{rule.domain_suffix}</div>
                 </Tooltip>
                 <div className="text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
-                  {rule.source === 'auto_fix' ? (ru ? 'Автофикс' : 'Auto-fix') : (ru ? 'Вручную' : 'Manual')}
+                  {rule.source === 'auto_fix'
+                    ? ru
+                      ? 'Автофикс'
+                      : 'Auto-fix'
+                    : rule.source === 'twitch_1080p'
+                      ? ru
+                        ? 'Обход геоблокировок'
+                        : 'Geo-bypass'
+                      : ru
+                        ? 'Вручную'
+                        : 'Manual'}
                 </div>
               </div>
               {savedKey === 'domain:' + rule.domain_suffix && <Check size={14} className="text-[var(--status-ok)] shrink-0" aria-hidden="true" />}

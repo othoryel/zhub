@@ -2448,6 +2448,37 @@ pub fn compile_zapret2_plan(
         compiled.push(token);
     }
 
+    if let Some((repeats, _)) = crate::game_fixes::game_profile_spec(&game_settings.game_profile) {
+        let mut in_game_profile = false;
+        for arg in &mut compiled {
+            if arg == "--new" {
+                in_game_profile = false;
+            } else if arg.contains("GameFilter UDP")
+                || arg.contains("ACTIVE_GAME")
+                || arg.contains("ipset-game.txt")
+                || (arg.starts_with("--filter-udp=") && !arg.contains("443"))
+            {
+                in_game_profile = true;
+            } else if in_game_profile
+                && arg.starts_with("--lua-desync=fake:")
+                && !arg.contains(":repeats=")
+            {
+                arg.push_str(&format!(":repeats={repeats}"));
+            } else if in_game_profile
+                && arg.starts_with("--lua-desync=fake:")
+                && arg.contains(":repeats=")
+            {
+                let mut parts: Vec<String> = arg.split(':').map(str::to_string).collect();
+                for p in &mut parts {
+                    if p.starts_with("repeats=") {
+                        *p = format!("repeats={repeats}");
+                    }
+                }
+                *arg = parts.join(":");
+            }
+        }
+    }
+
     if compiled.is_empty() {
         return Err(ZhubError::validation(
             "preset",

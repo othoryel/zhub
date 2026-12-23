@@ -3356,7 +3356,227 @@ const SKIP_EXE_PREFIXES: &[&str] = &[
     "crash",
     "helper",
     "vc_redist",
+    "dxsetup",
+    "ndp",
+    "dotnet",
+    "easyanticheat",
+    "battleye",
+    "beservice",
+    "unitycrashhandler",
+    "cefprocess",
+    "wow_helper",
+    "steamerrorreporter",
+    "epicwebhelper",
+    "zfgamebrowser",
+    "redist",
+    "prereq",
+    "install",
+    "msiexec",
+    "rundll32",
+    "regsvr32",
+    "werfault",
 ];
+
+#[cfg(windows)]
+const SKIP_EXE_SUBSTRINGS: &[&str] = &[
+    "crashreport",
+    "crashhandler",
+    "errorreporter",
+    "webhelper",
+    "uninstall",
+    "vc_redist",
+    "easyanticheat",
+    "battleye",
+    "beservice",
+    "cefprocess",
+    "updater",
+    "prereq",
+];
+
+#[cfg(windows)]
+fn is_helper_or_noise_exe(fname_lower: &str) -> bool {
+    if matches!(
+        fname_lower,
+        "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "conhost.exe"
+            | "svchost.exe"
+            | "msiexec.exe"
+            | "rundll32.exe"
+            | "regsvr32.exe"
+            | "werfault.exe"
+    ) {
+        return true;
+    }
+    SKIP_EXE_PREFIXES.iter().any(|pfx| fname_lower.starts_with(pfx))
+        || SKIP_EXE_SUBSTRINGS.iter().any(|sub| fname_lower.contains(sub))
+}
+
+#[cfg(windows)]
+fn is_generic_display_icon_exe(fname_lower: &str, display_name_lower: &str) -> bool {
+    if fname_lower == "steam.exe" && !display_name_lower.contains("steam") {
+        return true;
+    }
+    if fname_lower == "explorer.exe" && !display_name_lower.contains("explorer") {
+        return true;
+    }
+    matches!(fname_lower, "rundll32.exe" | "msiexec.exe" | "cmd.exe" | "powershell.exe")
+}
+
+#[cfg(windows)]
+fn is_system_or_root_dir(dir: &Path) -> bool {
+    let lower = dir.to_string_lossy().to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches(&['\\', '/'][..]);
+    if trimmed.len() <= 3 {
+        return true;
+    }
+    if trimmed.contains("\\windows") || trimmed.ends_with("\\system32") || trimmed.ends_with("\\syswow64") {
+        return true;
+    }
+    matches!(
+        trimmed.rsplit(['\\', '/']).next().unwrap_or(""),
+        "program files" | "program files (x86)" | "appdata" | "local" | "roaming" | "temp" | "users"
+    )
+}
+
+#[cfg(windows)]
+fn derive_display_name_from_exe_path(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("App")
+        .trim();
+    let cleaned = stem
+        .strip_suffix("-Win64-Shipping")
+        .or_else(|| stem.strip_suffix("-win64-shipping"))
+        .or_else(|| stem.strip_suffix("-Shipping"))
+        .or_else(|| stem.strip_suffix("-shipping"))
+        .unwrap_or(stem)
+        .replace('_', " ");
+    if cleaned.is_empty() {
+        stem.to_string()
+    } else {
+        cleaned
+    }
+}
+
+#[cfg(windows)]
+fn list_running_user_processes_win() -> Vec<(String, String)> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SYSTEM_SKIP: &[&str] = &[
+        "system",
+        "registry",
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "services.exe",
+        "lsass.exe",
+        "winlogon.exe",
+        "svchost.exe",
+        "dwm.exe",
+        "explorer.exe",
+        "taskhostw.exe",
+        "runtimebroker.exe",
+        "searchhost.exe",
+        "startmenuexperiencehost.exe",
+        "shellexperiencehost.exe",
+        "sihost.exe",
+        "ctfmon.exe",
+        "fontdrvhost.exe",
+        "audiodg.exe",
+        "spoolsv.exe",
+        "wmiprvse.exe",
+        "dllhost.exe",
+        "conhost.exe",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "zhub.exe",
+        "zhub-daemon.exe",
+        "winws.exe",
+        "winws2.exe",
+        "sing-box.exe",
+    ];
+
+    let tasklist = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join("tasklist.exe"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\tasklist.exe"));
+    let Ok(output) = Command::new(tasklist)
+        .args(["/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut results = Vec::new();
+    let mut seen_paths = HashSet::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut fields = trimmed.split("\",\"");
+        let Some(img_raw) = fields.next() else {
+            continue;
+        };
+        let Some(pid_raw) = fields.next() else {
+            continue;
+        };
+        let img = img_raw.trim_matches('"').trim();
+        let img_lower = img.to_ascii_lowercase();
+        if img.is_empty()
+            || SYSTEM_SKIP.contains(&img_lower.as_str())
+            || is_helper_or_noise_exe(&img_lower)
+        {
+            continue;
+        }
+        let Ok(pid) = pid_raw.trim_matches('"').trim().parse::<u32>() else {
+            continue;
+        };
+        if pid <= 4 {
+            continue;
+        }
+
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let resolved = unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                None
+            } else {
+                let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+                CloseHandle(handle);
+                if ok != 0 && len > 0 {
+                    Some(String::from_utf16_lossy(&buf[..len as usize]))
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(full_path) = resolved else {
+            continue;
+        };
+        let path_lower = full_path.to_ascii_lowercase();
+        if path_lower.contains("\\windows\\") || path_lower.contains("\\edgewebview\\") {
+            continue;
+        }
+        if !seen_paths.insert(path_lower) {
+            continue;
+        }
+        results.push((img.to_string(), full_path));
+    }
+
+    results
+}
 
 #[cfg(windows)]
 fn expand_win_env_vars(input: &str) -> String {
@@ -3442,31 +3662,90 @@ fn pick_exe_from_install_location(install_loc: &str, display_name: &str) -> Opti
     if !folder.is_dir() {
         return None;
     }
-    let entries = fs::read_dir(&folder).ok()?;
-    let mut candidates = Vec::new();
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_file() {
+
+    const PREFERRED_DIRS: &[&str] = &[
+        "current",
+        "bin",
+        "binaries",
+        "win64",
+        "win32",
+        "x64",
+        "game",
+        "client",
+        "application",
+        "release",
+    ];
+
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> = std::collections::VecDeque::new();
+    queue.push_back((folder.clone(), 0));
+    let mut visited_entries = 0usize;
+    let mut candidates: Vec<(PathBuf, usize, u64)> = Vec::new();
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(entries) = fs::read_dir(&dir) else {
             continue;
+        };
+        let mut app_subdirs: Vec<PathBuf> = Vec::new();
+        let mut other_subdirs: Vec<PathBuf> = Vec::new();
+
+        for entry in entries.flatten() {
+            visited_entries += 1;
+            if visited_entries > 250 {
+                break;
+            }
+            let p = entry.path();
+            if p.is_file() {
+                let ext_ok = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("exe"))
+                    .unwrap_or(false);
+                if !ext_ok {
+                    continue;
+                }
+                let fname = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if is_helper_or_noise_exe(&fname) {
+                    continue;
+                }
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                candidates.push((p, depth, size));
+            } else if p.is_dir() && depth < 3 {
+                let dname = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if dname.starts_with("app-") {
+                    app_subdirs.push(p);
+                } else if PREFERRED_DIRS.contains(&dname.as_str()) {
+                    other_subdirs.push(p);
+                } else if depth == 0 {
+                    // Support Unreal Engine layout: <SubDir>\Binaries\Win64\*.exe
+                    let ue_binaries = p.join("Binaries");
+                    if ue_binaries.is_dir() {
+                        other_subdirs.push(ue_binaries);
+                    }
+                }
+            }
         }
-        let ext_ok = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("exe"))
-            .unwrap_or(false);
-        if !ext_ok {
-            continue;
+
+        // Latest Squirrel app-* version first
+        app_subdirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+        if let Some(latest) = app_subdirs.into_iter().next() {
+            queue.push_back((latest, depth + 1));
         }
-        let stem = p
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if SKIP_EXE_PREFIXES.iter().any(|pfx| stem.starts_with(pfx)) {
-            continue;
+        for sub in other_subdirs {
+            queue.push_back((sub, depth + 1));
         }
-        candidates.push(p);
+        if visited_entries > 250 {
+            break;
+        }
     }
+
     if candidates.is_empty() {
         return None;
     }
@@ -3476,27 +3755,170 @@ fn pick_exe_from_install_location(install_loc: &str, display_name: &str) -> Opti
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
         .collect();
+    let name_tokens: Vec<String> = display_name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| t.len() >= 3)
+        .collect();
 
-    if !norm_name.is_empty() {
-        for cand in &candidates {
-            let stem: String = cand
+    let has_non_launcher = candidates.iter().any(|(p, _, _)| {
+        let s = p
+            .file_stem()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        !s.contains("launcher") && !s.contains("bootstrap")
+    });
+
+    candidates
+        .into_iter()
+        .max_by_key(|(cand, depth, size)| {
+            let raw_stem = cand
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
+                .to_ascii_lowercase();
+            let norm_stem: String = raw_stem
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric())
-                .map(|c| c.to_ascii_lowercase())
                 .collect();
-            if !stem.is_empty() && norm_name.contains(&stem) {
-                return Some(cand.to_string_lossy().to_string());
-            }
-        }
-    }
 
-    if candidates.len() == 1 {
-        return Some(candidates[0].to_string_lossy().to_string());
+            let mut score: i32 = 0;
+            if !norm_name.is_empty() && norm_stem == norm_name {
+                score += 120;
+            } else if !norm_name.is_empty()
+                && ((norm_stem.len() >= 3 && norm_name.contains(&norm_stem))
+                    || (norm_name.len() >= 3 && norm_stem.contains(&norm_name)))
+            {
+                score += 75;
+            }
+            if raw_stem.contains("-win64-shipping") || raw_stem.ends_with("-shipping") {
+                score += 50;
+            }
+            let mut token_bonus = 0;
+            for tok in &name_tokens {
+                if raw_stem.contains(tok) {
+                    token_bonus += 30;
+                }
+            }
+            score += token_bonus.min(60);
+            if has_non_launcher && (raw_stem.contains("launcher") || raw_stem.contains("bootstrap")) {
+                score -= 25;
+            }
+            if *size > 5 * 1024 * 1024 {
+                score += 20;
+            } else if *size > 1024 * 1024 {
+                score += 10;
+            }
+            if *depth <= 1 {
+                score += 5;
+            }
+            score
+        })
+        .map(|(p, _, _)| p.to_string_lossy().to_string())
+}
+
+#[cfg(not(windows))]
+fn list_running_user_processes_linux() -> Vec<(String, String)> {
+    const SYSTEM_SKIP: &[&str] = &[
+        "zhub",
+        "zhub-daemon",
+        "nfqws",
+        "nfqws2",
+        "sing-box",
+        "bash",
+        "sh",
+        "zsh",
+        "fish",
+        "dbus-daemon",
+        "pipewire",
+        "wireplumber",
+        "xdg-desktop-portal",
+        "systemd",
+    ];
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    let mut seen_paths = HashSet::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let pid_str = fname.to_string_lossy();
+        if !pid_str.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(target) = fs::read_link(entry.path().join("exe")) else {
+            continue;
+        };
+        let raw = target.to_string_lossy();
+        let cleaned = raw.strip_suffix(" (deleted)").unwrap_or(&raw).trim();
+        if cleaned.is_empty()
+            || cleaned.starts_with("/usr/lib/systemd")
+            || cleaned.starts_with("/sbin/")
+            || cleaned.starts_with("/usr/sbin/")
+        {
+            continue;
+        }
+        let proc_name = Path::new(cleaned)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let proc_lower = proc_name.to_ascii_lowercase();
+        if proc_name.is_empty()
+            || SYSTEM_SKIP.contains(&proc_lower.as_str())
+            || proc_lower.starts_with("gvfs")
+            || proc_lower.starts_with("xdg-desktop-portal")
+        {
+            continue;
+        }
+        if !seen_paths.insert(cleaned.to_string()) {
+            continue;
+        }
+        results.push((proc_name, cleaned.to_string()));
     }
-    None
+    results
+}
+
+fn unwrap_desktop_exec_tokens(tokens: &[String]) -> Option<String> {
+    const WRAPPERS: &[&str] = &["gamemoderun", "mangohud", "prime-run", "obs-gamecapture", "nohup"];
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        let base = tok.rsplit('/').next().unwrap_or(tok.as_str());
+        if base == "env" {
+            idx += 1;
+            while idx < tokens.len() {
+                let t = &tokens[idx];
+                if t == "--" {
+                    idx += 1;
+                    break;
+                }
+                if t == "-u" || t == "-C" {
+                    idx += 2;
+                    continue;
+                }
+                if t.starts_with('-') || t.contains('=') {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        if WRAPPERS.contains(&base) {
+            idx += 1;
+            while idx < tokens.len() && tokens[idx].starts_with('-') {
+                idx += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    tokens
+        .get(idx)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn tokenize_desktop_exec(exec_line: &str) -> Vec<String> {
@@ -3604,33 +4026,7 @@ pub fn parse_desktop_entry_exec(content: &str) -> Option<String> {
     }
 
     let tokens = tokenize_desktop_exec(&exec_line);
-    let mut idx = 0usize;
-    if let Some(first) = tokens.first() {
-        if first == "env" || first.ends_with("/env") {
-            idx += 1;
-            while idx < tokens.len() {
-                let tok = &tokens[idx];
-                if tok == "--" {
-                    idx += 1;
-                    break;
-                }
-                if tok == "-u" || tok == "-C" {
-                    idx += 2;
-                    continue;
-                }
-                if tok.starts_with('-') || tok.contains('=') {
-                    idx += 1;
-                    continue;
-                }
-                break;
-            }
-        }
-    }
-
-    tokens
-        .get(idx)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    unwrap_desktop_exec_tokens(&tokens)
 }
 
 pub fn list_installed_apps() -> Vec<InstalledApp> {
@@ -3703,20 +4099,36 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
                 let install_loc = child
                     .get_value::<String, _>("InstallLocation")
                     .unwrap_or_default();
+                let uninstall_str = child
+                    .get_value::<String, _>("UninstallString")
+                    .or_else(|_| child.get_value::<String, _>("QuietUninstallString"))
+                    .unwrap_or_default();
 
                 let mut exe_path = clean_win_exe_path(&display_icon);
+                let name_lower = name.to_ascii_lowercase();
                 if let Some(ref p) = exe_path {
                     let fname = Path::new(p)
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    if SKIP_EXE_PREFIXES.iter().any(|pfx| fname.starts_with(pfx)) {
+                    if is_helper_or_noise_exe(&fname)
+                        || is_generic_display_icon_exe(&fname, &name_lower)
+                    {
                         exe_path = None;
                     }
                 }
-                if exe_path.is_none() && !install_loc.trim().is_empty() {
-                    exe_path = pick_exe_from_install_location(&install_loc, &name);
+                let fallback_dir = if install_loc.trim().is_empty() {
+                    clean_win_exe_path(&uninstall_str)
+                        .and_then(|u| PathBuf::from(u).parent().map(|d| d.to_path_buf()))
+                        .filter(|d| !is_system_or_root_dir(d))
+                        .map(|d| d.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                } else {
+                    install_loc.clone()
+                };
+                if exe_path.is_none() && !fallback_dir.trim().is_empty() {
+                    exe_path = pick_exe_from_install_location(&fallback_dir, &name);
                 }
 
                 let (process, path, detected_process) = if let Some(ref p) = exe_path {
@@ -3753,6 +4165,102 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
                     icon,
                     detected_process,
                     source: source.to_string(),
+                });
+            }
+        }
+
+        // Scan App Paths registry entries for standalone apps not listed in Uninstall
+        for (hive, subkey_path) in [
+            (
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+            ),
+            (
+                HKEY_CURRENT_USER,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+            ),
+        ] {
+            let Ok(root) = RegKey::predef(hive).open_subkey_with_flags(subkey_path, KEY_READ)
+            else {
+                continue;
+            };
+            for subkey_name in root.enum_keys().flatten() {
+                let Ok(child) = root.open_subkey_with_flags(&subkey_name, KEY_READ) else {
+                    continue;
+                };
+                let Ok(raw_exe) = child.get_value::<String, _>("") else {
+                    continue;
+                };
+                let Some(exe_path) = clean_win_exe_path(&raw_exe) else {
+                    continue;
+                };
+                let p = Path::new(&exe_path);
+                if !p.is_file() {
+                    continue;
+                }
+                if let Some(parent) = p.parent() {
+                    if is_system_or_root_dir(parent) {
+                        continue;
+                    }
+                }
+                let fname = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let fname_lower = fname.to_ascii_lowercase();
+                if is_helper_or_noise_exe(&fname_lower) {
+                    continue;
+                }
+                let lower_path = exe_path.to_ascii_lowercase();
+                if !seen_paths.insert(lower_path) {
+                    continue;
+                }
+                let display = derive_display_name_from_exe_path(p);
+                apps.push(InstalledApp {
+                    name: display,
+                    process: fname,
+                    path: exe_path.clone(),
+                    icon: exe_path,
+                    detected_process: true,
+                    source: "app-paths".to_string(),
+                });
+            }
+        }
+
+        // Merge currently running user processes (upgrades undetected entries + surfaces new apps)
+        for (proc_name, full_path) in list_running_user_processes_win() {
+            let lower_full = full_path.to_ascii_lowercase();
+            let mut upgraded = false;
+            for app in &mut apps {
+                if !app.detected_process && !app.path.is_empty() {
+                    let prefix = app.path.trim().trim_end_matches(&['\\', '/'][..]).to_ascii_lowercase();
+                    if !prefix.is_empty()
+                        && (lower_full.starts_with(&format!("{prefix}\\"))
+                            || lower_full.starts_with(&format!("{prefix}/")))
+                    {
+                        app.process = proc_name.clone();
+                        app.path = full_path.clone();
+                        app.detected_process = true;
+                        app.source = "running".to_string();
+                        seen_paths.insert(lower_full.clone());
+                        upgraded = true;
+                        break;
+                    }
+                }
+            }
+            if upgraded {
+                continue;
+            }
+            if seen_paths.insert(lower_full) {
+                let display = derive_display_name_from_exe_path(Path::new(&full_path));
+                apps.push(InstalledApp {
+                    name: display,
+                    process: proc_name,
+                    path: full_path.clone(),
+                    icon: full_path,
+                    detected_process: true,
+                    source: "running".to_string(),
                 });
             }
         }
@@ -3898,6 +4406,20 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
                     icon,
                     detected_process,
                     source: "desktop".to_string(),
+                });
+            }
+        }
+
+        for (proc_name, full_path) in list_running_user_processes_linux() {
+            let key = proc_name.to_ascii_lowercase();
+            if seen.insert(key) {
+                apps.push(InstalledApp {
+                    name: proc_name.clone(),
+                    process: proc_name,
+                    path: full_path,
+                    icon: String::new(),
+                    detected_process: true,
+                    source: "running".to_string(),
                 });
             }
         }
@@ -5072,4 +5594,391 @@ pub fn tunnel_octets() -> Option<(u64, u64)> {
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     None
+}
+
+/// Checks for common DPI bypass conflicts (duplicate/competing tools, IPv6 leak,
+/// disabled TCP timestamps on Windows, dual nftables tables on Linux, DoH/DoT with SNI hosts).
+pub fn check_network_conflicts(
+    zapret_active: bool,
+    active_uses_ts: bool,
+    sni_hosts_active: bool,
+) -> Vec<crate::types::DiagnosticItem> {
+    let mut items = Vec::new();
+
+    // 1. Conflicting DPI bypass processes
+    let conflicts = detect_conflicting_dpi_processes(zapret_active);
+    if !conflicts.is_empty() {
+        items.push(crate::types::DiagnosticItem {
+            id: "dpi_conflict".to_string(),
+            label: "Conflicting DPI bypass process".to_string(),
+            ok: false,
+            detail: format!("Detected: {}", conflicts.join(", ")),
+            severity: "warn".to_string(),
+        });
+    }
+
+    // 2. Global IPv6 route check (zero packets sent)
+    let ipv6_global = std::net::UdpSocket::bind("[::]:0")
+        .and_then(|s| s.connect("[2606:4700:4700::1111]:443"))
+        .is_ok();
+    if ipv6_global {
+        items.push(crate::types::DiagnosticItem {
+            id: "ipv6_active".to_string(),
+            label: "IPv6 route active".to_string(),
+            ok: true,
+            detail: "IPv6 connectivity detected — some sites may bypass IPv4-only Zapret rules."
+                .to_string(),
+            severity: "info".to_string(),
+        });
+    }
+
+    // 3. Windows TCP Timestamps check when active strategy relies on ts fooling
+    #[cfg(windows)]
+    if active_uses_ts {
+        let netsh = std::env::var_os("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32").join("netsh.exe"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\netsh.exe"));
+        if let Ok(out) = Command::new(netsh)
+            .args(["interface", "tcp", "show", "global"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            let has_disabled_ts = text.lines().any(|l| {
+                (l.contains("timestamp") || l.contains("отметки времени"))
+                    && (l.contains("disabled") || l.contains("отключ"))
+            });
+            if has_disabled_ts {
+                items.push(crate::types::DiagnosticItem {
+                    id: "tcp_timestamps_disabled".to_string(),
+                    label: "RFC 1323 Timestamps disabled".to_string(),
+                    ok: false,
+                    detail: "Active strategy uses ts fooling. ZHub will auto-enable timestamps on Zapret start."
+                        .to_string(),
+                    severity: "warn".to_string(),
+                });
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = active_uses_ts;
+
+    // 4. DoH / DoT hint when SNI hosts overrides are enabled
+    if sni_hosts_active {
+        let doh_detected = detect_system_doh_dot();
+        if doh_detected {
+            items.push(crate::types::DiagnosticItem {
+                id: "doh_hosts_conflict".to_string(),
+                label: "Encrypted DNS (DoH/DoT) enabled".to_string(),
+                ok: true,
+                detail: "Encrypted DNS may ignore hosts entries used by SNI proxy mode."
+                    .to_string(),
+                severity: "warn".to_string(),
+            });
+        }
+    }
+
+    // 5. Linux dual/conflicting nftables check
+    #[cfg(target_os = "linux")]
+    {
+        let nft_bin = ["/usr/sbin/nft", "/sbin/nft", "nft"]
+            .into_iter()
+            .find(|p| *p == "nft" || Path::new(p).is_file())
+            .unwrap_or("nft");
+        if let Ok(out) = Command::new(nft_bin)
+            .args(["list", "tables"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let has_v1 = text.lines().any(|l| l.trim().ends_with(" zapret"));
+            let has_v2 = text.lines().any(|l| l.trim().ends_with(" zapret2"));
+            let has_zhub = text.lines().any(|l| l.trim().ends_with(" zhub_zapret"));
+            if (has_v1 && has_v2) || (has_zhub && (has_v1 || has_v2)) {
+                items.push(crate::types::DiagnosticItem {
+                    id: "dual_nftables".to_string(),
+                    label: "Conflicting zapret nftables tables exist".to_string(),
+                    ok: false,
+                    detail: "Use clean reinstall in Settings if packets get dropped or filtered twice."
+                        .to_string(),
+                    severity: "warn".to_string(),
+                });
+            }
+        }
+    }
+
+    items
+}
+
+fn detect_conflicting_dpi_processes(zapret_active: bool) -> Vec<String> {
+    let mut found = Vec::new();
+    #[cfg(windows)]
+    {
+        let tasklist = std::env::var_os("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32").join("tasklist.exe"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\tasklist.exe"));
+        if let Ok(out) = Command::new(tasklist)
+            .args(["/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut winws_count = 0usize;
+            for line in text.lines() {
+                let first = line
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches('"')
+                    .to_ascii_lowercase();
+                if matches!(first.as_str(), "goodbyedpi.exe" | "ciadpi.exe" | "byedpi.exe") {
+                    if !found.contains(&first) {
+                        found.push(first);
+                    }
+                } else if matches!(first.as_str(), "winws.exe" | "winws2.exe") {
+                    winws_count += 1;
+                }
+            }
+            if (!zapret_active && winws_count > 0) || winws_count > 1 {
+                found.push(format!("winws ({winws_count})"));
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut nfqws_count = 0usize;
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let Ok(comm) = fs::read_to_string(entry.path().join("comm")) else {
+                    continue;
+                };
+                let c = comm.trim().to_ascii_lowercase();
+                if matches!(c.as_str(), "byedpi" | "ciadpi" | "youtubeunblock") {
+                    if !found.contains(&c) {
+                        found.push(c);
+                    }
+                } else if matches!(c.as_str(), "nfqws" | "nfqws2") {
+                    nfqws_count += 1;
+                }
+            }
+        }
+        if (!zapret_active && nfqws_count > 0) || nfqws_count > 1 {
+            found.push(format!("nfqws ({nfqws_count})"));
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = zapret_active;
+    found
+}
+
+fn detect_system_doh_dot() -> bool {
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_LOCAL_MACHINE;
+        use winreg::RegKey;
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        if let Ok(key) = hklm.open_subkey(r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters") {
+            if let Ok(val) = key.get_value::<u32, _>("EnableAutoDoh") {
+                return val > 0;
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/etc/systemd/resolved.conf")
+            .map(|txt| {
+                txt.lines().any(|l| {
+                    let t = l.trim();
+                    !t.starts_with('#')
+                        && t.replace(' ', "")
+                            .eq_ignore_ascii_case("DNSOverTLS=yes")
+                })
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Parses ICMP ping RTT (ms) from Windows (EN/RU/localized, IPv4 & IPv6) or Linux `ping` output.
+/// Rejects unreachable/timeout lines and summary stats lines.
+pub fn parse_icmp_ping_ms(output: &str) -> Option<u32> {
+    let re = regex::Regex::new(r"(?i)(?:time|время|zeit|temps)\s*([=<])\s*(\d+(?:\.\d+)?)\s*(?:ms|мс)").ok()?;
+    for line in output.lines() {
+        let low = line.to_ascii_lowercase();
+        let line_low = line.to_lowercase();
+        if low.contains("unreachable")
+            || low.contains("timed out")
+            || low.contains("general failure")
+            || low.contains("minimum")
+            || low.contains("maximum")
+            || low.contains("average")
+            || low.contains("rtt min/avg")
+            || line_low.contains("недоступен")
+            || line_low.contains("превышен")
+            || line_low.contains("минимум")
+            || line_low.contains("максимум")
+            || line_low.contains("среднее")
+        {
+            continue;
+        }
+        let Some(caps) = re.captures(line) else {
+            continue;
+        };
+        let cmp = caps.get(1)?.as_str();
+        if cmp == "<" {
+            return Some(1);
+        }
+        let num: f64 = caps.get(2)?.as_str().parse().ok()?;
+        return Some((num.round() as u32).max(1));
+    }
+    None
+}
+
+/// Sends a single ICMP echo request to a validated `IpAddr` and returns the measured RTT in ms.
+pub async fn icmp_ping_ip(ip: std::net::IpAddr, timeout_ms: u32) -> Result<u32, String> {
+    let ip_str = ip.to_string();
+    let wall_timeout = Duration::from_millis(timeout_ms as u64 + 1500);
+
+    #[cfg(windows)]
+    let out = {
+        let ping_exe = std::env::var_os("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32").join("PING.EXE"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\PING.EXE"));
+        let mut cmd = tokio::process::Command::new(ping_exe);
+        cmd.args([
+            "-n",
+            "1",
+            "-w",
+            &timeout_ms.to_string(),
+            if ip.is_ipv6() { "-6" } else { "-4" },
+            &ip_str,
+        ]);
+        cmd.kill_on_drop(true);
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        tokio::time::timeout(wall_timeout, cmd.output())
+            .await
+            .map_err(|_| format!("ICMP timeout after {}ms", timeout_ms))?
+            .map_err(|e| format!("failed to run ping: {e}"))?
+    };
+
+    #[cfg(not(windows))]
+    let out = {
+        let secs = timeout_ms.div_ceil(1000).max(1);
+        let mut cmd = tokio::process::Command::new("ping");
+        cmd.env("LC_ALL", "C").args([
+            "-c",
+            "1",
+            "-W",
+            &secs.to_string(),
+            if ip.is_ipv6() { "-6" } else { "-4" },
+            &ip_str,
+        ]);
+        cmd.kill_on_drop(true);
+        tokio::time::timeout(wall_timeout, cmd.output())
+            .await
+            .map_err(|_| format!("ICMP timeout after {}ms", timeout_ms))?
+            .map_err(|e| format!("failed to run ping: {e}"))?
+    };
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if out.status.success() {
+        if let Some(ms) = parse_icmp_ping_ms(&stdout) {
+            return Ok(ms);
+        }
+    }
+    Err("ICMP timeout or unreachable".to_string())
+}
+
+#[cfg(test)]
+mod process_detection_tests {
+    use super::*;
+
+    #[test]
+    fn parse_icmp_ping_ms_handles_en_ru_linux_and_rejects_unreachable() {
+        assert_eq!(
+            parse_icmp_ping_ms("Reply from 162.159.192.1: bytes=32 time=37ms TTL=54"),
+            Some(37)
+        );
+        assert_eq!(
+            parse_icmp_ping_ms("Reply from 2606:4700::1: time=14ms"),
+            Some(14)
+        );
+        assert_eq!(
+            parse_icmp_ping_ms("Reply from 127.0.0.1: bytes=32 time<1ms TTL=128"),
+            Some(1)
+        );
+        assert_eq!(
+            parse_icmp_ping_ms("Ответ от 188.114.96.1: число байт=32 время=11мс TTL=54"),
+            Some(11)
+        );
+        assert_eq!(
+            parse_icmp_ping_ms("Ответ от 127.0.0.1: число байт=32 время<1мс TTL=128"),
+            Some(1)
+        );
+        assert_eq!(
+            parse_icmp_ping_ms("64 bytes from 188.114.96.1: icmp_seq=1 ttl=54 time=11.4 ms"),
+            Some(11)
+        );
+        assert_eq!(
+            parse_icmp_ping_ms("Minimum = 11ms, Maximum = 11ms, Average = 11ms"),
+            None
+        );
+        assert_eq!(
+            parse_icmp_ping_ms("Reply from 192.168.1.1: Destination host unreachable."),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_desktop_entry_exec_unwraps_game_wrappers() {
+        let desktop = "[Desktop Entry]\nType=Application\nName=CS2\nExec=gamemoderun mangohud /usr/bin/cs2 -steam\n";
+        assert_eq!(parse_desktop_entry_exec(desktop).as_deref(), Some("/usr/bin/cs2"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pick_exe_handles_squirrel_unreal_and_multi_exe_layouts() {
+        // 1. Squirrel layout (Update.exe + app-1.0.9178\Discord.exe)
+        let dir1 = tempfile::tempdir().unwrap();
+        fs::write(dir1.path().join("Update.exe"), b"x").unwrap();
+        let app_sub = dir1.path().join("app-1.0.9178");
+        fs::create_dir_all(&app_sub).unwrap();
+        let discord_exe = app_sub.join("Discord.exe");
+        fs::write(&discord_exe, b"xx").unwrap();
+        let picked1 = pick_exe_from_install_location(&dir1.path().to_string_lossy(), "Discord");
+        assert!(picked1.as_deref().unwrap_or("").ends_with("Discord.exe"));
+
+        // 2. Unreal Engine layout (CrashReportClient.exe + PioneerGame\Binaries\Win64\PioneerGame-Win64-Shipping.exe)
+        let dir2 = tempfile::tempdir().unwrap();
+        fs::write(dir2.path().join("CrashReportClient.exe"), b"x").unwrap();
+        let ue_dir = dir2.path().join("PioneerGame").join("Binaries").join("Win64");
+        fs::create_dir_all(&ue_dir).unwrap();
+        fs::write(ue_dir.join("PioneerGame-Win64-Shipping.exe"), vec![0u8; 2048]).unwrap();
+        let picked2 = pick_exe_from_install_location(&dir2.path().to_string_lossy(), "ARC Raiders");
+        assert!(picked2
+            .as_deref()
+            .unwrap_or("")
+            .ends_with("PioneerGame-Win64-Shipping.exe"));
+
+        // 3. Multi-exe layout (AppName.exe + AppNameHelper.exe + unins000.exe)
+        let dir3 = tempfile::tempdir().unwrap();
+        fs::write(dir3.path().join("unins000.exe"), b"x").unwrap();
+        fs::write(dir3.path().join("AppNameHelper.exe"), b"x").unwrap();
+        fs::write(dir3.path().join("AppName.exe"), vec![0u8; 2048]).unwrap();
+        let picked3 = pick_exe_from_install_location(&dir3.path().to_string_lossy(), "AppName");
+        assert!(picked3.as_deref().unwrap_or("").ends_with("AppName.exe"));
+    }
 }

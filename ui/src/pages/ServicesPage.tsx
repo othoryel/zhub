@@ -1,16 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Activity,
   Check,
   ChevronDown,
-  Clock,
   Eye,
   Globe,
   Loader2,
   Plus,
   RefreshCw,
   Search,
-  Sliders,
   Star,
   Trash2,
   Undo2,
@@ -21,16 +18,14 @@ import { Hint } from '../components/Hint';
 import { Select, type SelectOption } from '../components/Select';
 import {
   Button,
-  Disclosure,
   PageHeader,
   SectionCard,
   StatusBadge,
-  Switch,
   Tabs,
   Tooltip,
   type TabItem,
 } from '../components/ui';
-import { formatCountdown, formatInterval, t, type ResolvedLang } from '../i18n';
+import { formatInterval, t, type ResolvedLang } from '../i18n';
 import { useZhubStore, type ServicesTabId } from '../store';
 import type { SiteFixDecision, WatchEntry } from '../types';
 import {
@@ -41,8 +36,6 @@ import {
 import { customHost } from '../utils/siteChecks';
 import { AddressCheck, watchEntryDomain } from './AddressCheck';
 import { addSite, CustomDomains, ServiceDetails, siteRoot, type DomainSaved } from './CustomDomains';
-
-const INTERVAL_PRESETS = [5, 10, 15, 30, 60, 120, 180, 360, 720, 1440];
 
 type FilterTab = 'all' | 'monitored' | 'favorites' | 'custom' | 'issues';
 
@@ -300,10 +293,10 @@ function WatchlistSection({ onSaved }: { onSaved: DomainSaved }) {
     ? [
         'Добавьте сайт по адресу или выберите сервис из каталога. ZHub запомнит его и покажет статус рядом с названием.',
         !autoFix
-          ? 'Чтобы ZHub следил за списком, включите «Автофикс сайтов» в Настройках и «Автопроверку в фоне» выше.'
+          ? 'Чтобы ZHub следил за списком, включите «Автофикс сайтов» в Настройках и «Автопроверку» в разделе «Запрет → Стратегии».'
           : scheduled
             ? `В режиме «Автовыбор» ZHub проверяет сайты каждые ${interval}.`
-            : 'Проверки по расписанию выключены. Включите «Автопроверку в фоне» выше или нажмите «Проверить все».',
+            : 'Проверки по расписанию выключены. Включите автопроверку в разделе «Запрет → Стратегии» или нажмите «Проверить все».',
         'При сбое ZHub может сменить общую стратегию Zapret, а если не поможет — направит только этот домен через VPN.',
       ]
     : [
@@ -539,8 +532,6 @@ export function ServicesPage() {
   const [filterTab, setFilterTab] = useState<FilterTab>('all');
   const [checkingAll, setCheckingAll] = useState(false);
   const [checkingId, setCheckingId] = useState<string | null>(null);
-  const [customOpen, setCustomOpen] = useState(false);
-  const [customMinutes, setCustomMinutes] = useState('');
   const [customSitesOpen, setCustomSitesOpen] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
@@ -561,21 +552,6 @@ export function ServicesPage() {
     setExpanded(item?.id ?? '');
     setServicesTab('catalog');
   };
-
-  const intervalOptions: SelectOption[] = useMemo(() => {
-    const base = INTERVAL_PRESETS.map((m) => ({
-      value: String(m),
-      label: formatInterval(lang, m),
-    }));
-    if (state && !INTERVAL_PRESETS.includes(state.check_interval_minutes)) {
-      base.unshift({
-        value: String(state.check_interval_minutes),
-        label: formatInterval(lang, state.check_interval_minutes),
-      });
-    }
-    base.push({ value: 'custom', label: t(lang, 'services.intervalCustomOption') });
-    return base;
-  }, [lang, state]);
 
   const customRootSet = useMemo(
     () => new Set((state?.custom_domains ?? []).map(siteRoot)),
@@ -662,14 +638,6 @@ export function ServicesPage() {
       : [...state.monitored_services, id];
     void updateSettings({ monitored_services: next });
   };
-  const commitCustomInterval = () => {
-    const parsed = parseInt(customMinutes.trim(), 10);
-    if (Number.isNaN(parsed)) return;
-    const clamped = Math.max(5, Math.min(1440, parsed));
-    setCustomMinutes('');
-    setCustomOpen(false);
-    void updateSettings({ check_interval_minutes: clamped });
-  };
   const handleCheck = async (failedOnly: boolean) => {
     if (checkingAll || checkingId !== null || state.scan.running) return;
     setCheckingAll(true);
@@ -719,165 +687,6 @@ export function ServicesPage() {
           />
         }
       />
-
-      {/* Collapsible Automation Strip (reclaims vertical space above the catalog) */}
-      <Disclosure
-        variant="card"
-        icon={<Clock className="w-4 h-4" strokeWidth={1.6} aria-hidden="true" />}
-        title={ru ? 'Автопроверка и восстановление' : 'Background checks & recovery'}
-        subtitle={
-          state.auto_check
-            ? ru
-              ? `Каждые ${formatInterval(lang, state.check_interval_minutes)} · Автоподбор ${state.auto_strategy ? 'вкл' : 'выкл'} · след. ${formatCountdown(lang, state.next_check_at)}`
-              : `Every ${formatInterval(lang, state.check_interval_minutes)} · Auto-strategy ${state.auto_strategy ? 'on' : 'off'} · next ${formatCountdown(lang, state.next_check_at)}`
-            : ru
-              ? 'Фоновые проверки выключены'
-              : 'Background checks off'
-        }
-        status={
-          <StatusBadge
-            tone={state.auto_check ? 'ok' : 'muted'}
-            dot
-            label={state.auto_check ? t(lang, 'common.on') : t(lang, 'common.off')}
-          />
-        }
-      >
-        <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-[var(--border-subtle)]">
-          <div className="px-4 py-3 flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5 text-[13px] font-medium text-[var(--text-primary)]">
-                <Clock className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" strokeWidth={1.6} aria-hidden="true" />
-                <span className="truncate">{t(lang, 'services.autoCheck')}</span>
-              </div>
-              <p className="text-[11.5px] text-[var(--text-tertiary)] mt-0.5 leading-snug">
-                {t(lang, 'services.autoCheckDesc')}
-              </p>
-            </div>
-            <Switch
-              checked={state.auto_check}
-              onChange={(next) => void updateSettings({ auto_check: next })}
-              ariaLabel={t(lang, 'services.autoCheck')}
-            />
-          </div>
-
-          <div className="px-4 py-3 flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5 text-[13px] font-medium text-[var(--text-primary)]">
-                <Sliders className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" strokeWidth={1.6} aria-hidden="true" />
-                <span className="truncate">{t(lang, 'strategies.autoStrategy')}</span>
-              </div>
-              <p className="text-[11.5px] text-[var(--text-tertiary)] mt-0.5 leading-snug">
-                {t(
-                  lang,
-                  state.mode === 'combined' ? 'combined.scanHint' : 'strategies.autoStrategyDesc',
-                )}
-              </p>
-            </div>
-            <Switch
-              checked={state.auto_strategy}
-              onChange={(next) => void updateSettings({ auto_strategy: next })}
-              ariaLabel={t(lang, 'strategies.autoStrategy')}
-            />
-          </div>
-
-          <div className="px-4 py-3 flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5 text-[13px] font-medium text-[var(--text-primary)]">
-                <Activity className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" strokeWidth={1.6} aria-hidden="true" />
-                <span className="truncate">{t(lang, 'settings.notifications')}</span>
-              </div>
-              <p className="text-[11.5px] text-[var(--text-tertiary)] mt-0.5 leading-snug">
-                {t(lang, 'settings.notificationsDesc')}
-              </p>
-            </div>
-            <Switch
-              checked={state.notifications}
-              onChange={(next) => void updateSettings({ notifications: next })}
-              ariaLabel={t(lang, 'settings.notifications')}
-            />
-          </div>
-        </div>
-
-        <div className="px-4 py-2.5 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span className="text-[12.5px] text-[var(--text-secondary)]">
-              {t(lang, 'services.interval')}
-            </span>
-            <div className="w-[164px]">
-              <Select
-                value={customOpen ? 'custom' : String(state.check_interval_minutes)}
-                onChange={(val) => {
-                  if (val === 'custom') {
-                    setCustomMinutes(String(state.check_interval_minutes));
-                    setCustomOpen(true);
-                    return;
-                  }
-                  setCustomOpen(false);
-                  setCustomMinutes('');
-                  void updateSettings({ check_interval_minutes: Number(val) });
-                }}
-                options={intervalOptions}
-                disabled={!state.auto_check}
-                ariaLabel={t(lang, 'services.interval')}
-              />
-            </div>
-
-            {customOpen ? (
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="number"
-                  min={5}
-                  max={1440}
-                  spellCheck={false}
-                  value={customMinutes}
-                  disabled={!state.auto_check}
-                  onChange={(e) => setCustomMinutes(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') commitCustomInterval();
-                    if (e.key === 'Escape') {
-                      setCustomOpen(false);
-                      setCustomMinutes('');
-                    }
-                  }}
-                  placeholder={t(lang, 'services.intervalCustomPlaceholder')}
-                  aria-label={t(lang, 'services.intervalCustomOption')}
-                  className="input-field !w-[88px] font-mono tabular-nums"
-                />
-                <span className="text-[12px] text-[var(--text-secondary)]">
-                  {t(lang, 'services.intervalCustomUnit')}
-                </span>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={!state.auto_check || !customMinutes.trim()}
-                  onClick={commitCustomInterval}
-                >
-                  {t(lang, 'common.apply')}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  iconOnly
-                  aria-label={t(lang, 'common.cancel')}
-                  tooltip={t(lang, 'common.cancel')}
-                  onClick={() => {
-                    setCustomOpen(false);
-                    setCustomMinutes('');
-                  }}
-                >
-                  <X className="w-4 h-4" strokeWidth={1.6} aria-hidden="true" />
-                </Button>
-              </div>
-            ) : null}
-          </div>
-
-          <span className="font-mono text-[12px] tabular-nums text-[var(--text-tertiary)]">
-            {state.auto_check
-              ? `${t(lang, 'home.nextCheck')}: ${formatCountdown(lang, state.next_check_at)}`
-              : t(lang, 'common.off')}
-          </span>
-        </div>
-      </Disclosure>
 
       <Tabs
         items={pageTabs}

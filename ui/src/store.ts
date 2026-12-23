@@ -175,6 +175,11 @@ interface ZhubStore {
   updateSettings: (patch: SettingsPatch) => Promise<void>;
   updateGameSettings: (patch: GameSettingsPatch) => Promise<void>;
   applyGameFix: (fixId: string, enabled: boolean, applyRecommended: boolean) => Promise<void>;
+  setTwitch1080pMode: (mode: 'off' | 'vpn' | 'sni_proxy', customIp?: string, services?: string[]) => Promise<boolean>;
+  checkTwitchSni: (customIp?: string) => Promise<import('./types').TwitchSniProbeResult | null>;
+  generateWarpProfile: (format?: 'wireguard' | 'amneziawg') => Promise<boolean>;
+  runTargetedScan: (favoritesOnly: boolean, targetDomain?: string) => Promise<void>;
+  reinstallZapret: () => Promise<boolean>;
   updateFlowsealIpset: () => Promise<void>;
   testGameFixes: () => Promise<void>;
   probeCustomGameServer: (address: string) => Promise<CustomServerProbeResult | null>;
@@ -503,6 +508,159 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
     } catch (err) {
       const msg = extractErrorMessage(err);
       get().showToast(t(get().lang, 'toast.errorPrefix', { msg }), 'error');
+    }
+  },
+
+  async setTwitch1080pMode(mode: 'off' | 'vpn' | 'sni_proxy', customIp?: string, services?: string[]) {
+    const prevMode = get().state?.game_settings?.twitch_1080p_mode ?? 'off';
+    try {
+      const next = await api.setTwitch1080pMode(mode, customIp, services);
+      get().applyState(next);
+      if (mode === 'off' && prevMode === 'off' && services !== undefined) {
+        return true;
+      }
+      const ru = get().lang === 'ru';
+      const noServicesSelected =
+        next.game_settings.twitch_1080p_mode !== 'off' &&
+        (next.game_settings.geo_services?.length ?? 0) === 0;
+      const msg = noServicesSelected
+        ? ru
+          ? 'Режим выбран — отметьте нужные сервисы ниже'
+          : 'Mode selected — choose services below'
+        : next.game_settings.twitch_1080p_mode === 'vpn'
+          ? ru
+            ? 'Обход геоблокировок включён через VPN'
+            : 'Geo-bypass enabled via VPN split-routing'
+          : next.game_settings.twitch_1080p_mode === 'sni_proxy'
+            ? ru
+              ? `Обход геоблокировок включён через SNI-прокси ${next.game_settings.twitch_sni_active_ip ?? ''}`.trim()
+              : `Geo-bypass enabled via SNI proxy ${next.game_settings.twitch_sni_active_ip ?? ''}`.trim()
+            : ru
+              ? 'Обход геоблокировок выключен'
+              : 'Geo-bypass disabled';
+      get().showToast(msg, noServicesSelected ? 'info' : 'ok');
+      return true;
+    } catch (err) {
+      const msg = extractErrorMessage(err);
+      get().showToast(t(get().lang, 'toast.errorPrefix', { msg }), 'error');
+      return false;
+    }
+  },
+
+  async generateWarpProfile(format: 'wireguard' | 'amneziawg' = 'amneziawg') {
+    try {
+      const next = await api.generateWarpProfile(format);
+      get().applyState(next);
+      get().showToast(
+        get().lang === 'ru'
+          ? 'Профиль Cloudflare WARP (AmneziaWG) создан'
+          : 'Cloudflare WARP (AmneziaWG) profile created',
+        'ok',
+      );
+      return true;
+    } catch (err) {
+      const msg = extractErrorMessage(err);
+      get().showToast(t(get().lang, 'toast.errorPrefix', { msg }), 'error');
+      return false;
+    }
+  },
+
+  async runTargetedScan(favoritesOnly: boolean, targetDomain?: string) {
+    const cur = get().state;
+    const lang = get().lang;
+    if (cur?.mode === 'vpn') {
+      get().showToast(t(lang, 'combined.strategyHint'), 'info');
+      return;
+    }
+    if (cur?.scan.running) {
+      return;
+    }
+    set((s) => ({
+      scanSummaryDismissed: false,
+      state: s.state
+        ? {
+            ...s.state,
+            busy: 'failover',
+            scan: {
+              ...s.state.scan,
+              running: true,
+              done: 0,
+              total: 0,
+              current: '',
+              current_id: '',
+              started_at: Math.floor(Date.now() / 1000),
+              finished_at: null,
+              phase: 'control',
+              quick: false,
+              entries: [],
+            },
+          }
+        : null,
+    }));
+    get().showToast(t(lang, 'toast.scanStarted'), 'info');
+    try {
+      const next = await api.runTargetedScan(favoritesOnly, targetDomain);
+      get().applyState(next);
+      if (next.scan.phase === 'aborted') {
+        get().showToast(t(lang, 'scan.summaryAborted'), 'error');
+      } else if (next.scan.best_strategy_name) {
+        get().showToast(
+          t(lang, 'scan.selectedToast', { name: next.scan.best_strategy_name }),
+          'ok',
+        );
+      }
+    } catch (err) {
+      const msg = extractErrorMessage(err);
+      set((s) => ({
+        state: s.state
+          ? {
+              ...s.state,
+              busy: '',
+              scan: { ...s.state.scan, running: false },
+            }
+          : null,
+      }));
+      get().showToast(t(lang, 'toast.errorPrefix', { msg }), 'error');
+    }
+  },
+
+  async reinstallZapret() {
+    try {
+      const next = await api.reinstallZapret();
+      get().applyState(next);
+      get().showToast(
+        get().lang === 'ru' ? 'Zapret переустановлен начисто' : 'Zapret reinstalled cleanly',
+        'ok',
+      );
+      return true;
+    } catch (err) {
+      const msg = extractErrorMessage(err);
+      get().showToast(t(get().lang, 'toast.errorPrefix', { msg }), 'error');
+      return false;
+    }
+  },
+
+  async checkTwitchSni(customIp?: string) {
+    try {
+      const res = await api.checkTwitchSni(customIp);
+      const refreshed = await api.getState();
+      get().applyState(refreshed);
+      const ru = get().lang === 'ru';
+      get().showToast(
+        res.ok
+          ? ru
+            ? `SNI-прокси ${res.ip} работает (${res.ms} мс)`
+            : `SNI proxy ${res.ip} verified (${res.ms} ms)`
+          : ru
+            ? `SNI-прокси ${res.ip} недоступен: ${res.detail}`
+            : `SNI proxy ${res.ip} failed: ${res.detail}`,
+        res.ok ? 'ok' : 'error',
+      );
+      return res;
+    } catch (err) {
+      const msg = extractErrorMessage(err);
+      get().showToast(t(get().lang, 'toast.errorPrefix', { msg }), 'error');
+      return null;
     }
   },
 

@@ -229,3 +229,111 @@ test('CustomDomains renders safely when related probe URL is malformed', async (
   assert.ok(html.length > 50);
   assert.doesNotMatch(html, />undefined<|>NaN</);
 });
+
+test('GamesPage renders Twitch 1080p hybrid modes cleanly in ru and en', async () => {
+  for (const lang of ['ru', 'en']) {
+    for (const mode of ['off', 'vpn', 'sni_proxy']) {
+      const state = structuredClone(sample);
+      state.ui_prefs.language = lang;
+      state.game_settings.twitch_1080p_mode = mode;
+      state.game_settings.geo_services = mode === 'off' ? [] : ['twitch_1080p'];
+      state.game_settings.twitch_sni_active_ip = mode === 'sni_proxy' ? '143.20.64.192' : null;
+      state.game_settings.twitch_sni_last_ms = mode === 'sni_proxy' ? 94 : null;
+      const html = await render('Games', lang, state);
+      assert.ok(html.includes('Twitch 1080p'));
+      if (mode === 'sni_proxy') {
+        assert.ok(html.includes('143.20.64.192'));
+        assert.ok(html.includes(lang === 'ru' ? 'Настройки SNI-прокси' : 'SNI proxy settings'));
+        assert.ok(
+          !html.includes(
+            lang === 'ru'
+              ? 'Автоподбор (или свой IPv4 / IPv6)'
+              : 'Auto-select (or custom IPv4 / IPv6)',
+          ),
+          'SNI proxy input should be collapsed by default',
+        );
+      }
+      assert.doesNotMatch(html, />undefined<|>NaN</);
+    }
+
+    for (const mode of ['vpn', 'sni_proxy']) {
+      const state = structuredClone(sample);
+      state.ui_prefs.language = lang;
+      state.game_settings.twitch_1080p_mode = mode;
+      state.game_settings.geo_services = [];
+      state.game_settings.twitch_sni_active_ip = null;
+      state.game_settings.twitch_sni_last_ms = null;
+      const html = await render('Games', lang, state);
+      assert.ok(html.includes(lang === 'ru' ? 'Выберите сервисы' : 'Select services'));
+      assert.match(html, /aria-pressed="false"[^>]*>[\s\S]{0,260}Twitch 1080p/);
+      assert.doesNotMatch(html, />undefined<|>NaN</);
+    }
+  }
+});
+
+test('auto-check and auto-strategy disclosure moved from Services to Strategies', async () => {
+  for (const lang of ['ru', 'en']) {
+    const state = structuredClone(sample);
+    state.ui_prefs.language = lang;
+    const strategies = await render('Strategies', lang, state);
+    const services = await render('Services', lang, state);
+    const title = lang === 'ru' ? 'Автопроверка и автоподбор стратегии' : 'Auto-check &amp; auto-strategy';
+    assert.ok(strategies.includes(title), `Strategies missing ${title}`);
+    assert.ok(!services.includes(title), `Services should not contain ${title}`);
+    assert.ok(strategies.includes(lang === 'ru' ? 'Точечный тест' : 'Targeted scan'));
+    assert.ok(strategies.includes(lang === 'ru' ? 'Копировать отчёт' : 'Copy report'));
+  }
+});
+
+test('GamesPage renders geo-bypass bundles and YouTube CDN button cleanly in ru and en', async () => {
+  for (const lang of ['ru', 'en']) {
+    const state = structuredClone(sample);
+    state.ui_prefs.language = lang;
+    state.game_settings.geo_services = ['ai_bundle'];
+    state.game_settings.game_profile = 'gv2';
+    const html = await render('Games', lang, state);
+    assert.ok(html.includes('Twitch 1080p'));
+    assert.ok(html.includes(lang === 'ru' ? 'AI-сервисы' : 'AI services'));
+    assert.ok(html.includes('Spotify'));
+    assert.ok(html.includes('Xbox Live'));
+    assert.ok(html.includes(lang === 'ru' ? 'Тест YouTube CDN' : 'Test YouTube CDN'));
+    assert.doesNotMatch(html, />undefined<|>NaN</);
+    // Also verify empty geo_services (Twitch unchecked) renders cleanly
+    state.game_settings.geo_services = [];
+    const emptyHtml = await render('Games', lang, state);
+    assert.ok(emptyHtml.includes(lang === 'ru' ? 'Обход геоблокировок' : 'Geo-bypass'));
+    assert.doesNotMatch(emptyHtml, />undefined<|>NaN</);
+  }
+});
+
+test('StrategiesPage renders safely with null state before hydrating', async () => {
+  const empty = await render('Strategies', 'ru', null);
+  assert.equal(empty, '');
+  const state = structuredClone(sample);
+  state.ui_prefs.language = 'ru';
+  const full = await render('Strategies', 'ru', state);
+  assert.ok(full.includes('Автопроверка и автоподбор стратегии'));
+});
+
+test('VpnPage renders single WARP (AmneziaWG) button without free labels in ru and en', async () => {
+  for (const lang of ['ru', 'en']) {
+    const state = structuredClone(sample);
+    state.ui_prefs.language = lang;
+    const html = await render('Vpn', lang, state);
+    assert.ok(html.includes('WARP (AmneziaWG)'));
+    assert.ok(!html.includes('>WARP<'));
+    assert.ok(!html.includes('бесплатно'));
+    assert.ok(!html.includes('Create free WARP'));
+    assert.doesNotMatch(html, />undefined<|>NaN</);
+  }
+});
+
+test('AppsPage renders app name and path in separate stacked rows', async () => {
+  const state = structuredClone(sample);
+  state.ui_prefs.language = 'ru';
+  state.combined_rules = [{ process: 'PioneerGame.exe', route: 'direct' }];
+  const html = await render('Apps', 'ru', state);
+  assert.ok(html.includes('flex-col gap-0.5'));
+  assert.ok(html.includes('PioneerGame.exe'));
+  assert.doesNotMatch(html, />undefined<|>NaN</);
+});

@@ -274,6 +274,7 @@ pub(crate) fn local_profile() -> VpnProfileSecret {
         ovpn_config: None,
         source_url: None,
         source_group: None,
+        awg_junk: None,
     }
 }
 

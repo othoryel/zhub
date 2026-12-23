@@ -539,6 +539,7 @@ fn parse_wireguard_uri(
         awg_config: None,
         source_url: None,
         source_group: None,
+        awg_junk: None,
     })
 }
 
@@ -1192,6 +1193,7 @@ fn parse_link(raw_link: &str) -> ZhubResult<VpnProfileSecret> {
         awg_config: None,
         source_url: None,
         source_group: None,
+        awg_junk: None,
     })
 }
 
@@ -1382,6 +1384,7 @@ fn parse_wireguard(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
         awg_config: None,
         source_url: None,
         source_group: None,
+        awg_junk: None,
     })
 }
 
@@ -1606,6 +1609,7 @@ fn parse_amneziawg(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
         awg_config: Some(out),
         source_url: None,
         source_group: None,
+        awg_junk: None,
     })
 }
 
@@ -1763,6 +1767,7 @@ fn parse_amnezia_vpn_uri(
                                 awg_config: None,
                                 source_url: None,
                                 source_group: None,
+        awg_junk: None,
                             }),
                             Err(e) => rejected.push(format!("{cname}: {e}")),
                         }
@@ -2526,6 +2531,7 @@ fn convert_xray_outbound(ob: &Map<String, Value>, fallback_name: &str) -> ZhubRe
         awg_config: None,
         source_url: None,
         source_group: None,
+        awg_junk: None,
     }))
 }
 
@@ -2729,6 +2735,7 @@ fn convert_singbox_wireguard(
         awg_config: None,
         source_url: None,
         source_group: None,
+        awg_junk: None,
     })
 }
 
@@ -2949,6 +2956,7 @@ fn convert_singbox_outbound(
         awg_config: None,
         source_url: None,
         source_group: None,
+        awg_junk: None,
     }))
 }
 
@@ -3440,6 +3448,7 @@ fn parse_clash_yaml_proxies(
                     awg_config: None,
                     source_url: None,
                     source_group: None,
+        awg_junk: None,
                 });
                 continue;
             }
@@ -3668,6 +3677,7 @@ fn parse_clash_yaml_proxies(
             awg_config: None,
             source_url: None,
             source_group: None,
+        awg_junk: None,
         });
     }
 
@@ -3732,6 +3742,7 @@ pub fn import_profiles_report(
                 awg_config: None,
                 source_url: None,
                 source_group: None,
+        awg_junk: None,
             }],
             Vec::new(),
         ));

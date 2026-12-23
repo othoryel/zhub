@@ -242,12 +242,17 @@ fn default_services() -> Vec<ServiceCatalogItem> {
                 "youtu.be",
                 "yt.be",
                 "googlevideo.com",
+                "manifest.googlevideo.com",
                 "ytimg.com",
+                "i9.ytimg.com",
                 "ggpht.com",
                 "yt3.ggpht.com",
+                "yt4.ggpht.com",
                 "youtube-nocookie.com",
                 "youtubei.googleapis.com",
                 "youtube.googleapis.com",
+                "jnn-pa.googleapis.com",
+                "signaler-pa.youtube.com",
                 "youtube-ui.l.google.com",
                 "wide-youtube.l.google.com",
                 "youtubekids.com",
@@ -287,6 +292,15 @@ fn default_services() -> Vec<ServiceCatalogItem> {
                 "discordcdn.com",
                 "discordstatus.com",
                 "discordactivities.com",
+                "discordpartygames.com",
+                "discordsays.com",
+                "updates.discord.com",
+                "dl.discordapp.net",
+                "dl2.discordapp.net",
+                "stable.dl2.discordapp.net",
+                "ptb.dl2.discordapp.net",
+                "canary.dl2.discordapp.net",
+                "discord-attachments-uploads-prd.storage.googleapis.com",
                 "dis.gd",
             ],
             &[
@@ -1666,8 +1680,12 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("bin"))
             .count();
-        assert_eq!(z2_fake_count, 28);
+        assert_eq!(z2_fake_count, 29);
         assert!(fake_dir.join("dns.bin").is_file(), "missing dns.bin fake");
+        assert!(
+            fake_dir.join("quic_initial_dbankcloud_ru.bin").is_file(),
+            "missing quic_initial_dbankcloud_ru.bin fake"
+        );
     }
 
     #[test]

@@ -87,7 +87,7 @@ async fn destination(buf: &[u8]) -> io::Result<(SocketAddr, usize)> {
 }
 
 // Select the physical default route, skipping our TUN even during reconnect.
-fn pin(socket: &impl std::os::windows::io::AsRawSocket, ip: IpAddr) -> io::Result<()> {
+pub(crate) fn pin(socket: &impl std::os::windows::io::AsRawSocket, ip: IpAddr) -> io::Result<()> {
     if ip.is_loopback() {
         return Ok(());
     }

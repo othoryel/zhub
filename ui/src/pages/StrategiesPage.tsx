@@ -1,7 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   Check,
+  Clock,
   Compass,
+  Copy,
   Download,
   FileUp,
   Link2,
@@ -20,10 +24,13 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { ScanMonitor } from '../components/ScanMonitor';
-import { Button, Tooltip } from '../components/ui';
-import { formatRelativeTime, t, type ResolvedLang } from '../i18n';
+import { Select } from '../components/Select';
+import { Button, Disclosure, StatusBadge, Switch, Tooltip } from '../components/ui';
+import { formatCountdown, formatInterval, formatRelativeTime, t, type ResolvedLang } from '../i18n';
 import { useZhubStore } from '../store';
-import type { StrategyUpdateReport } from '../types';
+import type { DiagnosticItem, StrategyUpdateReport } from '../types';
+
+const INTERVAL_PRESETS = [5, 10, 15, 30, 60, 120, 180, 360, 720, 1440];
 
 export interface StrategiesPageProps {
   embedded?: boolean;
@@ -57,6 +64,7 @@ export function StrategiesPage({ embedded = false, onOpenConfig }: StrategiesPag
   const showToast = useZhubStore((s) => s.showToast);
   const updateSettings = useZhubStore((s) => s.updateSettings);
   const runFailover = useZhubStore((s) => s.runFailover);
+  const runTargetedScan = useZhubStore((s) => s.runTargetedScan);
   const cancelScan = useZhubStore((s) => s.cancelScan);
   const undoStrategy = useZhubStore((s) => s.undoStrategy);
   const importStrategy = useZhubStore((s) => s.importStrategy);
@@ -68,6 +76,14 @@ export function StrategiesPage({ embedded = false, onOpenConfig }: StrategiesPag
   const [strategyUpdateReport, setStrategyUpdateReport] = useState<StrategyUpdateReport | null>(
     null,
   );
+  const [conflicts, setConflicts] = useState<DiagnosticItem[]>([]);
+  const [checkingConflicts, setCheckingConflicts] = useState(false);
+  const [customOpen, setCustomOpen] = useState(false);
+  const [customMinutes, setCustomMinutes] = useState(
+    String(state?.check_interval_minutes ?? 60),
+  );
+  const [targetedOpen, setTargetedOpen] = useState(false);
+  const [targetDomain, setTargetDomain] = useState('');
 
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<StrategyFilter>('all');
@@ -86,13 +102,68 @@ export function StrategiesPage({ embedded = false, onOpenConfig }: StrategiesPag
   const [copiedStrategyId, setCopiedStrategyId] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
+  const mountedRef = useRef(true);
+  const windowPaused = useZhubStore((s) => s.windowPaused);
+  const [, setNowTick] = useState(() => Date.now());
+
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (windowPaused || !state?.auto_check) return;
+    setNowTick(Date.now());
+    const id = window.setInterval(() => setNowTick(Date.now()), 15_000);
+    return () => window.clearInterval(id);
+  }, [windowPaused, state?.auto_check]);
+
+  useEffect(() => {
+    if (state?.check_interval_minutes) {
+      setCustomMinutes(String(state.check_interval_minutes));
+    }
+  }, [state?.check_interval_minutes]);
+
+  const refreshConflicts = async () => {
+    setCheckingConflicts(true);
+    try {
+      const items = await api.checkNetworkConflicts();
+      if (mountedRef.current) {
+        setConflicts(items.filter((it) => !it.ok || it.severity === 'warn' || it.severity === 'error'));
+      }
+    } catch {
+      // ignore background conflict check errors
+    } finally {
+      if (mountedRef.current) setCheckingConflicts(false);
+    }
+  };
+
+  useEffect(() => {
+    void refreshConflicts();
+  }, []);
+
+  const intervalOptions = useMemo(() => {
+    const presets = INTERVAL_PRESETS.map((m) => ({
+      value: String(m),
+      label: formatInterval(lang, m),
+    }));
+    if (state?.check_interval_minutes && !INTERVAL_PRESETS.includes(state.check_interval_minutes)) {
+      presets.push({
+        value: String(state.check_interval_minutes),
+        label: formatInterval(lang, state.check_interval_minutes),
+      });
+    }
+    presets.push({
+      value: 'custom',
+      label: lang === 'ru' ? 'Другой интервал…' : 'Custom interval…',
+    });
+    return presets;
+  }, [lang, state?.check_interval_minutes]);
 
   const filteredStrategies = useMemo(() => {
     if (!state) return [];
@@ -158,14 +229,6 @@ export function StrategiesPage({ embedded = false, onOpenConfig }: StrategiesPag
     }
   };
 
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
   const handleCheckStrategyUpdates = async () => {
     if (checkingStrategyUpdates) return;
     setCheckingStrategyUpdates(true);
@@ -199,9 +262,13 @@ export function StrategiesPage({ embedded = false, onOpenConfig }: StrategiesPag
         }
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error');
+      if (mountedRef.current) {
+        showToast(err instanceof Error ? err.message : String(err), 'error');
+      }
     } finally {
-      setCheckingStrategyUpdates(false);
+      if (mountedRef.current) {
+        setCheckingStrategyUpdates(false);
+      }
     }
   };
 
@@ -362,6 +429,79 @@ export function StrategiesPage({ embedded = false, onOpenConfig }: StrategiesPag
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       showToast(t(lang, 'toast.errorPrefix', { msg }), 'error');
+    }
+  };
+
+  const handleCopyScanReport = async () => {
+    const lines: string[] = [];
+    const active = state.strategies.find((s) => s.id === state.active_strategy);
+    lines.push(
+      `ZHub strategy report (${new Date().toISOString()})`,
+      `Engine: ${state.zapret_engine} · Mode: ${state.mode}`,
+      `Active: ${active ? `${active.name} (${active.id})` : 'none'}`,
+    );
+    if (state.scan.best_strategy_name) {
+      lines.push(
+        `Best scan result: ${state.scan.best_strategy_name} (${state.scan.best_ok}/${state.scan.best_total})`,
+      );
+    }
+    const ranked = [...state.strategies]
+      .filter((s) => state.ratings[s.id])
+      .sort((a, b) => (state.ratings[b.id]?.score ?? 0) - (state.ratings[a.id]?.score ?? 0))
+      .slice(0, 15);
+    if (ranked.length > 0) {
+      lines.push('', 'Top rated strategies:');
+      for (const s of ranked) {
+        const r = state.ratings[s.id];
+        lines.push(`- ${s.name} [${s.engine}]: ${r.ok}/${r.total} · ${r.avg_ms} ms`);
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      showToast(lang === 'ru' ? 'Отчёт скопирован' : 'Report copied', 'ok');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(t(lang, 'toast.errorPrefix', { msg }), 'error');
+    }
+  };
+
+  const commitCustomInterval = () => {
+    const parsed = Math.max(5, Math.min(1440, Number.parseInt(customMinutes, 10) || 60));
+    setCustomMinutes(String(parsed));
+    setCustomOpen(false);
+    void updateSettings({ check_interval_minutes: parsed });
+  };
+
+  const formatConflict = (item: DiagnosticItem): { label: string; detail: string } => {
+    if (lang !== 'ru') return { label: item.label, detail: item.detail };
+    switch (item.id) {
+      case 'dpi_conflict':
+        return {
+          label: 'Конфликтующий DPI-инструмент',
+          detail: 'Закройте другие программы обхода DPI (GoodbyeDPI, ByeDPI, дубли winws/nfqws).',
+        };
+      case 'ipv6_active':
+        return {
+          label: 'Активен глобальный IPv6',
+          detail: 'IPv6 может идти мимо части правил Zapret. При проблемах отключите IPv6 в адаптере или проверьте обход.',
+        };
+      case 'tcp_timestamps_disabled':
+        return {
+          label: 'Отключены TCP timestamps',
+          detail: 'Некоторые стратегии badseq/ts требуют включённых RFC 1323 TCP timestamps в Windows.',
+        };
+      case 'doh_hosts_conflict':
+        return {
+          label: 'Включён зашифрованный DNS (DoH/DoT)',
+          detail: 'Системный или браузерный DoH/DoT может игнорировать записи hosts для SNI-прокси.',
+        };
+      case 'dual_nftables':
+        return {
+          label: 'Конфликт таблиц nftables',
+          detail: 'Найдены лишние таблицы zapret/zapret2. Используйте «Переустановить начисто» в Настройках.',
+        };
+      default:
+        return { label: item.label, detail: item.detail };
     }
   };
 
@@ -824,6 +964,160 @@ export function StrategiesPage({ embedded = false, onOpenConfig }: StrategiesPag
         </section>
       )}
 
+      {/* Network & Process Conflicts Banner */}
+      {conflicts.length > 0 && (
+        <section
+          data-snow-surface="true"
+          className="surface-card overflow-hidden divide-y divide-[var(--border-subtle)] border-[var(--status-warn)]/35"
+        >
+          <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <AlertTriangle
+                className="w-4 h-4 text-[var(--status-warn)] shrink-0 mt-0.5"
+                strokeWidth={1.6}
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                  {lang === 'ru'
+                    ? `Обнаружены конфликты сети (${conflicts.length})`
+                    : `Network conflicts detected (${conflicts.length})`}
+                </div>
+                <div className="mt-1 space-y-1 text-[12px] text-[var(--text-secondary)]">
+                  {conflicts.map((item) => {
+                    const text = formatConflict(item);
+                    return (
+                      <div key={item.id}>
+                        <span className="font-medium text-[var(--text-primary)]">{text.label}:</span>{' '}
+                        <span>{text.detail}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={checkingConflicts}
+              onClick={() => void refreshConflicts()}
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${checkingConflicts ? 'animate-spin' : ''}`}
+                strokeWidth={1.6}
+              />
+              <span>{lang === 'ru' ? 'Перепроверить' : 'Recheck'}</span>
+            </Button>
+          </div>
+        </section>
+      )}
+
+      {/* Auto-check & Auto-strategy Disclosure (moved from ServicesPage) */}
+      <Disclosure
+        variant="card"
+        snowSurface
+        icon={<Clock className="w-4 h-4" strokeWidth={1.6} />}
+        title={
+          lang === 'ru'
+            ? 'Автопроверка и автоподбор стратегии'
+            : 'Auto-check & auto-strategy'
+        }
+        subtitle={
+          lang === 'ru'
+            ? `Интервал: ${formatInterval(lang, state.check_interval_minutes ?? 60)}${state.auto_check ? ` · ${formatCountdown(lang, state.next_check_at)}` : ''}`
+            : `Interval: ${formatInterval(lang, state.check_interval_minutes ?? 60)}${state.auto_check ? ` · ${formatCountdown(lang, state.next_check_at)}` : ''}`
+        }
+        status={
+          <StatusBadge
+            tone={state.auto_check ? 'ok' : 'muted'}
+            label={state.auto_check ? t(lang, 'common.on') : t(lang, 'common.off')}
+          />
+        }
+      >
+        <div className="px-4 py-3.5 border-t border-[var(--border-subtle)] space-y-3.5">
+          <Switch
+            checked={state.auto_check}
+            onChange={(next) => void updateSettings({ auto_check: next })}
+            ariaLabel={lang === 'ru' ? 'Фоновая автопроверка' : 'Background auto-check'}
+            label={lang === 'ru' ? 'Фоновая автопроверка' : 'Background auto-check'}
+            description={
+              lang === 'ru'
+                ? 'Регулярно проверяет отслеживаемые сайты через активный Zapret.'
+                : 'Periodically checks monitored sites through active Zapret.'
+            }
+          />
+          <Switch
+            checked={state.auto_strategy}
+            onChange={(next) => void updateSettings({ auto_strategy: next })}
+            ariaLabel={lang === 'ru' ? 'Автоподбор стратегии при сбоях' : 'Auto-switch strategy on failure'}
+            label={lang === 'ru' ? 'Автоподбор стратегии при сбоях' : 'Auto-switch strategy on failure'}
+            description={
+              lang === 'ru'
+                ? 'Если сайты перестают открываться, ZHub сам запустит подбор рабочей стратегии.'
+                : 'Automatically scans and switches to a working strategy when sites fail.'
+            }
+          />
+          <Switch
+            checked={state.notifications}
+            onChange={(next) => void updateSettings({ notifications: next })}
+            ariaLabel={lang === 'ru' ? 'Уведомления' : 'Notifications'}
+            label={lang === 'ru' ? 'Уведомления' : 'Notifications'}
+            description={
+              lang === 'ru'
+                ? 'Показывать системное уведомление при сбое или смене стратегии.'
+                : 'Show desktop notifications on failure or strategy switches.'
+            }
+          />
+          <div className="pt-2 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-3">
+            <div className="text-[13px] font-medium text-[var(--text-primary)]">
+              {lang === 'ru' ? 'Интервал проверки' : 'Check interval'}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="min-w-[170px]">
+                <Select
+                  disabled={!state.auto_check}
+                  value={customOpen ? 'custom' : String(state.check_interval_minutes ?? 60)}
+                  onChange={(val) => {
+                    if (val === 'custom') {
+                      setCustomOpen(true);
+                    } else {
+                      setCustomOpen(false);
+                      void updateSettings({ check_interval_minutes: Number.parseInt(val, 10) || 60 });
+                    }
+                  }}
+                  options={intervalOptions}
+                  ariaLabel={lang === 'ru' ? 'Интервал проверки' : 'Check interval'}
+                  triggerClassName="min-h-[34px] text-[12.5px]"
+                />
+              </div>
+              {customOpen && (
+                <div className="inline-flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    min={5}
+                    max={1440}
+                    disabled={!state.auto_check}
+                    value={customMinutes}
+                    onChange={(e) => setCustomMinutes(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') commitCustomInterval();
+                    }}
+                    className="input-field !min-h-[34px] !w-[86px] font-mono text-[12.5px]"
+                    aria-label={lang === 'ru' ? 'Минуты' : 'Minutes'}
+                  />
+                  <span className="text-[12px] text-[var(--text-tertiary)]">
+                    {lang === 'ru' ? 'мин' : 'min'}
+                  </span>
+                  <Button variant="secondary" size="sm" disabled={!state.auto_check} onClick={commitCustomInterval}>
+                    {t(lang, 'common.save')}
+                  </Button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </Disclosure>
+
       {/* Live Scan Monitor & Dismissible Summary */}
       <ScanMonitor />
 
@@ -874,10 +1168,75 @@ export function StrategiesPage({ embedded = false, onOpenConfig }: StrategiesPag
           </div>
         </div>
 
-        <div className="text-[12.5px] font-mono tabular-nums text-[var(--text-tertiary)]">
-          {filteredStrategies.length} / {state.strategies.length}
+        <div className="flex flex-wrap items-center gap-2">
+          {state.mode !== 'vpn' && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setTargetedOpen((v) => !v)}
+              aria-expanded={targetedOpen}
+            >
+              <Activity className="w-3.5 h-3.5" strokeWidth={1.6} />
+              <span>{lang === 'ru' ? 'Точечный тест' : 'Targeted scan'}</span>
+            </Button>
+          )}
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => void handleCopyScanReport()}
+          >
+            <Copy className="w-3.5 h-3.5" strokeWidth={1.6} />
+            <span>{lang === 'ru' ? 'Копировать отчёт' : 'Copy report'}</span>
+          </Button>
+          <div className="text-[12.5px] font-mono tabular-nums text-[var(--text-tertiary)] pl-1">
+            {filteredStrategies.length} / {state.strategies.length}
+          </div>
         </div>
       </div>
+
+      {/* Targeted Scan Strip */}
+      {targetedOpen && state.mode !== 'vpn' && (
+        <form
+          data-snow-surface="true"
+          className="surface-card px-4 py-3 flex flex-wrap items-center gap-2.5"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!state.scan.running && targetDomain.trim()) {
+              void runTargetedScan(false, targetDomain.trim());
+            }
+          }}
+        >
+          <input
+            type="text"
+            value={targetDomain}
+            onChange={(e) => setTargetDomain(e.target.value)}
+            placeholder={lang === 'ru' ? 'Например: youtube.com или discord.com' : 'e.g. youtube.com or discord.com'}
+            aria-label={lang === 'ru' ? 'Домен для точечного теста' : 'Domain for targeted scan'}
+            spellCheck={false}
+            autoComplete="off"
+            className="input-field font-mono flex-1 min-w-[200px] !min-h-[34px] !text-[12.5px]"
+          />
+          <Button
+            type="submit"
+            variant="secondary"
+            size="sm"
+            disabled={state.scan.running || !targetDomain.trim()}
+          >
+            <Play className="w-3.5 h-3.5" strokeWidth={1.6} />
+            <span>{lang === 'ru' ? 'Тест домена' : 'Test domain'}</span>
+          </Button>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={state.scan.running || state.favorite_strategies.length === 0}
+            onClick={() => void runTargetedScan(true, targetDomain.trim() || undefined)}
+          >
+            <Star className="w-3.5 h-3.5" strokeWidth={1.6} />
+            <span>{lang === 'ru' ? 'Тест избранных' : 'Test favorites'}</span>
+          </Button>
+        </form>
+      )}
 
       {/* Unified Hairline Strategy Table */}
       <section data-snow-surface="true" className="surface-card overflow-hidden">

@@ -410,6 +410,17 @@ export interface NetworkReport {
 export type GameFilterMode = 'disabled' | 'all' | 'tcp' | 'udp';
 export type IpsetMode = 'none' | 'loaded' | 'any';
 export type YoutubeWsMode = 'disabled' | 'ws-disorder' | 'ws-disorder2' | 'ws-fake';
+export type Twitch1080pMode = 'off' | 'vpn' | 'sni_proxy';
+
+export interface TwitchSniProbeResult {
+  ip: string;
+  region: string;
+  ok: boolean;
+  usher_ok: boolean;
+  gql_ok: boolean;
+  ms: number;
+  detail: string;
+}
 
 export interface GameSettings {
   game_filter_mode: GameFilterMode | string;
@@ -424,6 +435,12 @@ export interface GameSettings {
   custom_game_exclude_ips: string[];
   ipset_entries_count: number;
   ipset_updated_at: number | null;
+  twitch_1080p_mode?: Twitch1080pMode | string;
+  twitch_sni_ip?: string;
+  twitch_sni_active_ip?: string | null;
+  twitch_sni_last_ms?: number | null;
+  game_profile?: string;
+  geo_services?: string[];
 }
 
 export interface GameSettingsPatch {
@@ -437,6 +454,7 @@ export interface GameSettingsPatch {
   enabled_fixes?: string[];
   custom_game_ips?: string[];
   custom_game_exclude_ips?: string[];
+  game_profile?: string;
 }
 
 export interface CustomServerProbeResult {

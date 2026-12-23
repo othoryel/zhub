@@ -335,12 +335,26 @@ pub fn builtin_game_fixes() -> Vec<GameFixPreset> {
                 "discord.com".to_string(),
                 "gateway.discord.gg".to_string(),
                 "discord.media".to_string(),
+                "finland.discord.media".to_string(),
+                "rotterdam.discord.media".to_string(),
+                "warsaw.discord.media".to_string(),
+                "stockholm.discord.media".to_string(),
+                "frankfurt.discord.media".to_string(),
                 "discordapp.net".to_string(),
                 "discordcdn.com".to_string(),
                 "media.discordapp.net".to_string(),
                 "images-ext-1.discordapp.net".to_string(),
                 "images-ext-2.discordapp.net".to_string(),
                 "updates.discord.com".to_string(),
+                "dl.discordapp.net".to_string(),
+                "dl2.discordapp.net".to_string(),
+                "stable.dl2.discordapp.net".to_string(),
+                "ptb.dl2.discordapp.net".to_string(),
+                "canary.dl2.discordapp.net".to_string(),
+                "discordactivities.com".to_string(),
+                "discordpartygames.com".to_string(),
+                "discordsays.com".to_string(),
+                "discord-attachments-uploads-prd.storage.googleapis.com".to_string(),
                 "discord-api.com".to_string(),
             ],
             exclude_domains: vec![],
@@ -568,12 +582,12 @@ pub fn builtin_game_fixes() -> Vec<GameFixPreset> {
         },
         GameFixPreset {
             id: "streaming_media_ai_fix".to_string(),
-            name: "Twitch 1080p, SoundCloud, Steam Community, Figma, Notion".to_string(),
-            games: "Twitch, SoundCloud, Spotify CDN, Steam Workshop, Patreon, Figma, Notion".to_string(),
+            name: "Twitch CDN, SoundCloud, Steam Community, Figma, Notion".to_string(),
+            games: "Twitch CDN, SoundCloud, Spotify CDN, Steam Workshop, Patreon, Figma, Notion".to_string(),
             kind: "bypass".to_string(),
             source: "Community RU · Fastly / Cloudflare CDN".to_string(),
-            summary: "Если Twitch буферизирует в 1080p, не грузятся треки SoundCloud, Steam Мастерская, Patreon, Figma или Notion.".to_string(),
-            anticheat_note: "Zapret снимает DPI-замедление и обрывы CDN. Серверные гео-блокировки по российскому IP (ChatGPT, Claude, вход в Spotify) требуют VPN или режим Zapret + VPN.".to_string(),
+            summary: "Если видео Twitch буферизирует при уже доступном 1080p, не грузятся треки SoundCloud, Steam Мастерская, Patreon, Figma или Notion.".to_string(),
+            anticheat_note: "Zapret снимает DPI-замедление и обрывы CDN. Для возврата самого пункта 1080p в России используйте блок «Twitch 1080p» выше.".to_string(),
             recommended_game_filter: None,
             recommended_udp_ports: None,
             recommended_ipset_mode: Some("loaded".to_string()),
@@ -612,6 +626,57 @@ pub fn builtin_game_fixes() -> Vec<GameFixPreset> {
             ],
         },
     ]
+}
+
+pub fn game_profile_spec(profile: &str) -> Option<(u32, &'static str)> {
+    match profile.trim().to_ascii_lowercase().as_str() {
+        "gv1" => Some((4, "stun.bin")),
+        "gv2" => Some((6, "quic_initial_4pda_to.bin")),
+        "gv3" => Some((8, "quic_initial_dbankcloud_ru.bin")),
+        "gv4" => Some((10, "quic_initial_lemana_pro.bin")),
+        "xtreme" => Some((12, "quic_initial_4pda_to.bin")),
+        _ => None,
+    }
+}
+
+pub async fn probe_youtube_cdn(
+    engine: &str,
+    zapret_active: bool,
+    active_strategy: &str,
+) -> GameTestReport {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .connect_timeout(Duration::from_secs(4))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36")
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let (web, ytimg, api, manifest, jnn, signaler) = tokio::join!(
+        probe_https_target(&client, "yt_web", "YouTube", "YouTube Web", "https://www.youtube.com/generate_204"),
+        probe_https_target(&client, "yt_img", "YouTube CDN", "i.ytimg.com", "https://i.ytimg.com/generate_204"),
+        probe_https_target(&client, "yt_api", "YouTube API", "youtubei.googleapis.com", "https://youtubei.googleapis.com/"),
+        probe_https_target(&client, "yt_manifest", "YouTube Video", "manifest.googlevideo.com", "https://manifest.googlevideo.com/"),
+        probe_https_target(&client, "yt_jnn", "YouTube API", "jnn-pa.googleapis.com", "https://jnn-pa.googleapis.com/"),
+        probe_https_target(&client, "yt_signaler", "YouTube API", "signaler-pa.youtube.com", "https://signaler-pa.youtube.com/"),
+    );
+
+    let items = vec![web, ytimg, api, manifest, jnn, signaler];
+    let ok_count = items.iter().filter(|i| i.ok).count() as u32;
+    let total_count = items.len() as u32;
+    GameTestReport {
+        tested_at: now_unix_secs(),
+        engine: engine.to_string(),
+        zapret_active,
+        active_strategy: active_strategy.to_string(),
+        game_filter_mode: String::new(),
+        ipset_mode: String::new(),
+        active_game_udp_fake: String::new(),
+        winws2_log_ok: None,
+        winws2_profiles: None,
+        ok_count,
+        total_count,
+        items,
+    }
 }
 
 /// Validates a comma-separated port/range specification such as `"1024-65535"` or
@@ -1589,6 +1654,8 @@ pub async fn probe_game_endpoints(
         poe2_web,
         minecraft_modrinth,
         twitch_web,
+        twitch_usher,
+        twitch_gql,
     ) = tokio::join!(
         probe_https_target(&client, "faceit_web", "FACEIT", "FACEIT Web", "https://www.faceit.com/"),
         probe_https_target(&client, "faceit_api", "FACEIT", "FACEIT API", "https://api.faceit.com/core/v1/games"),
@@ -1610,6 +1677,8 @@ pub async fn probe_game_endpoints(
         probe_https_target(&client, "poe2_web", "PoE 2 / Rust", "Path of Exile", "https://www.pathofexile.com/"),
         probe_https_target(&client, "minecraft_modrinth", "Minecraft / Mods", "Modrinth API", "https://api.modrinth.com/v2/tag/loader"),
         probe_https_target(&client, "twitch_web", "Twitch / Media", "Twitch Web", "https://www.twitch.tv/"),
+        probe_https_target(&client, "twitch_usher", "Twitch 1080p", "Twitch Playlist (usher)", "https://usher.ttvnw.net/"),
+        probe_https_target(&client, "twitch_gql", "Twitch 1080p", "Twitch API (gql)", "https://gql.twitch.tv/"),
     );
 
     let items = vec![
@@ -1633,6 +1702,8 @@ pub async fn probe_game_endpoints(
         poe2_web,
         minecraft_modrinth,
         twitch_web,
+        twitch_usher,
+        twitch_gql,
     ];
 
     let ok_count = items.iter().filter(|i| i.ok).count() as u32;

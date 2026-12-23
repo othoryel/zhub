@@ -136,6 +136,8 @@ export function SettingsPage() {
   const [refreshingTheme, setRefreshingTheme] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [installingZapret, setInstallingZapret] = useState(false);
+  const [confirmCleanReinstall, setConfirmCleanReinstall] = useState(false);
+  const [reinstallingClean, setReinstallingClean] = useState(false);
   const [reconnectingDaemon, setReconnectingDaemon] = useState(false);
   const [copiedDaemonCmd, setCopiedDaemonCmd] = useState(false);
   const [hexDraft, setHexDraft] = useState(state?.ui_prefs.custom_accent ?? '#2dd4bf');
@@ -1090,19 +1092,46 @@ export function SettingsPage() {
                   )}
                   <span>{t(lang, isV2 ? 'banner.updateV2Now' : 'banner.updateV1Now')}</span>
                 </button>
+              ) : confirmCleanReinstall ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={reinstallingClean || state.busy === 'install' || Boolean(downloadProgress)}
+                    onClick={async () => {
+                      setConfirmCleanReinstall(false);
+                      setReinstallingClean(true);
+                      try {
+                        await useZhubStore.getState().reinstallZapret();
+                      } finally {
+                        setReinstallingClean(false);
+                      }
+                    }}
+                    className="btn-primary !min-h-[32px] !px-3 !text-[12.5px]"
+                  >
+                    {lang === 'ru' ? 'Подтвердить сброс' : 'Confirm clean reset'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={reinstallingClean}
+                    onClick={() => setConfirmCleanReinstall(false)}
+                    className="btn-secondary !min-h-[32px] !px-2.5 !text-[12.5px]"
+                  >
+                    {lang === 'ru' ? 'Отмена' : 'Cancel'}
+                  </button>
+                </div>
               ) : (
                 <button
                   type="button"
-                  disabled={installingZapret || Boolean(downloadProgress)}
-                  onClick={handleInstallZapret}
+                  disabled={installingZapret || reinstallingClean || state.busy === 'install' || Boolean(downloadProgress)}
+                  onClick={() => setConfirmCleanReinstall(true)}
                   className="btn-secondary !min-h-[32px] !px-3 !text-[12.5px]"
                 >
-                  {installingZapret || downloadProgress ? (
+                  {installingZapret || reinstallingClean || state.busy === 'install' || downloadProgress ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.6} />
                   ) : (
                     <RefreshCw className="w-3.5 h-3.5 text-[var(--text-secondary)]" strokeWidth={1.6} />
                   )}
-                  <span>{t(lang, 'settings.reinstall')}</span>
+                  <span>{lang === 'ru' ? 'Переустановить начисто' : 'Clean reinstall'}</span>
                 </button>
               )}
 

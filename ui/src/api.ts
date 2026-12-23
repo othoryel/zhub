@@ -7,6 +7,7 @@ import type {
   CustomEndpointProbeResult,
   CustomServerProbeResult,
   DetectedTheme,
+  DiagnosticItem,
   DiagnosticReport,
   DownloadProgress,
   GameSettingsPatch,
@@ -21,6 +22,8 @@ import type {
   TgProxySettingsPatch,
   TgProxyStatus,
   TgProxyTestReport,
+  Twitch1080pMode,
+  TwitchSniProbeResult,
   UiPrefsPatch,
   WatchEntry,
   ZapretConfig,
@@ -210,7 +213,7 @@ function createDefaultZapretConfig(): ZapretConfig {
 function createInitialMockState(): AppState {
   const ts = nowSec();
   return {
-    version: '1.2.0',
+    version: '1.2.1',
     platform: MOCK_IS_LINUX ? 'linux' : 'windows',
     distro: MOCK_IS_LINUX ? 'arch' : null,
     distro_pretty: MOCK_IS_LINUX ? 'Arch Linux' : null,
@@ -506,8 +509,8 @@ function createInitialMockState(): AppState {
       lua_ready: true,
     },
     updates: {
-      zhub_current: '1.2.0',
-      zhub_latest: '1.2.0',
+      zhub_current: '1.2.1',
+      zhub_latest: '1.2.1',
       zhub_update_available: false,
       zhub_release_url: 'https://github.com/othoryel/zhub/releases',
       zhub_release_notes: '',
@@ -614,6 +617,12 @@ function createInitialMockState(): AppState {
       custom_game_exclude_ips: [],
       ipset_entries_count: 33336,
       ipset_updated_at: ts - 7200,
+      twitch_1080p_mode: 'off',
+      twitch_sni_ip: '',
+      twitch_sni_active_ip: null,
+      twitch_sni_last_ms: null,
+      game_profile: 'default',
+      geo_services: ['twitch_1080p'],
     },
     game_fixes_catalog: [
       {
@@ -1496,10 +1505,10 @@ export const api = {
     if (isTauri()) return invoke<AppState>('check_updates');
     mockState.updates = {
       ...mockState.updates,
-      zhub_current: '1.2.0',
-      zhub_latest: '1.2.0',
+      zhub_current: '1.2.1',
+      zhub_latest: '1.2.1',
       zhub_update_available: false,
-      zhub_release_url: 'https://github.com/othoryel/zhub/releases/tag/v1.2.0',
+      zhub_release_url: 'https://github.com/othoryel/zhub/releases/tag/v1.2.1',
       zhub_release_notes: 'Improved DPI diagnostics, faster strategy scanner, UI polish.',
       zapret_installed: mockState.zapret_install.v1_version,
       zapret_latest: 'v72.14',
@@ -2128,6 +2137,7 @@ export const api = {
       ...(patch.game_filter_tcp_ports !== undefined ? { game_filter_tcp_ports: patch.game_filter_tcp_ports } : {}),
       ...(patch.game_filter_udp_ports !== undefined ? { game_filter_udp_ports: patch.game_filter_udp_ports } : {}),
       ...(patch.ipset_mode !== undefined ? { ipset_mode: patch.ipset_mode } : {}),
+      ...(patch.game_profile !== undefined ? { game_profile: patch.game_profile } : {}),
       ...(patch.active_game_udp_fake !== undefined ? { active_game_udp_fake: patch.active_game_udp_fake } : {}),
       ...(patch.active_discord_udp_fake !== undefined ? { active_discord_udp_fake: patch.active_discord_udp_fake } : {}),
       ...(patch.youtube_ws_mode !== undefined ? { youtube_ws_mode: patch.youtube_ws_mode } : {}),
@@ -2138,6 +2148,143 @@ export const api = {
         : {}),
     };
     return bumpAndEmit({ name: 'games', detail: 'Game settings updated', ok: true });
+  },
+
+  async setTwitch1080pMode(
+    mode: Twitch1080pMode,
+    customIp?: string,
+    services?: string[],
+  ): Promise<AppState> {
+    if (isTauri()) {
+      return invoke<AppState>('set_twitch_1080p_mode', {
+        mode,
+        custom_ip: customIp?.trim() ? customIp.trim() : null,
+        services: services !== undefined ? services : null,
+      });
+    }
+    const cleanIp = customIp?.trim() ?? '';
+    const activeServices = services !== undefined ? services : (mockState.game_settings.geo_services ?? []);
+    mockState.domain_rules = mockState.domain_rules.filter((r) => r.source !== 'twitch_1080p');
+    if (mode === 'vpn') {
+      if (activeServices.includes('twitch_1080p')) {
+        for (const domain of ['usher.ttvnw.net', 'gql.twitch.tv']) {
+          if (!mockState.domain_rules.some((r) => r.domain_suffix === domain)) {
+            mockState.domain_rules.push({
+              domain_suffix: domain,
+              route: 'vpn',
+              source: 'twitch_1080p',
+            });
+          }
+        }
+      }
+      mockState.game_settings.twitch_1080p_mode = 'vpn';
+      mockState.game_settings.geo_services = activeServices;
+      mockState.game_settings.twitch_sni_active_ip = null;
+      mockState.game_settings.twitch_sni_last_ms = null;
+      mockState.combined_pending = mockState.mode !== 'off' && activeServices.length > 0;
+    } else if (mode === 'sni_proxy') {
+      mockState.game_settings.twitch_1080p_mode = 'sni_proxy';
+      mockState.game_settings.geo_services = activeServices;
+      mockState.game_settings.twitch_sni_ip = cleanIp;
+      mockState.game_settings.twitch_sni_active_ip =
+        activeServices.length > 0 ? cleanIp || '143.20.64.192' : null;
+      mockState.game_settings.twitch_sni_last_ms = activeServices.length > 0 ? 94 : null;
+    } else {
+      mockState.game_settings.twitch_1080p_mode = 'off';
+      if (services !== undefined) mockState.game_settings.geo_services = activeServices;
+      mockState.game_settings.twitch_sni_active_ip = null;
+      mockState.game_settings.twitch_sni_last_ms = null;
+      if (cleanIp) mockState.game_settings.twitch_sni_ip = cleanIp;
+    }
+    return bumpAndEmit({ name: 'config', detail: `Geo-bypass mode: ${mode}`, ok: true });
+  },
+
+  async checkNetworkConflicts(): Promise<DiagnosticItem[]> {
+    if (isTauri()) return invoke<DiagnosticItem[]>('check_network_conflicts');
+    return [];
+  },
+
+  async testYoutubeCdn(): Promise<GameTestReport> {
+    if (isTauri()) return invoke<GameTestReport>('test_youtube_cdn');
+    await sleep(250);
+    return {
+      tested_at: nowSec(),
+      engine: mockState.zapret_engine,
+      zapret_active: mockState.zapret_active,
+      active_strategy: mockState.active_strategy,
+      game_filter_mode: '',
+      ipset_mode: '',
+      active_game_udp_fake: '',
+      winws2_log_ok: null,
+      winws2_profiles: null,
+      ok_count: 6,
+      total_count: 6,
+      items: [
+        { id: 'yt_web', group: 'YouTube', label: 'YouTube Web', target: 'https://www.youtube.com/generate_204', kind: 'https', ok: true, status: 204, ms: 42, failure_stage: '', detail: '' },
+        { id: 'yt_img', group: 'YouTube CDN', label: 'i.ytimg.com', target: 'https://i.ytimg.com/generate_204', kind: 'https', ok: true, status: 204, ms: 48, failure_stage: '', detail: '' },
+        { id: 'yt_api', group: 'YouTube API', label: 'youtubei.googleapis.com', target: 'https://youtubei.googleapis.com/', kind: 'https', ok: true, status: 404, ms: 55, failure_stage: '', detail: '' },
+        { id: 'yt_manifest', group: 'YouTube Video', label: 'manifest.googlevideo.com', target: 'https://manifest.googlevideo.com/', kind: 'https', ok: true, status: 404, ms: 61, failure_stage: '', detail: '' },
+        { id: 'yt_jnn', group: 'YouTube API', label: 'jnn-pa.googleapis.com', target: 'https://jnn-pa.googleapis.com/', kind: 'https', ok: true, status: 404, ms: 53, failure_stage: '', detail: '' },
+        { id: 'yt_signaler', group: 'YouTube API', label: 'signaler-pa.youtube.com', target: 'https://signaler-pa.youtube.com/', kind: 'https', ok: true, status: 404, ms: 57, failure_stage: '', detail: '' },
+      ],
+    };
+  },
+
+  async generateWarpProfile(format: 'wireguard' | 'amneziawg' = 'amneziawg'): Promise<AppState> {
+    if (isTauri()) return invoke<AppState>('generate_warp_profile', { format });
+    await sleep(300);
+    const legacy = new Set(['Cloudflare WARP', 'Cloudflare WARP (Free)', 'Cloudflare WARP (AmneziaWG)']);
+    mockState.profiles = [
+      ...mockState.profiles.filter((p) => !legacy.has(p.name)),
+      {
+        id: 'warp-awg-mock',
+        name: 'Cloudflare WARP (AmneziaWG)',
+        kind: 'wireguard',
+        server: '188.114.96.1',
+        port: 2408,
+        ping: null,
+        source_group: 'Cloudflare WARP',
+      },
+    ];
+    return bumpAndEmit({
+      name: 'vpn',
+      detail: 'Generated Cloudflare WARP (AmneziaWG) profile',
+      ok: true,
+    });
+  },
+
+  async runTargetedScan(favoritesOnly: boolean, targetDomain?: string): Promise<AppState> {
+    if (isTauri()) {
+      return invoke<AppState>('run_targeted_scan', {
+        favorites_only: favoritesOnly,
+        target_domain: targetDomain?.trim() ? targetDomain.trim() : null,
+      });
+    }
+    return this.runFailover(null, false, favoritesOnly);
+  },
+
+  async reinstallZapret(): Promise<AppState> {
+    if (isTauri()) return invoke<AppState>('reinstall_zapret');
+    await sleep(400);
+    return bumpAndEmit({ name: 'install', detail: 'Cleanly reinstalled Zapret', ok: true });
+  },
+
+  async checkTwitchSni(customIp?: string): Promise<TwitchSniProbeResult> {
+    if (isTauri()) {
+      return invoke<TwitchSniProbeResult>('check_twitch_sni', {
+        custom_ip: customIp?.trim() ? customIp.trim() : null,
+      });
+    }
+    const target = customIp?.trim() || mockState.game_settings.twitch_sni_active_ip || '143.20.64.192';
+    return {
+      ip: target,
+      region: customIp?.trim() ? 'CUSTOM' : 'EU',
+      ok: true,
+      usher_ok: true,
+      gql_ok: true,
+      ms: 94,
+      detail: 'usher+gql TLS verified (94 ms)',
+    };
   },
 
   async applyGameFix(

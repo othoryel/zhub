@@ -643,6 +643,7 @@ async fn stop_managed_services(manager: &Arc<AppManager>, daemon: &Arc<LinuxDaem
         && !state.zapret_active
         && state.mode == "off"
         && !state.tg_proxy.running
+        && state.game_settings.twitch_1080p_mode != "sni_proxy"
     {
         return;
     }
@@ -654,7 +655,7 @@ async fn stop_managed_services(manager: &Arc<AppManager>, daemon: &Arc<LinuxDaem
                 tracing::warn!("failed to cancel scan during shutdown: {err}");
             }
         }
-        if state.zapret_active || state.mode != "off" {
+        if state.zapret_active || state.mode != "off" || state.game_settings.twitch_1080p_mode == "sni_proxy" {
             if let Err(err) = mgr.stop_for_shutdown().await {
                 tracing::warn!("failed to stop active mode during shutdown: {err}");
             }
@@ -1484,6 +1485,158 @@ async fn apply_game_fix(
         .map_err(|e| e.to_string())?;
     st.capabilities.daemon_connected = false;
     Ok(st)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn set_twitch_1080p_mode(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    mode: String,
+    custom_ip: Option<String>,
+    services: Option<Vec<String>>,
+) -> Result<AppState, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon_call_state(
+            &daemon,
+            &mgr,
+            "set_twitch_1080p_mode",
+            serde_json::json!({
+                "mode": mode,
+                "custom_ip": custom_ip,
+                "services": services,
+            }),
+        )
+        .await;
+    }
+    let mut st = mgr
+        .set_twitch_1080p_mode(mode, custom_ip, services)
+        .await
+        .map_err(|e| e.to_string())?;
+    st.capabilities.daemon_connected = false;
+    Ok(st)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn check_network_conflicts(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+) -> Result<Vec<zhub_core::types::DiagnosticItem>, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon
+            .call("check_network_conflicts", serde_json::json!({}))
+            .await;
+    }
+    let mgr = mgr.inner().clone();
+    Ok(tokio::task::spawn_blocking(move || mgr.check_network_conflicts())
+        .await
+        .unwrap_or_default())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn test_youtube_cdn(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+) -> Result<zhub_core::types::GameTestReport, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon.call("test_youtube_cdn", serde_json::json!({})).await;
+    }
+    mgr.test_youtube_cdn().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn generate_warp_profile(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    format: Option<String>,
+) -> Result<AppState, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon_call_state(
+            &daemon,
+            &mgr,
+            "generate_warp_profile",
+            serde_json::json!({ "format": format }),
+        )
+        .await;
+    }
+    let mut st = mgr
+        .generate_warp_profile(format.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
+    st.capabilities.daemon_connected = false;
+    Ok(st)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn run_targeted_scan(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    favorites_only: bool,
+    target_domain: Option<String>,
+) -> Result<AppState, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon_call_state(
+            &daemon,
+            &mgr,
+            "run_targeted_scan",
+            serde_json::json!({
+                "favorites_only": favorites_only,
+                "target_domain": target_domain,
+            }),
+        )
+        .await;
+    }
+    let mut st = mgr
+        .run_targeted_scan(favorites_only, target_domain)
+        .await
+        .map_err(|e| e.to_string())?;
+    st.capabilities.daemon_connected = false;
+    Ok(st)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn reinstall_zapret(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+) -> Result<AppState, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon_call_state(&daemon, &mgr, "reinstall_zapret", serde_json::json!({})).await;
+    }
+    let mut st = mgr.reinstall_zapret().await.map_err(|e| e.to_string())?;
+    st.capabilities.daemon_connected = false;
+    Ok(st)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn check_twitch_sni(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    custom_ip: Option<String>,
+) -> Result<zhub_core::types::TwitchSniProbeResult, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon
+            .call(
+                "check_twitch_sni",
+                serde_json::json!({ "custom_ip": custom_ip }),
+            )
+            .await;
+    }
+    mgr.check_twitch_sni(custom_ip)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2660,6 +2813,13 @@ pub fn run() {
             recover_network,
             update_game_settings,
             apply_game_fix,
+            set_twitch_1080p_mode,
+            check_twitch_sni,
+            check_network_conflicts,
+            test_youtube_cdn,
+            generate_warp_profile,
+            run_targeted_scan,
+            reinstall_zapret,
             update_flowseal_ipset,
             test_game_fixes,
             probe_custom_game_server,

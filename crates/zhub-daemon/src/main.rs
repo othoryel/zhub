@@ -562,6 +562,47 @@ async fn dispatch_rpc(manager: &Arc<AppManager>, req: RpcRequest) -> RpcResponse
                 }
             }
         }
+        "set_twitch_1080p_mode" => match param_str(&params, "mode") {
+            Some(mode) => {
+                let custom_ip = param_str(&params, "custom_ip");
+                let services = params
+                    .get("services")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok());
+                RpcResponse::from_result(
+                    id,
+                    manager.set_twitch_1080p_mode(mode, custom_ip, services).await,
+                )
+            }
+            None => RpcResponse::err(id, "missing required string parameter 'mode'"),
+        },
+        "check_twitch_sni" => {
+            let custom_ip = param_str(&params, "custom_ip");
+            RpcResponse::from_result(id, manager.check_twitch_sni(custom_ip).await)
+        }
+        "check_network_conflicts" => RpcResponse::from_result(
+            id,
+            Ok::<_, String>(manager.check_network_conflicts()),
+        ),
+        "test_youtube_cdn" => RpcResponse::from_result(id, manager.test_youtube_cdn().await),
+        "generate_warp_profile" => {
+            let format = param_str(&params, "format");
+            RpcResponse::from_result(id, manager.generate_warp_profile(format.as_deref()).await)
+        }
+        "run_targeted_scan" => {
+            let favorites_only = params
+                .get("favorites_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let target_domain = param_str(&params, "target_domain");
+            RpcResponse::from_result(
+                id,
+                manager
+                    .run_targeted_scan(favorites_only, target_domain)
+                    .await,
+            )
+        }
+        "reinstall_zapret" => RpcResponse::from_result(id, manager.reinstall_zapret().await),
         other => RpcResponse::err(id, format!("unknown method '{other}'")),
     }
 }
@@ -1426,6 +1467,39 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("filenames"));
+
+        let twitch_bad_mode = dispatch_rpc(
+            &mgr,
+            RpcRequest {
+                id: json!(10),
+                method: "set_twitch_1080p_mode".to_string(),
+                params: json!({"mode": "invalid_mode"}),
+            },
+        )
+        .await;
+        assert!(!twitch_bad_mode.ok);
+
+        let twitch_bad_ip = dispatch_rpc(
+            &mgr,
+            RpcRequest {
+                id: json!(11),
+                method: "check_twitch_sni".to_string(),
+                params: json!({"custom_ip": "127.0.0.1"}),
+            },
+        )
+        .await;
+        assert!(!twitch_bad_ip.ok);
+
+        let conflicts = dispatch_rpc(
+            &mgr,
+            RpcRequest {
+                id: json!(12),
+                method: "check_network_conflicts".to_string(),
+                params: json!({}),
+            },
+        )
+        .await;
+        assert!(conflicts.ok);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

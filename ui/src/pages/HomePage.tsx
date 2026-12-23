@@ -514,22 +514,15 @@ export function HomePage() {
 
           <div className="min-w-0 space-y-2.5">
             <div className="rounded-[var(--card-radius)] border border-[var(--border-subtle)] bg-[var(--bg-input)] divide-y divide-[var(--border-subtle)]">
-              <div className="px-4 py-3 flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
-                    <Zap
-                      size={16}
-                      className={zap ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'}
-                      strokeWidth={1.6}
-                      aria-hidden="true"
-                    />
-                    <span>{engineLabel}</span>
-                  </div>
-                  <p className="text-[12px] text-[var(--text-tertiary)] mt-0.5 leading-snug">
-                    {ru
-                      ? 'Обход замедления и DPI без VPN-сервера'
-                      : 'Direct DPI bypass without a VPN server'}
-                  </p>
+              <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)] min-w-0">
+                  <Zap
+                    size={16}
+                    className={zap ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'}
+                    strokeWidth={1.6}
+                    aria-hidden="true"
+                  />
+                  <span>{engineLabel}</span>
                 </div>
                 <Switch
                   checked={zap}
@@ -539,23 +532,16 @@ export function HomePage() {
                 />
               </div>
 
-              <div className="px-4 py-3 space-y-2.5">
+              <div className="px-3.5 py-2.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
-                      <Shield
-                        size={16}
-                        className={vpn ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'}
-                        strokeWidth={1.6}
-                        aria-hidden="true"
-                      />
-                      <span>VPN</span>
-                    </div>
-                    <p className="text-[12px] text-[var(--text-tertiary)] mt-0.5 leading-snug">
-                      {ru
-                        ? 'Зашифрованный туннель через выбранный сервер'
-                        : 'Encrypted tunnel via the selected server'}
-                    </p>
+                  <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)] min-w-0">
+                    <Shield
+                      size={16}
+                      className={vpn ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'}
+                      strokeWidth={1.6}
+                      aria-hidden="true"
+                    />
+                    <span>VPN</span>
                   </div>
                   <Switch
                     checked={vpn}
@@ -728,9 +714,13 @@ export function HomePage() {
                 <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-primary)] whitespace-nowrap">
                   <span>{t(lang, 'services.autoCheck')}</span>
                   {state.auto_check ? (
-                    <span className="font-mono text-[11px] tabular-nums text-[var(--text-tertiary)]">
+                    <button
+                      type="button"
+                      onClick={() => setPage('strategies')}
+                      className="font-mono text-[11px] tabular-nums text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors"
+                    >
                       · {formatInterval(lang, state.check_interval_minutes)}
-                    </span>
+                    </button>
                   ) : null}
                 </div>
                 <div className="text-[11px] font-mono tabular-nums text-[var(--text-tertiary)] whitespace-nowrap">

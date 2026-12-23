@@ -798,6 +798,18 @@ fn apply_site_observations(
     accelerated
 }
 
+fn should_run_scheduled_failover(st: &AppState, auto_fix_acted: bool) -> bool {
+    if auto_fix_acted || !st.auto_strategy || !st.zapret_active || st.mode != "zapret" {
+        return false;
+    }
+    st.monitored_services.iter().any(|svc_id| {
+        st.results
+            .get(svc_id)
+            .map(|probes| engine::service_health(probes) == engine::ServiceHealth::Failed)
+            .unwrap_or(false)
+    })
+}
+
 fn push_history(state: &mut AppState, event: impl Into<String>, detail: impl Into<String>, ok: bool) {
     state.history.insert(
         0,
@@ -1139,6 +1151,7 @@ struct VpnStart {
     bytes: zeroize::Zeroizing<Vec<u8>>,
     scope: Option<crate::combined::CaptureScope>,
     live_routes: Option<crate::live_routes::LiveRoutes>,
+    _warp_relay: Option<Arc<crate::warp_relay::WarpRelay>>,
     domains: Vec<DomainRouteRule>,
 }
 
@@ -1327,6 +1340,17 @@ impl AppManager {
                 listener_ok: false,
                 detail: "Tele2Drive config has not been published by the GUI yet".to_string(),
             });
+        }
+        #[cfg(not(test))]
+        {
+            if state.game_settings.twitch_1080p_mode == "off" {
+                let _ = crate::twitch_1080p::remove_hosts_entry();
+            } else if state.game_settings.twitch_1080p_mode == "sni_proxy" {
+                let _ = crate::twitch_1080p::remove_hosts_entry();
+                state.game_settings.twitch_1080p_mode = "off".to_string();
+                state.game_settings.twitch_sni_active_ip = None;
+                state.game_settings.twitch_sni_last_ms = None;
+            }
         }
         let tg_autostart = state.tg_proxy.settings.enabled;
         state.tg_proxy = tg_proxy.status(&state.tg_proxy.settings);
@@ -1632,23 +1656,17 @@ impl AppManager {
 
                 match mgr.run_check(None, false).await {
                     Ok(st) => {
-                        let has_failures = st.monitored_services.iter().any(|svc_id| {
-                            st.results
-                                .get(svc_id)
-                                .map(|probes| engine::service_health(probes) == engine::ServiceHealth::Failed)
-                                .unwrap_or(false)
-                        });
+                        let mut auto_fix_acted = false;
                         if st.auto_fix_sites {
                             if let Some(entry) = mgr.next_auto_fix_entry(&st) {
+                                auto_fix_acted = true;
                                 if let Err(err) = mgr.auto_fix_site(&entry).await {
                                     tracing::warn!("scheduled auto-fix failed: {err}");
+                                    auto_fix_acted = false;
                                 }
                             }
-                        } else if has_failures
-                            && st.auto_strategy
-                            && st.zapret_active
-                            && st.mode == "zapret"
-                        {
+                        }
+                        if should_run_scheduled_failover(&st, auto_fix_acted) {
                             if let Err(err) = mgr.run_failover(None, false, true).await {
                                 tracing::warn!("scheduled failover failed: {err}");
                             }
@@ -2122,6 +2140,7 @@ impl AppManager {
         );
         let mut scan_proxy = None;
         let mut live_routes = None;
+        let mut warp_relay = None;
         let (path, bytes, scope) = if matches!(profile.kind.as_str(), "openvpn" | "amneziawg") {
             let (path, bytes) = self.prepare_vpn_runtime_config(&profile, &rules, &fallback)?;
             (path, bytes, None)
@@ -2136,6 +2155,9 @@ impl AppManager {
             } else {
                 (crate::combined::vpn_only(&profile, vec![], domains.clone(), &fallback)?, None)
             };
+            if let Some(ref junk) = profile.awg_junk {
+                warp_relay = Some(crate::warp_relay::attach_to_singbox_config(&mut cfg, junk).await?);
+            }
             live_routes = Some(crate::live_routes::LiveRoutes::prepare(
                 &self.paths, mode, &fallback, &rules, domains.len(), &mut cfg,
             )?);
@@ -2145,6 +2167,7 @@ impl AppManager {
             scan_proxy,
             id: profile.id.clone(), name: profile.name.clone(), kind: profile.kind.clone(),
             path, bytes: zeroize::Zeroizing::new(bytes), scope, live_routes,
+            _warp_relay: warp_relay,
             domains: st.domain_rules.clone(),
         })
     }
@@ -2484,6 +2507,7 @@ impl AppManager {
     /// rise after a daemon restart or the next system boot.
     pub async fn stop_for_shutdown(&self) -> ZhubResult<AppState> {
         let _op = self.op_lock.lock().await;
+        let _ = crate::twitch_1080p::remove_hosts_entry();
         self.switch_unlocked("off", None).await
     }
 
@@ -4632,6 +4656,36 @@ impl AppManager {
         force: bool,
         quick: bool,
     ) -> ZhubResult<AppState> {
+        self.run_failover_with_filter(strategy_id, force, quick, false, None)
+            .await
+    }
+
+    pub async fn run_targeted_scan(
+        &self,
+        favorites_only: bool,
+        target_domain: Option<String>,
+    ) -> ZhubResult<AppState> {
+        let clean_domain = match target_domain.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let host = catalog::sanitize_hostname(raw).ok_or_else(|| {
+                    ZhubError::validation("target_domain", format!("Invalid domain: {raw}"))
+                })?;
+                Some(host)
+            }
+            None => None,
+        };
+        self.run_failover_with_filter(None, false, false, favorites_only, clean_domain)
+            .await
+    }
+
+    async fn run_failover_with_filter(
+        &self,
+        strategy_id: Option<String>,
+        force: bool,
+        quick: bool,
+        favorites_only: bool,
+        target_domain: Option<String>,
+    ) -> ZhubResult<AppState> {
         let _op = self.op_lock.lock().await;
 
         // A forced strategy or scan launches Zapret; starting it alongside an
@@ -4673,9 +4727,7 @@ impl AppManager {
                         st.game_settings.clone(),
                     )
                 };
-                let exclude_domains = platform::read_hostlist_file(
-                    &self.paths.lists_dir.join("zapret-hosts-user-exclude.txt"),
-                );
+                let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
                 game_fixes::apply_game_settings_to_disk(
                     &self.paths,
                     &game_settings,
@@ -4819,19 +4871,39 @@ impl AppManager {
         let (was_zapret_active, strategies, services, favorites, favorite_services, existing_ratings) = {
             let st = self.state.read().expect("state lock");
             let active_engine = st.zapret_engine.clone();
-            let mon: HashSet<&String> = st.monitored_services.iter().collect();
-            let services: Vec<ServiceCatalogItem> = st
-                .catalog
-                .iter()
-                .filter(|c| mon.is_empty() || mon.contains(&c.id))
-                .cloned()
-                .collect();
+            let services: Vec<ServiceCatalogItem> = if let Some(ref domain) = target_domain {
+                vec![ServiceCatalogItem {
+                    id: format!("target:{domain}"),
+                    name: domain.clone(),
+                    domains: vec![domain.clone()],
+                    checks: vec![format!("https://{domain}/")],
+                    source: "custom".to_string(),
+                    default_monitor: true,
+                    supports_udp: false,
+                    supports_cdn: false,
+                }]
+            } else {
+                let mon: HashSet<&String> = st.monitored_services.iter().collect();
+                st.catalog
+                    .iter()
+                    .filter(|c| mon.is_empty() || mon.contains(&c.id))
+                    .cloned()
+                    .collect()
+            };
+            let fav_set: HashSet<&str> = st.favorite_strategies.iter().map(String::as_str).collect();
             let filtered_strategies: Vec<StrategyItem> = st
                 .strategies
                 .iter()
                 .filter(|s| s.engine == active_engine)
+                .filter(|s| !favorites_only || fav_set.contains(s.id.as_str()))
                 .cloned()
                 .collect();
+            if favorites_only && filtered_strategies.is_empty() {
+                return Err(ZhubError::validation(
+                    "favorites_only",
+                    "No favorite strategies found for the active Zapret engine",
+                ));
+            }
             (
                 st.zapret_active || st.mode == "zapret",
                 filtered_strategies,
@@ -4876,6 +4948,7 @@ impl AppManager {
         });
 
         // Hoist hostlist/game-settings disk sync and binary install detection ONCE before scanning.
+        let is_single_target = target_domain.is_some();
         let (scan_game_settings, scan_custom_domains, scan_engine) = {
             let st = self.state.read().expect("state lock");
             (
@@ -4884,20 +4957,24 @@ impl AppManager {
                 st.zapret_engine.clone(),
             )
         };
-        let scan_exclude_domains = platform::read_hostlist_file(
-            &self.paths.lists_dir.join("zapret-hosts-user-exclude.txt"),
-        );
+        let mut effective_custom_domains = scan_custom_domains.clone();
+        if let Some(ref dom) = target_domain {
+            if !effective_custom_domains.iter().any(|d| d.eq_ignore_ascii_case(dom)) {
+                effective_custom_domains.push(dom.clone());
+            }
+        }
+        let scan_exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
         let _ = game_fixes::apply_game_settings_to_disk(
             &self.paths,
             &scan_game_settings,
-            &scan_custom_domains,
+            &effective_custom_domains,
             &scan_exclude_domains,
         );
         let scan_install = platform::detect_zapret_install_for_engine(&self.paths, &scan_engine);
 
         let applier = ManagerApplier {
             manager: self,
-            game_settings: scan_game_settings,
+            game_settings: scan_game_settings.clone(),
             hoisted_install: Some((scan_install.v2_installed, scan_install.v1_installed)),
         };
         let combined_scan = self.scan_proxy().is_some();
@@ -4913,22 +4990,24 @@ impl AppManager {
             |progress| {
                 {
                     let mut st = self.state.write().expect("state lock");
-                    // Update live strategy ratings as each candidate finishes so StrategiesPage updates live
-                    if let Some(last) = progress.entries.last() {
-                        if matches!(
-                            last.status.as_str(),
-                            "passed" | "best" | "pruned" | "error"
-                        ) {
-                            st.ratings.insert(
-                                last.strategy_id.clone(),
-                                StrategyRating {
-                                    ok: last.ok,
-                                    total: last.total,
-                                    score: last.score,
-                                    avg_ms: last.avg_ms,
-                                    tested_at: now_unix_secs(),
-                                },
-                            );
+                    // Do not overwrite multi-service global ratings during a single-domain test.
+                    if !is_single_target {
+                        if let Some(last) = progress.entries.last() {
+                            if matches!(
+                                last.status.as_str(),
+                                "passed" | "best" | "pruned" | "error"
+                            ) {
+                                st.ratings.insert(
+                                    last.strategy_id.clone(),
+                                    StrategyRating {
+                                        ok: last.ok,
+                                        total: last.total,
+                                        score: last.score,
+                                        avg_ms: last.avg_ms,
+                                        tested_at: now_unix_secs(),
+                                    },
+                                );
+                            }
                         }
                     }
                     st.scan = progress.clone();
@@ -4991,11 +5070,13 @@ impl AppManager {
                     st.scan.finished_at = Some(now);
                     st.busy = String::new();
                     st.checked_at = Some(now);
-                    for (k, v) in outcome.ratings {
-                        st.ratings.insert(k, v);
-                    }
-                    for (k, v) in outcome.results {
-                        st.results.insert(k, v);
+                    if !is_single_target {
+                        for (k, v) in outcome.ratings {
+                            st.ratings.insert(k, v);
+                        }
+                        for (k, v) in outcome.results {
+                            st.results.insert(k, v);
+                        }
                     }
                     if let Some(ref winner) = outcome.chosen_strategy {
                         let winner_name = st
@@ -5011,9 +5092,11 @@ impl AppManager {
                             st.zapret_active = true;
                             st.active_profile = None;
                         }
-                        if let Some(r) = st.ratings.get(winner).cloned() {
-                            if r.total > 0 {
-                                push_stability_sample(st, r.ok, r.total, r.avg_ms);
+                        if !is_single_target {
+                            if let Some(r) = st.ratings.get(winner).cloned() {
+                                if r.total > 0 {
+                                    push_stability_sample(st, r.ok, r.total, r.avg_ms);
+                                }
                             }
                         }
                         push_history(
@@ -5618,6 +5701,22 @@ impl AppManager {
             }
             next_settings.youtube_ws_mode = norm;
         }
+        if let Some(profile) = patch.game_profile {
+            let norm = profile.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "default" | "gv1" | "gv2" | "gv3" | "gv4" | "xtreme") {
+                return Err(ZhubError::validation(
+                    "game_profile",
+                    format!("Unsupported game profile: {profile:?}"),
+                ));
+            }
+            next_settings.game_profile = norm.clone();
+            if let Some((_, recommended_fake)) = game_fixes::game_profile_spec(&norm) {
+                next_settings.active_game_udp_fake = recommended_fake.to_string();
+                if next_settings.game_filter_mode == "disabled" {
+                    next_settings.game_filter_mode = "all".to_string();
+                }
+            }
+        }
         if let Some(fixes) = patch.enabled_fixes {
             let valid_ids: HashSet<String> = game_fixes::builtin_game_fixes()
                 .into_iter()
@@ -6053,6 +6152,450 @@ impl AppManager {
         Ok(updated)
     }
 
+    pub fn check_network_conflicts(&self) -> Vec<DiagnosticItem> {
+        let st = self.get_state();
+        let active_uses_ts = if !st.active_strategy.is_empty() {
+            catalog::read_strategy_text(&st.active_strategy, Some(&self.paths.custom_strategies_dir))
+                .ok()
+                .map(|raw| {
+                    let args: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
+                    platform::args_use_tcp_timestamps(&args)
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let sni_hosts_active = st.game_settings.twitch_1080p_mode == "sni_proxy"
+            && st.game_settings.twitch_sni_active_ip.is_some();
+        platform::check_network_conflicts(st.zapret_active, active_uses_ts, sni_hosts_active)
+    }
+
+    pub async fn test_youtube_cdn(&self) -> ZhubResult<GameTestReport> {
+        let (engine, zapret_active, active_strategy) = {
+            let st = self.state.read().expect("state lock");
+            let name = st
+                .strategies
+                .iter()
+                .find(|s| s.id == st.active_strategy)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| st.active_strategy.clone());
+            (st.zapret_engine.clone(), st.zapret_active, name)
+        };
+        Ok(game_fixes::probe_youtube_cdn(&engine, zapret_active, &active_strategy).await)
+    }
+
+    pub async fn generate_warp_profile(&self, format: Option<&str>) -> ZhubResult<AppState> {
+        let _op = self.op_lock.lock().await;
+        let profile = crate::warp::register_warp_profile(format).await?;
+        let new_id = profile.id.clone();
+        let summary = profile.to_summary(None);
+        let should_drop = |name: &str| {
+            matches!(
+                name,
+                "Cloudflare WARP" | "Cloudflare WARP (Free)" | "Cloudflare WARP (AmneziaWG)"
+            )
+        };
+        let replaced_ids: HashSet<String> = self
+            .secrets
+            .read()
+            .expect("secrets lock")
+            .iter()
+            .filter(|p| should_drop(&p.name))
+            .map(|p| p.id.clone())
+            .collect();
+        let was_active = self
+            .state
+            .read()
+            .expect("state lock")
+            .active_profile
+            .as_ref()
+            .is_some_and(|id| replaced_ids.contains(id));
+        if was_active {
+            let _ = self.stop_stack().await;
+        }
+        {
+            let mut secrets = self.secrets.write().expect("secrets lock");
+            secrets.retain(|p| !should_drop(&p.name));
+            secrets.push(profile);
+            self.persist_secrets(&secrets)?;
+        }
+        self.mutate_and_persist(|st| {
+            st.profiles.retain(|p| !should_drop(&p.name));
+            st.profiles.push(summary);
+            if st
+                .combined_profile
+                .as_ref()
+                .is_some_and(|id| replaced_ids.contains(id))
+            {
+                st.combined_profile = Some(new_id.clone());
+            }
+            if replaced_ids.contains(&st.startup_vpn_profile) {
+                st.startup_vpn_profile = new_id.clone();
+            }
+            push_history(st, "vpn", "Generated Cloudflare WARP (AmneziaWG) profile", true);
+        })
+    }
+
+    pub async fn reinstall_zapret(&self) -> ZhubResult<AppState> {
+        let _op = self.op_lock.lock().await;
+        self.require_combined_off()?;
+        let (engine, mode) = {
+            let st = self.state.read().expect("state lock");
+            (st.zapret_engine.clone(), st.mode.clone())
+        };
+        self.emit_ephemeral(|st| {
+            st.busy = "install".to_string();
+        });
+        if mode == "zapret" {
+            let _ = self.stop_stack().await;
+        } else {
+            let _ = self.stop_zapret_internal().await;
+        }
+        let target_dir = if engine == "zapret2" {
+            self.paths.zapret2_dir.clone()
+        } else {
+            self.paths.zapret_dir.clone()
+        };
+        if target_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&target_dir);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let nft_bin = ["/usr/sbin/nft", "/sbin/nft", "nft"]
+                .into_iter()
+                .find(|p| *p == "nft" || std::path::Path::new(p).is_file())
+                .unwrap_or("nft");
+            for tbl in ["zhub_zapret", "zapret", "zapret2"] {
+                let _ = std::process::Command::new(nft_bin)
+                    .args(["delete", "table", "inet", tbl])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
+        let _ = self.paths.ensure_dirs();
+        let events = self.events.clone();
+        let install_res =
+            updater::install_official_zapret_for_engine(&self.paths, &engine, move |progress| {
+                let _ = events.send(AppEvent::DownloadProgress(progress));
+            })
+            .await;
+        let label = if engine == "zapret2" { "Zapret 2" } else { "Zapret" };
+        let caps = self.detect_capabilities_live();
+        match install_res {
+            Ok(install) => {
+                let ver = install.installed_version.clone();
+                self.mutate_and_persist(|st| {
+                    st.busy = String::new();
+                    st.mode = "off".to_string();
+                    st.zapret_active = false;
+                    st.zapret_install = install;
+                    st.capabilities = caps;
+                    push_history(
+                        st,
+                        "install",
+                        format!("Cleanly reinstalled {label} ({})", ver.as_deref().unwrap_or("unknown")),
+                        true,
+                    );
+                })
+            }
+            Err(err) => {
+                let install = platform::detect_zapret_install_for_engine(&self.paths, &engine);
+                let _ = self.mutate_and_persist(|st| {
+                    st.busy = String::new();
+                    st.mode = "off".to_string();
+                    st.zapret_active = false;
+                    st.zapret_install = install;
+                    st.capabilities = caps;
+                });
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn set_twitch_1080p_mode(
+        &self,
+        mode: String,
+        custom_ip: Option<String>,
+        services: Option<Vec<String>>,
+    ) -> ZhubResult<AppState> {
+        let mode_norm = mode.trim().to_ascii_lowercase();
+        if !matches!(mode_norm.as_str(), "off" | "vpn" | "sni_proxy") {
+            return Err(ZhubError::validation(
+                "twitch_1080p_mode",
+                format!("Unsupported geo-bypass mode '{mode}'; expected 'off', 'vpn', or 'sni_proxy'"),
+            ));
+        }
+
+        let _op = self.op_lock.lock().await;
+        let custom_trimmed = custom_ip
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let (prev_mode, existing_bundles) = {
+            let st = self.state.read().expect("state lock");
+            (
+                st.game_settings.twitch_1080p_mode.clone(),
+                st.game_settings.geo_services.clone(),
+            )
+        };
+        let active_bundles = crate::twitch_1080p::sanitize_geo_bundles(
+            services.as_deref().unwrap_or(&existing_bundles),
+        );
+        let effective_mode = mode_norm.clone();
+        let active_domains = crate::twitch_1080p::domains_for_geo_bundles(&active_bundles);
+        let probe_targets = crate::twitch_1080p::probe_targets_for_geo_bundles(&active_bundles);
+
+        match effective_mode.as_str() {
+            "off" => {
+                let quiet_selection_update = prev_mode == "off" && services.is_some() && custom_trimmed.is_empty();
+                if !quiet_selection_update {
+                    if let Err(err) = crate::twitch_1080p::remove_hosts_entry() {
+                        tracing::warn!("failed to remove geo-bypass SNI hosts block: {err}");
+                    } else {
+                        crate::twitch_1080p::flush_dns_cache_async().await;
+                    }
+                }
+                let running = self.running_vpn.read().expect("runtime lock").clone();
+                self.mutate_and_persist(|st| {
+                    st.domain_rules
+                        .retain(|r| r.source != crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE);
+                    st.game_settings.twitch_1080p_mode = "off".to_string();
+                    st.game_settings.twitch_sni_active_ip = None;
+                    st.game_settings.twitch_sni_last_ms = None;
+                    if services.is_some() {
+                        st.game_settings.geo_services = active_bundles.clone();
+                    }
+                    if !custom_trimmed.is_empty() {
+                        st.game_settings.twitch_sni_ip = custom_trimmed.clone();
+                    }
+                    st.combined_pending = st.mode != "off"
+                        && running
+                            .as_ref()
+                            .is_some_and(|active| active.domains != st.domain_rules);
+                    if !quiet_selection_update {
+                        push_history(st, "config", "Disabled geo-bypass mode", true);
+                    }
+                })
+            }
+            "vpn" => {
+                if prev_mode == "sni_proxy" {
+                    if let Err(err) = crate::twitch_1080p::remove_hosts_entry() {
+                        tracing::warn!("failed to remove geo-bypass SNI hosts block: {err}");
+                    } else {
+                        crate::twitch_1080p::flush_dns_cache_async().await;
+                    }
+                }
+                let running = self.running_vpn.read().expect("runtime lock").clone();
+                self.mutate_and_persist(|st| {
+                    st.domain_rules
+                        .retain(|r| r.source != crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE);
+                    for domain in &active_domains {
+                        if !st
+                            .domain_rules
+                            .iter()
+                            .any(|r| r.domain_suffix.eq_ignore_ascii_case(domain))
+                        {
+                            st.domain_rules.push(DomainRouteRule {
+                                domain_suffix: (*domain).to_string(),
+                                route: "vpn".to_string(),
+                                source: crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE.to_string(),
+                            });
+                        }
+                    }
+                    st.game_settings.twitch_1080p_mode = "vpn".to_string();
+                    st.game_settings.geo_services = active_bundles.clone();
+                    st.game_settings.twitch_sni_active_ip = None;
+                    st.game_settings.twitch_sni_last_ms = None;
+                    st.combined_pending = st.mode != "off"
+                        && ((!active_domains.is_empty()
+                            && running
+                                .as_ref()
+                                .is_none_or(|active| active.domains != st.domain_rules))
+                            || running
+                                .as_ref()
+                                .is_some_and(|active| active.domains != st.domain_rules));
+                    if active_bundles.is_empty() {
+                        push_history(
+                            st,
+                            "config",
+                            "Selected geo-bypass via VPN (no services selected yet)",
+                            true,
+                        );
+                    } else {
+                        push_history(
+                            st,
+                            "config",
+                            format!("Enabled geo-bypass via VPN ({})", active_bundles.join(", ")),
+                            true,
+                        );
+                    }
+                })
+            }
+            "sni_proxy" => {
+                if active_domains.is_empty() {
+                    if prev_mode == "sni_proxy" {
+                        if let Err(err) = crate::twitch_1080p::remove_hosts_entry() {
+                            tracing::warn!("failed to remove geo-bypass SNI hosts block: {err}");
+                        } else {
+                            crate::twitch_1080p::flush_dns_cache_async().await;
+                        }
+                    }
+                    let running = self.running_vpn.read().expect("runtime lock").clone();
+                    return self.mutate_and_persist(|st| {
+                        st.domain_rules
+                            .retain(|r| r.source != crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE);
+                        st.game_settings.twitch_1080p_mode = "sni_proxy".to_string();
+                        st.game_settings.geo_services = Vec::new();
+                        st.game_settings.twitch_sni_ip = custom_trimmed.clone();
+                        st.game_settings.twitch_sni_active_ip = None;
+                        st.game_settings.twitch_sni_last_ms = None;
+                        st.combined_pending = st.mode != "off"
+                            && running
+                                .as_ref()
+                                .is_some_and(|active| active.domains != st.domain_rules);
+                        push_history(
+                            st,
+                            "config",
+                            "Selected geo-bypass via SNI proxy (no services selected yet)",
+                            true,
+                        );
+                    });
+                }
+                let probe = crate::twitch_1080p::find_best_sni_proxy_for_domains(
+                    (!custom_trimmed.is_empty()).then_some(custom_trimmed.as_str()),
+                    &probe_targets,
+                )
+                .await?;
+                let ip: std::net::IpAddr = crate::twitch_1080p::parse_sni_ip(&probe.ip)?;
+                crate::twitch_1080p::write_hosts_for_domains(ip, &active_domains)?;
+                crate::twitch_1080p::flush_dns_cache_async().await;
+                let running = self.running_vpn.read().expect("runtime lock").clone();
+                self.mutate_and_persist(|st| {
+                    st.domain_rules
+                        .retain(|r| r.source != crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE);
+                    st.game_settings.twitch_1080p_mode = "sni_proxy".to_string();
+                    st.game_settings.geo_services = active_bundles.clone();
+                    st.game_settings.twitch_sni_ip = custom_trimmed.clone();
+                    st.game_settings.twitch_sni_active_ip = Some(probe.ip.clone());
+                    st.game_settings.twitch_sni_last_ms = Some(probe.ms);
+                    st.combined_pending = st.mode != "off"
+                        && running
+                            .as_ref()
+                            .is_some_and(|active| active.domains != st.domain_rules);
+                    push_history(
+                        st,
+                        "config",
+                        format!(
+                            "Enabled geo-bypass via SNI proxy {} ({}, {} ms) for {}",
+                            probe.ip,
+                            probe.region,
+                            probe.ms,
+                            active_bundles.join(", ")
+                        ),
+                        true,
+                    );
+                })
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    pub async fn check_twitch_sni(
+        &self,
+        custom_ip: Option<String>,
+    ) -> ZhubResult<TwitchSniProbeResult> {
+        let custom_trimmed = custom_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if let Some(raw) = custom_trimmed {
+            let ip = crate::twitch_1080p::parse_sni_ip(&raw)?;
+            let bundles = self
+                .state
+                .read()
+                .expect("state lock")
+                .game_settings
+                .geo_services
+                .clone();
+            let targets = crate::twitch_1080p::probe_targets_for_geo_bundles(&bundles);
+            return Ok(crate::twitch_1080p::probe_sni_proxy_for_domains(ip, "CUSTOM", &targets).await);
+        }
+
+        let _op = self.op_lock.lock().await;
+        let (mode, active_ip, bundles) = {
+            let st = self.state.read().expect("state lock");
+            (
+                st.game_settings.twitch_1080p_mode.clone(),
+                st.game_settings.twitch_sni_active_ip.clone(),
+                st.game_settings.geo_services.clone(),
+            )
+        };
+        let targets = crate::twitch_1080p::probe_targets_for_geo_bundles(&bundles);
+
+        if mode == "sni_proxy" {
+            if let Some(ip_str) = active_ip.as_deref() {
+                if let Ok(ip) = crate::twitch_1080p::parse_sni_ip(ip_str) {
+                    let res = crate::twitch_1080p::probe_sni_proxy_for_domains(ip, "ACTIVE", &targets).await;
+                    if res.ok {
+                        let _ = self.mutate_and_persist(|st| {
+                            st.game_settings.twitch_sni_last_ms = Some(res.ms);
+                        });
+                        return Ok(res);
+                    }
+                    // Active proxy failed — attempt automatic failover
+                    if let Ok(fallback) =
+                        crate::twitch_1080p::find_best_sni_proxy_for_domains(None, &targets).await
+                    {
+                        if let Ok(fb_ip) = crate::twitch_1080p::parse_sni_ip(&fallback.ip) {
+                            let domains = crate::twitch_1080p::domains_for_geo_bundles(&bundles);
+                            if crate::twitch_1080p::write_hosts_for_domains(fb_ip, &domains).is_ok() {
+                                crate::twitch_1080p::flush_dns_cache_async().await;
+                                let _ = self.mutate_and_persist(|st| {
+                                    st.game_settings.twitch_sni_active_ip =
+                                        Some(fallback.ip.clone());
+                                    st.game_settings.twitch_sni_last_ms = Some(fallback.ms);
+                                    push_history(
+                                        st,
+                                        "config",
+                                        format!(
+                                            "Switched geo-bypass SNI proxy to fallback {} ({} ms)",
+                                            fallback.ip, fallback.ms
+                                        ),
+                                        true,
+                                    );
+                                });
+                                return Ok(fallback);
+                            }
+                        }
+                    }
+                    // No working SNI proxy left — auto-rollback hosts to keep sites accessible
+                    if crate::twitch_1080p::remove_hosts_entry().is_ok() {
+                        crate::twitch_1080p::flush_dns_cache_async().await;
+                    }
+                    let _ = self.mutate_and_persist(|st| {
+                        st.game_settings.twitch_1080p_mode = "off".to_string();
+                        st.game_settings.twitch_sni_active_ip = None;
+                        st.game_settings.twitch_sni_last_ms = None;
+                        push_history(
+                            st,
+                            "config",
+                            "Auto-disabled geo-bypass SNI proxy (no reachable server passed TLS verification)",
+                            false,
+                        );
+                    });
+                    return Ok(res);
+                }
+            }
+        }
+
+        crate::twitch_1080p::find_best_sni_proxy_for_domains(None, &targets).await
+    }
+
     pub async fn apply_game_scenario(&self, scenario: String) -> ZhubResult<AppState> {
         let scenario_norm = scenario.trim().to_ascii_lowercase();
         if !matches!(
@@ -6101,8 +6644,13 @@ impl AppManager {
             "normal" => {
                 next_settings.game_filter_mode = "disabled".to_string();
                 next_settings.ipset_mode = "none".to_string();
+                next_settings.game_profile = "default".to_string();
                 next_settings.enabled_fixes.clear();
                 next_settings.active_game_udp_fake = "ACTIVE_GAME_UDP.bin".to_string();
+                next_settings.twitch_1080p_mode = "off".to_string();
+                next_settings.twitch_sni_active_ip = None;
+                next_settings.twitch_sni_last_ms = None;
+                let _ = crate::twitch_1080p::remove_hosts_entry();
             }
             "faceit_eu" => {
                 next_settings.game_filter_mode = "udp".to_string();
@@ -6164,6 +6712,11 @@ impl AppManager {
         let updated = self.mutate_and_persist(|st| {
             st.game_settings = next_settings.clone();
             st.available_fakes = available_fakes;
+            if scenario_norm == "normal" {
+                st.domain_rules
+                    .retain(|r| r.source != crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE);
+                st.combined_pending = st.mode != "off";
+            }
             push_history(
                 st,
                 "config",
@@ -7275,6 +7828,161 @@ impl AppManager {
         self.ping_vpn_batch(vec![id]).await
     }
 
+    async fn resolve_ping_ip(host: &str, port: u16, timeout_secs: u64) -> Result<std::net::IpAddr, String> {
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return Ok(ip);
+        }
+        let addrs = tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        .map_err(|_| format!("DNS timeout after {timeout_secs}s"))?
+        .map_err(|e| format!("DNS error: {e}"))?;
+        let mut fallback = None;
+        for sa in addrs {
+            if sa.is_ipv4() {
+                return Ok(sa.ip());
+            }
+            if fallback.is_none() {
+                fallback = Some(sa.ip());
+            }
+        }
+        fallback.ok_or_else(|| "DNS returned no addresses".to_string())
+    }
+
+    async fn probe_vpn_profile_ping(kind: &str, server: &str, port: u16) -> PingResult {
+        let host = server.trim().trim_matches(&['[', ']'][..]);
+        let is_udp_only = matches!(kind, "wireguard" | "amneziawg" | "hysteria2" | "tuic");
+        let is_openvpn = kind == "openvpn";
+
+        if is_udp_only {
+            let ip = match Self::resolve_ping_ip(host, port, VPN_PING_TIMEOUT_SECS).await {
+                Ok(ip) => ip,
+                Err(error) => {
+                    return PingResult {
+                        ok: false,
+                        ms: None,
+                        error,
+                        tested_at: now_unix_secs(),
+                    };
+                }
+            };
+            match platform::icmp_ping_ip(ip, (VPN_PING_TIMEOUT_SECS * 1000) as u32).await {
+                Ok(ms) => PingResult {
+                    ok: true,
+                    ms: Some(ms),
+                    error: String::new(),
+                    tested_at: now_unix_secs(),
+                },
+                Err(icmp_err) => {
+                    if matches!(kind, "hysteria2" | "tuic") {
+                        let started = Instant::now();
+                        if let Ok(Ok(_)) = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            TcpStream::connect((ip, port)),
+                        )
+                        .await
+                        {
+                            return PingResult {
+                                ok: true,
+                                ms: Some(started.elapsed().as_millis().min(u32::MAX as u128) as u32),
+                                error: String::new(),
+                                tested_at: now_unix_secs(),
+                            };
+                        }
+                        if port != 443 {
+                            let started443 = Instant::now();
+                            if let Ok(Ok(_)) = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                TcpStream::connect((ip, 443)),
+                            )
+                            .await
+                            {
+                                return PingResult {
+                                    ok: true,
+                                    ms: Some(started443.elapsed().as_millis().min(u32::MAX as u128) as u32),
+                                    error: String::new(),
+                                    tested_at: now_unix_secs(),
+                                };
+                            }
+                        }
+                    }
+                    PingResult {
+                        ok: false,
+                        ms: None,
+                        error: icmp_err,
+                        tested_at: now_unix_secs(),
+                    }
+                }
+            }
+        } else if is_openvpn {
+            let started = Instant::now();
+            if let Ok(Ok(_)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                TcpStream::connect((host, port)),
+            )
+            .await
+            {
+                return PingResult {
+                    ok: true,
+                    ms: Some(started.elapsed().as_millis().min(u32::MAX as u128) as u32),
+                    error: String::new(),
+                    tested_at: now_unix_secs(),
+                };
+            }
+            match Self::resolve_ping_ip(host, port, 2).await {
+                Ok(ip) => match platform::icmp_ping_ip(ip, 2500).await {
+                    Ok(ms) => PingResult {
+                        ok: true,
+                        ms: Some(ms),
+                        error: String::new(),
+                        tested_at: now_unix_secs(),
+                    },
+                    Err(error) => PingResult {
+                        ok: false,
+                        ms: None,
+                        error,
+                        tested_at: now_unix_secs(),
+                    },
+                },
+                Err(error) => PingResult {
+                    ok: false,
+                    ms: None,
+                    error,
+                    tested_at: now_unix_secs(),
+                },
+            }
+        } else {
+            let started = Instant::now();
+            match tokio::time::timeout(
+                Duration::from_secs(VPN_PING_TIMEOUT_SECS),
+                TcpStream::connect((host, port)),
+            )
+            .await
+            {
+                Ok(Ok(_stream)) => PingResult {
+                    ok: true,
+                    ms: Some(started.elapsed().as_millis().min(u32::MAX as u128) as u32),
+                    error: String::new(),
+                    tested_at: now_unix_secs(),
+                },
+                Ok(Err(err)) => PingResult {
+                    ok: false,
+                    ms: None,
+                    error: err.to_string(),
+                    tested_at: now_unix_secs(),
+                },
+                Err(_) => PingResult {
+                    ok: false,
+                    ms: None,
+                    error: format!("timeout after {VPN_PING_TIMEOUT_SECS}s"),
+                    tested_at: now_unix_secs(),
+                },
+            }
+        }
+    }
+
     pub async fn ping_vpn_batch(&self, ids: Vec<String>) -> ZhubResult<AppState> {
         use futures_util::{stream, StreamExt};
         if ids.is_empty() || ids.len() > 32 {
@@ -7292,34 +8000,7 @@ impl AppManager {
         let mut results: HashMap<_,_> = stream::iter(profiles)
             .map(|summary| async move {
                 let port = summary.port.unwrap_or(443);
-                let addr = (summary.server.trim_matches(&['[', ']'][..]), port);
-                let started = Instant::now();
-                let ping_res = match tokio::time::timeout(
-                    Duration::from_secs(VPN_PING_TIMEOUT_SECS),
-                    TcpStream::connect(addr),
-                )
-                .await
-                {
-                    Ok(Ok(_stream)) => PingResult {
-                        ok: true,
-                        ms: Some(started.elapsed().as_millis().min(u32::MAX as u128) as u32),
-                        error: String::new(),
-                        tested_at: now_unix_secs(),
-                    },
-                    Ok(Err(err)) => PingResult {
-                        ok: false,
-                        ms: None,
-                        error: err.to_string(),
-                        tested_at: now_unix_secs(),
-                    },
-                    Err(_) => PingResult {
-                        ok: false,
-                        ms: None,
-                        error: format!("timeout after {VPN_PING_TIMEOUT_SECS}s"),
-                        tested_at: now_unix_secs(),
-                    },
-                };
-
+                let ping_res = Self::probe_vpn_profile_ping(&summary.kind, &summary.server, port).await;
                 (summary.id, (summary.server, summary.port, ping_res))
             })
             .buffer_unordered(8)
@@ -7747,6 +8428,7 @@ fn parse_vpn_secret_value(val: &serde_json::Value) -> Option<VpnProfileSecret> {
         awg_config,
         source_url,
         source_group,
+        awg_junk: None,
     })
 }
 
@@ -9940,6 +10622,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
                 awg_config: None,
                 source_url: url,
                 source_group: grp.map(|s| s.to_string()),
+                awg_junk: None,
             }
         };
 
@@ -10109,6 +10792,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
             awg_config: Some("   ".to_string()),
             source_url: None,
             source_group: None,
+            awg_junk: None,
         };
         let good_profile = VpnProfileSecret {
             id: "awg-good".to_string(),
@@ -10120,6 +10804,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
             awg_config: Some("[Interface]\nPrivateKey = new_key\n".to_string()),
             source_url: None,
             source_group: None,
+            awg_junk: None,
         };
         {
             let mut secrets = mgr.secrets.write().expect("secrets lock");
@@ -10141,5 +10826,149 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         assert_eq!(connected.active_profile.as_deref(), Some("awg-good"));
         let updated = std::fs::read_to_string(&awg_path).unwrap();
         assert!(updated.contains("new_key"));
+    }
+
+    #[test]
+    fn scheduled_failover_runs_when_auto_fix_sites_enabled_and_idle() {
+        let mut st = AppState::default();
+        st.auto_fix_sites = true;
+        st.auto_strategy = true;
+        st.zapret_active = true;
+        st.mode = "zapret".to_string();
+        st.monitored_services = vec!["youtube".to_string()];
+        st.results.insert(
+            "youtube".to_string(),
+            vec![ProbeResult {
+                service_id: "youtube".to_string(),
+                url: "https://www.youtube.com/generate_204".to_string(),
+                ok: false,
+                status: None,
+                ms: 3000,
+                dns_ms: None,
+                tcp_ms: None,
+                tls_ms: None,
+                ttfb_ms: None,
+                failure_stage: "timeout".to_string(),
+                error: "timeout".to_string(),
+                detail: String::new(),
+                throughput_kbps: None,
+                udp_ok: None,
+            }],
+        );
+        // When auto_fix_sites did not act (nothing in watchlist needed fixing), failover MUST run.
+        assert!(should_run_scheduled_failover(&st, false));
+        // When auto_fix_sites DID act, skip failover for this tick.
+        assert!(!should_run_scheduled_failover(&st, true));
+        // When auto_strategy is off, never run failover.
+        st.auto_strategy = false;
+        assert!(!should_run_scheduled_failover(&st, false));
+    }
+
+    #[tokio::test]
+    async fn ping_vpn_batch_pings_wireguard_and_amneziawg_via_icmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        let wg = crate::warp::build_warp_wireguard_profile(
+            "AAAA".to_string(),
+            "BBBB".to_string(),
+            vec!["172.16.0.2/32".to_string()],
+            None,
+            Some("127.0.0.1:2408"),
+        );
+        let awg = crate::warp::build_warp_amneziawg_profile(
+            "AAAA".to_string(),
+            "BBBB".to_string(),
+            vec!["172.16.0.2/32".to_string()],
+            "127.0.0.1:2408",
+        );
+        let ids = vec![wg.id.clone(), awg.id.clone()];
+        let summaries = vec![wg.to_summary(None), awg.to_summary(None)];
+        mgr.state.write().unwrap().profiles = summaries;
+        *mgr.secrets.write().unwrap() = vec![wg, awg];
+
+        let state = mgr.ping_vpn_batch(ids).await.expect("ping batch");
+        assert_eq!(state.profiles.len(), 2);
+        for p in &state.profiles {
+            let ping = p.ping.as_ref().expect("ping result present");
+            assert!(ping.ok, "{} ({}) ping failed: {}", p.name, p.kind, ping.error);
+            assert!(ping.ms.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn warp_amneziawg_profile_supports_combined_split_routing_and_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        let profile = crate::warp::build_warp_amneziawg_singbox_profile(
+            "AAAA".to_string(),
+            "BBBB".to_string(),
+            vec!["172.16.0.2/32".to_string()],
+            Some(vec![1, 2, 3]),
+            "127.0.0.1:2408",
+        );
+        let id = profile.id.clone();
+        let summary = profile.to_summary(None);
+        {
+            let mut st = mgr.state.write().unwrap();
+            st.profiles = vec![summary];
+            st.combined_default_route = "zapret".to_string();
+            st.combined_rules = vec![AppRouteRule {
+                process: "discord.exe".to_string(),
+                route: "vpn".to_string(),
+            }];
+            st.domain_rules = vec![DomainRouteRule {
+                domain_suffix: "usher.ttvnw.net".to_string(),
+                route: "vpn".to_string(),
+                source: "manual".to_string(),
+            }];
+        }
+        *mgr.secrets.write().unwrap() = vec![profile];
+
+        let started = mgr.prepare_vpn(Some(&id), "combined").await.expect("prepare combined WARP AWG");
+        assert!(started._warp_relay.is_some());
+        let cfg: serde_json::Value = serde_json::from_slice(&started.bytes).unwrap();
+        assert_eq!(cfg.pointer("/endpoints/0/peers/0/address").and_then(|v| v.as_str()), Some("127.0.0.1"));
+        let port = cfg.pointer("/endpoints/0/peers/0/port").and_then(|v| v.as_u64()).unwrap();
+        assert_ne!(port, 2408);
+        let excluded = cfg
+            .pointer("/inbounds/1/route_exclude_address")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert!(excluded.iter().any(|v| v.as_str() == Some("127.0.0.1/32")));
+    }
+
+    #[tokio::test]
+    async fn geo_bypass_modes_do_not_auto_enable_twitch_when_services_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+
+        let after_vpn = mgr
+            .set_twitch_1080p_mode("vpn".to_string(), None, Some(Vec::new()))
+            .await
+            .expect("select vpn with empty services");
+        assert_eq!(after_vpn.game_settings.twitch_1080p_mode, "vpn");
+        assert!(after_vpn.game_settings.geo_services.is_empty());
+        assert!(
+            !after_vpn
+                .domain_rules
+                .iter()
+                .any(|r| r.source == crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE)
+        );
+        assert!(after_vpn.game_settings.twitch_sni_active_ip.is_none());
+
+        let after_sni = mgr
+            .set_twitch_1080p_mode("sni_proxy".to_string(), None, Some(Vec::new()))
+            .await
+            .expect("select sni_proxy with empty services");
+        assert_eq!(after_sni.game_settings.twitch_1080p_mode, "sni_proxy");
+        assert!(after_sni.game_settings.geo_services.is_empty());
+        assert!(
+            !after_sni
+                .domain_rules
+                .iter()
+                .any(|r| r.source == crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE)
+        );
+        assert!(after_sni.game_settings.twitch_sni_active_ip.is_none());
+        assert!(after_sni.game_settings.twitch_sni_last_ms.is_none());
     }
 }

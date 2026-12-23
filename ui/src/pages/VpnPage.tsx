@@ -250,6 +250,8 @@ export function VpnPage() {
   const [pingingIds, setPingingIds] = useState<Record<string, boolean>>({});
   const [pingingGroupKey, setPingingGroupKey] = useState<string | null>(null);
   const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null);
+  const [generatingWarp, setGeneratingWarp] = useState(false);
+  const generateWarpProfile = useZhubStore((s) => s.generateWarpProfile);
   const [deletingGroupKey, setDeletingGroupKey] = useState<string | null>(null);
   const [confirmDeleteGroupKey, setConfirmDeleteGroupKey] = useState<string | null>(null);
   const [connectingId, setConnectingId] = useState<string | null>(null);
@@ -519,13 +521,39 @@ export function VpnPage() {
             : 'Subscriptions, individual servers, and VPN components (sing-box, OpenVPN, AmneziaWG).'
         }
         actions={
-          <Button
-            variant="secondary"
-            aria-expanded={componentsOpen}
-            onClick={() => setComponentsOpen(!componentsOpen)}
-          >
-            {lang === 'ru' ? 'Компоненты VPN' : 'VPN components'}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="secondary"
+              disabled={generatingWarp}
+              tooltip={
+                lang === 'ru'
+                  ? 'Создать профиль Cloudflare WARP с обфускацией AmneziaWG — поддерживает разделение по приложениям, доменам и Zapret + VPN'
+                  : 'Create Cloudflare WARP profile with AmneziaWG obfuscation — supports app/domain split routing and Zapret + VPN'
+              }
+              onClick={async () => {
+                setGeneratingWarp(true);
+                try {
+                  await generateWarpProfile('amneziawg');
+                } finally {
+                  setGeneratingWarp(false);
+                }
+              }}
+            >
+              {generatingWarp ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.6} aria-hidden="true" />
+              ) : (
+                <Shield className="w-3.5 h-3.5 text-[var(--accent)]" strokeWidth={1.6} aria-hidden="true" />
+              )}
+              <span>WARP (AmneziaWG)</span>
+            </Button>
+            <Button
+              variant="secondary"
+              aria-expanded={componentsOpen}
+              onClick={() => setComponentsOpen(!componentsOpen)}
+            >
+              {lang === 'ru' ? 'Компоненты VPN' : 'VPN components'}
+            </Button>
+          </div>
         }
       />
       {Array.from(new Set(state.profiles.map(p => missingComponent(p.kind, state.capabilities))))
