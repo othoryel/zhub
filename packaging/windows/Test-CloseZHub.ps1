@@ -28,6 +28,7 @@ SectionEnd
 '@
 $test = @"
 Unicode true
+LangString PortableCloseFailed 1033 "Could not close the updating parent."
 !include "LogicLib.nsh"
 !include "$PSScriptRoot\close-zhub.nsh"
 OutFile "close.exe"

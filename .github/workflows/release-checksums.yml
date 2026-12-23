@@ -1,0 +1,62 @@
+name: Release checksums
+run-name: Release checksums for ${{ github.event.release.tag_name || inputs.tag }}
+
+# Primary release gate: verify the complete draft before publishing (docs/release-checksums.md).
+# The published event is a second check, not a notification of subsequent asset uploads.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (draft or published), e.g. v1.2.2
+        required: true
+        type: string
+
+permissions: {}
+concurrency:
+  group: release-checksums-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  checksums:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Use the maintained verifier, not scripts from a historical release.
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Test release checksum generator
+        run: python3 scripts/test_release_checksums.py
+
+      - name: Generate or verify SHA256SUMS.txt from the actual release packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "Invalid release tag"; exit 1; }
+          id="$(gh release view "$TAG" --json databaseId --jq '.databaseId')"
+          [[ "$id" =~ ^[0-9]+$ ]]
+          endpoint="repos/$GH_REPO/releases/$id"
+          root="$(mktemp -d)"
+          mkdir "$root/assets"
+          gh api "$endpoint" > "$root/release.json"
+          # Download attached files only; GitHub's generated source archives are not release assets.
+          gh release download "$TAG" --dir "$root/assets"
+          python3 scripts/release_checksums.py "$TAG" "$root/assets" --github-release "$root/release.json"
+          if ! jq -e 'any(.assets[]; .name == "SHA256SUMS.txt")' "$root/release.json" > /dev/null; then
+            # Never replace an existing asset, even if another publisher races us.
+            gh release upload "$TAG" "$root/assets/SHA256SUMS.txt"
+          fi
+          # Re-read the server-side digest and complete asset list after the upload/no-op.
+          gh api "$endpoint" > "$root/final.json"
+          python3 scripts/release_checksums.py "$TAG" "$root/assets" --github-release "$root/final.json" --verify-only

@@ -1,12 +1,14 @@
 **Русский** · [English](README.en.md)
 
-# ZHub 1.2.1 (Windows) / 1.2.0 (Linux)
+# ZHub 1.2.2 · Windows + Linux
 
 ZHub (ZapretHub) управляет Zapret 2 и VPN на Windows и Arch Linux. Вы выбираете маршрут для каждой программы и одной кнопкой запускаете оба компонента или один из них.
 
-[Windows 1.2.1](https://github.com/othoryel/zhub/releases/tag/v1.2.1) · [Linux 1.2.0](https://github.com/othoryel/zhub/releases/tag/v1.2.0) · [CHANGELOG](CHANGELOG.md)
+[Windows 1.2.2](https://github.com/othoryel/zhub/releases/tag/v1.2.2) · [Linux 1.2.2](https://github.com/othoryel/zhub/releases/tag/v1.2.2) · [CHANGELOG](CHANGELOG.md)
 
 **Обновления с версии 1.1.** ZHub проверяет стабильные выпуски при запуске и каждые две минуты (при сетевых ошибках реже), загружает пакет в фоне и сверяет SHA-256 с GitHub. Нажмите «Установить» в уведомлении или «Обновить ZHub» в настройках. Установка может прервать подключение. В Windows запускается Setup, в том числе из Portable. В Linux нужна системная установка в `/usr/local/bin` и `pkexec`. После успешной установки ZHub 1.2.0 перезапускает интерфейс Linux. При переходе со старой версии закройте и откройте ZHub вручную. Для перехода с первой сборки 1.1 или более ранней версии один раз скачайте новый выпуск вручную.
+
+При обновлении из Portable установщик запускает новую установленную копию из `%LOCALAPPDATA%\Programs\ZHub`, если включён пункт «Запустить ZHub» и подтверждён запрос Windows. Файлы в старой portable-папке не заменяются. Если установщик открыт отдельно (например, из Проводника), сначала выйдите из старой portable-копии через трей.
 
 ![Правила ZHub для трёх приложений. Firefox через VPN, Discord через Zapret, Steam напрямую.](docs/zhub-banner.svg)
 
@@ -33,9 +35,9 @@ ZHub (ZapretHub) управляет Zapret 2 и VPN на Windows и Arch Linux. 
 
 Перед обновлением сохраните зашифрованную резервную копию. Во время замены файлов соединение может прерваться. Если VPN аварийно завершится в совместном режиме, ZHub попробует восстановить отдельный Zapret. При этом трафик может идти без VPN.
 
-**Windows 10/11 x64.** Проверьте [контрольную сумму](#sha256) и запустите `ZHub-1.2.1-Setup-x64.exe`. Установщик без цифровой подписи. Он закрывает установленную копию ZHub, при необходимости запрашивая права Windows. В конце можно запустить ZHub, создать ярлык и настроить автозапуск при входе. Для Portable распакуйте весь ZIP в отдельную папку, сохраните все четыре EXE рядом и запустите `zhub.exe`.
+**Windows 10/11 x64.** Проверьте [контрольную сумму](#sha256) и запустите `ZHub-1.2.2-Setup-x64.exe`. Установщик без цифровой подписи. Он закрывает установленную копию ZHub, при необходимости запрашивая права Windows. В конце можно запустить ZHub, создать ярлык и настроить автозапуск при входе. Для Portable распакуйте весь ZIP в отдельную папку, сохраните все четыре EXE рядом и запустите `zhub.exe`.
 
-**Linux x86_64.** Распакуйте `ZHub-1.2.0-Linux-x86_64.tar.gz`, перейдите в каталог `ZHub` и выполните от обычного пользователя.
+**Linux x86_64.** Распакуйте `ZHub-1.2.2-Linux-x86_64.tar.gz`, перейдите в каталог `ZHub` и выполните от обычного пользователя.
 
 ```bash
 bash scripts/install-linux.sh
@@ -54,13 +56,13 @@ bash scripts/install-linux.sh
 **Windows PowerShell**
 
 ```powershell
-Get-FileHash .\ZHub-1.2.1-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\ZHub-1.2.2-Setup-x64.exe -Algorithm SHA256
 ```
 
 **Arch Linux**
 
 ```bash
-sha256sum ZHub-1.2.0-Linux-x86_64.tar.gz
+sha256sum ZHub-1.2.2-Linux-x86_64.tar.gz
 ```
 
 </details>

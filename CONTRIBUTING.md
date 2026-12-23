@@ -33,3 +33,7 @@ cargo build --release --locked -p zhub-tauri -p zhub-daemon --features zhub-taur
 ```
 
 В PowerShell при ограничениях на запуск сценариев используйте `npm.cmd`. Сначала соберите интерфейс, чтобы Tauri мог встроить `ui/dist`. Подробности собраны в [инструкции по сборке](docs/build.md).
+
+## Публикация релиза
+
+[Проверьте SHA-256 в черновике перед публикацией](docs/release-checksums.md): порядок загрузки Setup, Portable, Linux и манифеста через GitHub CLI или интерфейс GitHub.

@@ -4,6 +4,94 @@
 ; followed by WCHAR szExeFile[MAX_PATH]. Only inspect our application image names.
 Var NeedsElevation
 
+; Only the ZHub process which directly launched this installer can offer a
+; portable handoff. Preserve its process AND cooperative event handles while
+; the wizard is open. Do not close anything when the user cancels the wizard.
+Var UpdatingParent
+Var UpdatingExitEvent
+
+Function CaptureUpdatingParent
+  StrCpy $UpdatingParent 0
+  StrCpy $UpdatingExitEvent 0
+  System::Call 'kernel32::GetCurrentProcessId() i.r0'
+  System::Call 'kernel32::CreateToolhelp32Snapshot(i 2, i 0) p.R1'
+  StrCmp $R1 -1 done
+  System::Alloc 556
+  Pop $R2
+  StrCmp $R2 0 close_snapshot
+  System::Call '*$R2(i 556)'
+  StrCpy $4 0
+  System::Call 'kernel32::Process32FirstW(p R1, p R2) i.R3'
+  ${While} $R3 != 0
+    System::Call '*$R2(i, i, i .r2, i, i, i, i .r3)'
+    ${If} $2 == $0
+      StrCpy $4 $3
+      ${ExitWhile}
+    ${EndIf}
+    System::Call 'kernel32::Process32NextW(p R1, p R2) i.R3'
+  ${EndWhile}
+  System::Free $R2
+  System::Call 'kernel32::CloseHandle(p R1)'
+  StrCmp $4 0 done
+  ; Query and wait only. A portable process is never force-terminated.
+  System::Call 'kernel32::OpenProcess(i 0x101000, i 0, i r4) p.r1'
+  StrCmp $1 0 done
+  System::Call 'kernel32::ProcessIdToSessionId(i r0, *i .r2) i.r3'
+  StrCmp $3 0 release
+  System::Call 'kernel32::ProcessIdToSessionId(i r4, *i .r5) i.r3'
+  StrCmp $3 0 release
+  StrCmp $2 $5 0 release
+  ; Reject a recycled PID (a replacement process started after this setup).
+  System::Call 'kernel32::GetProcessTimes(p -1, *l .r6, *l, *l, *l) i.r3'
+  StrCmp $3 0 release
+  System::Call 'kernel32::GetProcessTimes(p r1, *l .r7, *l, *l, *l) i.r3'
+  StrCmp $3 0 release
+  System::Int64Op $7 > $6
+  Pop $3
+  StrCmp $3 0 0 release
+  System::Call 'kernel32::QueryFullProcessImageNameW(p r1, i 0, w .r6, *i ${NSIS_MAX_STRLEN}) i.r3'
+  StrCmp $3 0 release
+  StrCpy $3 $6 9 -9
+  StrCmp $3 "\zhub.exe" 0 release
+  ; The normal installed-copy routine already handles this case.
+  StrCmp $6 "$INSTDIR\zhub.exe" release
+  System::Call 'kernel32::OpenEventW(i 2, i 0, w "io.github.othoryel.zhub-exit-$4") p.r2'
+  ; Remember a verified parent even if an old build did not create an exit event.
+  ; We must never finish successfully while that original instance still runs.
+  StrCpy $UpdatingParent $1
+  StrCpy $UpdatingExitEvent $2
+  Return
+release:
+  System::Call 'kernel32::CloseHandle(p r1)'
+  Return
+close_snapshot:
+  System::Call 'kernel32::CloseHandle(p R1)'
+done:
+FunctionEnd
+
+Function CloseUpdatingParent
+  StrCmp $UpdatingParent 0 done
+  System::Call 'kernel32::WaitForSingleObject(p $UpdatingParent, i 0) i.r0'
+  StrCmp $0 0 release
+  StrCmp $UpdatingExitEvent 0 failed
+  System::Call 'kernel32::SetEvent(p $UpdatingExitEvent) i.r0'
+  StrCmp $0 0 failed
+  System::Call 'kernel32::WaitForSingleObject(p $UpdatingParent, i 10000) i.r0'
+  StrCmp $0 0 release
+failed:
+  SetErrorLevel 1
+  MessageBox MB_OK|MB_ICONSTOP "$(PortableCloseFailed)" /SD IDOK
+  Abort
+release:
+  ${If} $UpdatingExitEvent != 0
+    System::Call 'kernel32::CloseHandle(p $UpdatingExitEvent)'
+  ${EndIf}
+  System::Call 'kernel32::CloseHandle(p $UpdatingParent)'
+  StrCpy $UpdatingExitEvent 0
+  StrCpy $UpdatingParent 0
+done:
+FunctionEnd
+
 Function HandleCloseOnly
   ; A privileged retry may only close the fixed installation for the same
   ; user. Never run the installer itself or accept an arbitrary target path.

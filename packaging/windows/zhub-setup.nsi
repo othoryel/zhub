@@ -16,28 +16,28 @@ SetCompressor /SOLID lzma
 
 !define RUNKEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define PRODUCT "ZHub"
-!define VERSION "1.2.1"
+!define VERSION "1.2.2"
 !define INSTPATH "$LOCALAPPDATA\Programs\ZHub"
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZHub"
 !define WEBVIEW2 "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
 Var BackupDir
 Var StartupCheckbox
-Name "ZHub 1.2.1"
+Name "ZHub 1.2.2"
 OutFile "${SETUP_OUT}"
 InstallDir "${INSTPATH}"
 RequestExecutionLevel user
 ShowInstDetails show
 ShowUninstDetails show
-BrandingText "ZHub 1.2.1"
+BrandingText "ZHub 1.2.2"
 Icon "..\..\src-tauri\icons\icon.ico"
 UninstallIcon "..\..\src-tauri\icons\icon.ico"
 
-VIProductVersion "1.2.1.0"
+VIProductVersion "1.2.2.0"
 VIAddVersionKey /LANG=1033 "ProductName" "ZHub"
-VIAddVersionKey /LANG=1033 "ProductVersion" "1.2.1"
-VIAddVersionKey /LANG=1033 "FileVersion" "1.2.1.0"
-VIAddVersionKey /LANG=1033 "FileDescription" "ZHub 1.2.1 Setup"
+VIAddVersionKey /LANG=1033 "ProductVersion" "1.2.2"
+VIAddVersionKey /LANG=1033 "FileVersion" "1.2.2.0"
+VIAddVersionKey /LANG=1033 "FileDescription" "ZHub 1.2.2 Setup"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "ZHub contributors"
 
 !define MUI_ABORTWARNING
@@ -68,6 +68,8 @@ LangString RepairCopy ${LANG_ENGLISH} "ZHub was found in $INSTDIR without a matc
 LangString RepairCopy ${LANG_RUSSIAN} "В $INSTDIR найдена копия ZHub без соответствующей записи об установке. Обновить файлы программы в этой папке и зарегистрировать её в Windows?"
 LangString CloseApp ${LANG_ENGLISH} "ZHub files are still in use. Exit ZHub from the system tray and try again."
 LangString CloseApp ${LANG_RUSSIAN} "Файлы ZHub ещё используются. Выйдите из ZHub через значок в трее и повторите установку."
+LangString PortableCloseFailed ${LANG_ENGLISH} "ZHub did not finish closing. Choose Quit in the tray for the copy which started this update, then run Setup again."
+LangString PortableCloseFailed ${LANG_RUSSIAN} "ZHub не успел закрыться. Выйдите через трей из копии, которая запустила обновление, и повторите установку."
 LangString ClosingApp ${LANG_ENGLISH} "Closing the installed copy of ZHub..."
 LangString ClosingApp ${LANG_RUSSIAN} "Завершение работы установленной копии ZHub..."
 LangString MissingRuntime ${LANG_ENGLISH} "ZHub needs Microsoft Edge WebView2. Setup can install it from Microsoft now (internet required). Continue?"
@@ -191,6 +193,7 @@ Function .onInit
   SetShellVarContext current
   StrCpy $INSTDIR "${INSTPATH}"
   Call HandleCloseOnly
+  Call CaptureUpdatingParent
   SetRegView 32
   ReadRegStr $0 HKCU "${ARP}" "InstallLocation"
   ${If} $0 != $INSTDIR
@@ -217,12 +220,18 @@ check_copy:
   FileClose $1
   StrCmp $2 "ZHub 1.0.3-preview for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.1.3 for Windows 10/11 x64$\r$\n" confirm
+  StrCmp $2 "ZHub 1.2.2 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.2.1 for Windows 10/11 x64$\r$\n" confirm
+  StrCmp $2 "ZHub 1.2.0 for Windows 10/11 x64$\r$\n" confirm
+  StrCmp $2 "ZHub 1.1.2 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.1.1 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.1 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.0.3-preview for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.1.3 for Windows 10/11 x64$\n" confirm
+  StrCmp $2 "ZHub 1.2.2 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.2.1 for Windows 10/11 x64$\n" confirm
+  StrCmp $2 "ZHub 1.2.0 for Windows 10/11 x64$\n" confirm
+  StrCmp $2 "ZHub 1.1.2 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.1.1 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.1 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.0 for Windows 10/11 x64$\r$\n" confirm
@@ -300,6 +309,8 @@ install_runtime:
     ${EndIf}
   ${EndIf}
 
+  ; Handoff only after prerequisites and the user has committed to installation.
+  Call CloseUpdatingParent
   ; Only stop a recognized copy, after prerequisites and user confirmation.
   ${If} $BackupDir == ""
   ${AndIf} ${FileExists} "$INSTDIR\zhub.exe"
@@ -333,8 +344,8 @@ install_runtime:
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortCut "$SMPROGRAMS\ZHub.lnk" "$INSTDIR\zhub.exe"
-  WriteRegStr HKCU "${ARP}" "DisplayName" "ZHub 1.2.1"
-  WriteRegStr HKCU "${ARP}" "DisplayVersion" "1.2.1"
+  WriteRegStr HKCU "${ARP}" "DisplayName" "ZHub 1.2.2"
+  WriteRegStr HKCU "${ARP}" "DisplayVersion" "1.2.2"
   WriteRegStr HKCU "${ARP}" "DisplayIcon" "$INSTDIR\zhub.exe"
   WriteRegStr HKCU "${ARP}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${ARP}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
