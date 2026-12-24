@@ -29,7 +29,39 @@ const HEADER_SIZE: usize = 8 + SALT_SIZE + NONCE_SIZE;
 const PASSWORD_MIN_LENGTH: usize = 12;
 
 const MAX_PROFILES: usize = 1000;
+
+// Limit one input document, never the existing store or independent sources.
+fn check_document_count(entries: usize) -> ZhubResult<()> {
+    if entries > MAX_PROFILES {
+        return Err(ZhubError::validation(
+            "import.limit",
+            format!("Document exceeds the limit of {MAX_PROFILES} entries; nothing from this document was imported"),
+        ));
+    }
+    Ok(())
+}
+
+fn is_document_count_error(err: &ZhubError) -> bool {
+    matches!(err, ZhubError::Validation { field, .. } if field == "import.limit")
+}
+
+fn push_document_entry<T>(entries: &mut Vec<T>, entry: T) -> ZhubResult<()> {
+    check_document_count(entries.len() + 1)?;
+    entries.push(entry);
+    Ok(())
+}
 const MAX_SUBSCRIPTION_BYTES: usize = 16 * 1024 * 1024;
+// The GUI accepts up to 16 MiB of file bytes. UTF-16 BMP text can expand
+// by 3/2 on its way to these UTF-8 entry points.
+const MAX_IMPORT_TEXT_BYTES: usize = MAX_SUBSCRIPTION_BYTES * 3 / 2;
+
+fn check_import_text_size(text: &str) -> ZhubResult<()> {
+    if text.len() > MAX_IMPORT_TEXT_BYTES {
+        return Err(ZhubError::validation("import", "normalized import text exceeds 24 MiB"));
+    }
+    Ok(())
+}
+
 const MAX_REDIRECTS: usize = 5;
 const SUBSCRIPTION_TIMEOUT_SECS: u64 = 15;
 
@@ -425,6 +457,30 @@ fn sanitize_and_reject_path_fields(val: &mut Value) -> ZhubResult<()> {
     Ok(())
 }
 
+/// URI route/address policy cannot use q_get's optional-value filtering:
+/// an explicitly empty field must not turn into an omitted/default policy.
+/// Read every spelling before the query is collapsed into a map.
+fn wg_uri_policy_value(u: &Url, aliases: &[&str], field: &str) -> ZhubResult<Option<String>> {
+    let mut selected: Option<String> = None;
+    for (name, value) in u.query_pairs() {
+        if !aliases.iter().any(|key| name.eq_ignore_ascii_case(key)) {
+            continue;
+        }
+        if value.contains(['\r', '\n']) {
+            return Err(ZhubError::validation(field, "URI policy must be a single line"));
+        }
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(ZhubError::validation(field, "explicit URI policy is empty"));
+        }
+        if selected.as_deref().is_some_and(|previous| previous != value) {
+            return Err(ZhubError::validation(field, "conflicting URI policy values"));
+        }
+        selected = Some(value.to_owned());
+    }
+    Ok(selected)
+}
+
 fn parse_wireguard_uri(
     u: &Url,
     q: &HashMap<String, String>,
@@ -469,7 +525,8 @@ fn parse_wireguard_uri(
         None => None,
     };
 
-    let addr_raw = q_get(q, &["address", "ip", "local_address"]).unwrap_or("10.0.0.2/32");
+    let address_policy = wg_uri_policy_value(u, &["address", "ip", "local_address"], "wireguard.address")?;
+    let addr_raw = address_policy.as_deref().unwrap_or("10.0.0.2/32");
     let mut addresses = Vec::new();
     for item in addr_raw.split(',') {
         if !item.trim().is_empty() {
@@ -477,16 +534,17 @@ fn parse_wireguard_uri(
         }
     }
     if addresses.is_empty() {
-        addresses.push("10.0.0.2/32".to_string());
+        return Err(ZhubError::validation("wireguard.address", "explicit URI address list is empty"));
     }
 
-    let allowed_raw = q_get(q, &["allowedips", "allowed_ips"]).unwrap_or("0.0.0.0/0,::/0");
+    let allowed_policy = wg_uri_policy_value(u, &["allowedips", "allowed_ips"], "wireguard.allowed_ips")?;
+    let allowed_raw = allowed_policy.as_deref().unwrap_or("0.0.0.0/0,::/0");
     let mut allowed_ips = Vec::new();
     for item in allowed_raw.split(',') {
         let net: IpNet = item.trim().parse().map_err(|_| {
             ZhubError::validation(
                 "wireguard.allowed_ips",
-                format!("invalid CIDR: {:?}", item.trim()),
+                "invalid CIDR in Peer AllowedIPs",
             )
         })?;
         allowed_ips.push(net.trunc().to_string());
@@ -572,8 +630,10 @@ fn parse_amneziawg_uri(
         .ok_or_else(|| ZhubError::validation("amneziawg", "missing publickey parameter"))?
         .trim_matches(|c| c == '\r' || c == '\n' || c == '\t')
         .replace(' ', "+");
-    let addr = q_get(q, &["address", "ip", "local_address"]).unwrap_or("10.0.0.2/32");
-    let allowed = q_get(q, &["allowedips", "allowed_ips"]).unwrap_or("0.0.0.0/0, ::/0");
+    let address_policy = wg_uri_policy_value(u, &["address", "ip", "local_address"], "amneziawg.address")?;
+    let allowed_policy = wg_uri_policy_value(u, &["allowedips", "allowed_ips"], "amneziawg.allowed_ips")?;
+    let addr = address_policy.as_deref().unwrap_or("10.0.0.2/32");
+    let allowed = allowed_policy.as_deref().unwrap_or("0.0.0.0/0, ::/0");
 
     let mut ini = String::new();
     ini.push_str("[Interface]\n");
@@ -1153,11 +1213,14 @@ fn parse_link(raw_link: &str) -> ZhubResult<VpnProfileSecret> {
         } else if let Some(alpn_items) = default_alpn {
             tls_obj.insert("alpn".to_string(), json!(alpn_items));
         }
+        let out_kind_preview = out.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if let Some(fp) = q_get(&q, &["fp"]) {
-            tls_obj.insert(
-                "utls".to_string(),
-                json!({ "enabled": true, "fingerprint": fp }),
-            );
+            if supports_utls_outbound_type(out_kind_preview) {
+                tls_obj.insert(
+                    "utls".to_string(),
+                    json!({ "enabled": true, "fingerprint": fp }),
+                );
+            }
         }
         if q.get("security").map(|s| s.as_str()) == Some("reality") {
             let pbk = q
@@ -1210,7 +1273,7 @@ fn parse_ip_interface(raw: &str) -> ZhubResult<String> {
     }
     Err(ZhubError::validation(
         "wireguard.address",
-        format!("invalid interface address: {s:?}"),
+        "invalid interface address or prefix",
     ))
 }
 
@@ -1227,20 +1290,28 @@ fn validate_wg_key(raw: &str, field: &str) -> ZhubResult<()> {
     Ok(())
 }
 
-fn parse_wireguard(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
-    let peer_count = text.to_ascii_lowercase().matches("[peer]").count();
-    if peer_count != 1 {
-        return Err(ZhubError::validation(
-            "wireguard",
-            "expected WireGuard config with exactly one [Peer] section",
-        ));
+// WireGuard INI endpoints are host:port, not general URLs. URL parsing is
+// used for the authority only; never silently discard credentials or a path.
+fn parse_ini_peer_endpoint(raw: &str, protocol: &str) -> ZhubResult<(String, u16)> {
+    let invalid = || ZhubError::validation(protocol, "invalid Peer Endpoint; expected host:port or [IPv6]:port");
+    if raw.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '\\')) {
+        return Err(invalid());
     }
+    let endpoint = Url::parse(&format!("udp://{raw}")).map_err(|_| invalid())?;
+    let host = endpoint.host_str().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+    let port = endpoint.port().filter(|&p| p > 0).ok_or_else(invalid)?;
+    Ok((host.to_owned(), port))
+}
 
+fn parse_wireguard(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
     let mut sections: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut current_section: Option<String> = None;
 
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
+    // WireGuard strips # comments before parsing; section names mentioned
+    // inside one do not create peers. Real duplicate sections are checked below.
+    for (index, raw_line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw_line.split('#').next().unwrap_or("").trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
@@ -1249,7 +1320,7 @@ fn parse_wireguard(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
             if sections.contains_key(&sec_name) {
                 return Err(ZhubError::validation(
                     "wireguard",
-                    format!("duplicate section [{sec_name}]"),
+                    format!("duplicate section on line {line_number}; expected one [Interface] and one [Peer]"),
                 ));
             }
             sections.insert(sec_name.clone(), HashMap::new());
@@ -1264,17 +1335,28 @@ fn parse_wireguard(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
         };
         let (k, v) = line
             .split_once('=')
-            .ok_or_else(|| ZhubError::validation("wireguard", format!("invalid line: {line:?}")))?;
+            .ok_or_else(|| ZhubError::validation("wireguard", format!("expected key = value on line {line_number}")))?;
         let key_lower = k.trim().to_ascii_lowercase();
         let val = v.trim().to_string();
         let map = sections.get_mut(sec).expect("section exists");
-        if map.contains_key(&key_lower) {
+        if let Some(old) = map.get_mut(&key_lower) {
+            if matches!(key_lower.as_str(), "address" | "dns" | "allowedips") {
+                old.push_str(", ");
+                old.push_str(&val);
+                continue;
+            }
             return Err(ZhubError::validation(
                 "wireguard",
-                format!("duplicate key {key_lower:?} in [{sec}]"),
+                format!("duplicate setting on line {line_number}"),
             ));
         }
         map.insert(key_lower, val);
+    }
+
+    // A managed endpoint cannot carry arbitrary native-interface settings.
+    // Unknown sections/options are not permission to discard user policy.
+    if sections.keys().any(|name| !matches!(name.as_str(), "interface" | "peer")) {
+        return Err(ZhubError::validation("wireguard", "unsupported section in WireGuard config"));
     }
 
     let iface = sections
@@ -1292,20 +1374,35 @@ fn parse_wireguard(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
         }
     }
 
+    if iface.keys().any(|key| !matches!(key.as_str(),
+        "privatekey" | "address" | "dns" | "listenport" | "mtu" | "table"))
+        || peer_sec.keys().any(|key| !matches!(key.as_str(),
+            "publickey" | "presharedkey" | "endpoint" | "allowedips" | "persistentkeepalive"))
+    {
+        return Err(ZhubError::validation("wireguard", "unsupported WireGuard option in this managed runtime"));
+    }
+    if iface.get("dns").is_some_and(|value| !value.trim().is_empty()) {
+        return Err(ZhubError::validation("wireguard.dns",
+            "explicit profile DNS cannot be preserved by this managed runtime"));
+    }
+    // Zero/default dynamic port and automatic table are standard defaults,
+    // not explicit routing/binding constraints. Other values require native
+    // support, rather than silently selecting different behaviour.
+    if iface.get("listenport").is_some_and(|port|
+        !port.trim().is_empty() && port.parse::<u16>().ok() != Some(0))
+    {
+        return Err(ZhubError::validation("wireguard.listen_port",
+            "explicit fixed ListenPort cannot be preserved by this managed runtime"));
+    }
+    if iface.get("table").is_some_and(|table| !table.eq_ignore_ascii_case("auto")) {
+        return Err(ZhubError::validation("wireguard.table",
+            "explicit routing table cannot be preserved by this managed runtime"));
+    }
     let endpoint_raw = peer_sec
         .get("endpoint")
         .ok_or_else(|| ZhubError::validation("wireguard", "missing Peer Endpoint"))?;
-    let ep_url = Url::parse(&format!("udp://{endpoint_raw}"))
-        .map_err(|_| ZhubError::validation("wireguard", "invalid Peer Endpoint"))?;
-    let ep_host = ep_url
-        .host_str()
-        .filter(|s| !s.is_empty())
-        .map(strip_ipv6_brackets)
-        .ok_or_else(|| ZhubError::validation("wireguard", "missing Endpoint host"))?;
-    let ep_port = ep_url
-        .port()
-        .filter(|&p| p > 0)
-        .ok_or_else(|| ZhubError::validation("wireguard", "missing Endpoint port"))?;
+    let (ep_host, ep_port) = parse_ini_peer_endpoint(endpoint_raw, "wireguard")?;
+    let ep_host = strip_ipv6_brackets(&ep_host);
 
     let priv_key = iface
         .get("privatekey")
@@ -1324,19 +1421,24 @@ fn parse_wireguard(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
         .ok_or_else(|| ZhubError::validation("wireguard", "missing Interface Address"))?;
     let mut addresses = Vec::new();
     for item in addr_raw.split(',') {
-        addresses.push(parse_ip_interface(item)?);
+        addresses.push(parse_ip_interface(item).map_err(|_| {
+            ZhubError::validation("wireguard.address", "invalid Interface Address")
+        })?);
     }
 
+    // The sing-box WireGuard endpoint requires an explicit nonempty route
+    // list. A missing policy is not permission to route all IPv4 and IPv6.
     let allowed_raw = peer_sec
         .get("allowedips")
-        .map(|s| s.as_str())
-        .unwrap_or("0.0.0.0/0,::/0");
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| ZhubError::validation("wireguard.allowed_ips", "missing or empty Peer AllowedIPs"))?;
     let mut allowed_ips = Vec::new();
     for item in allowed_raw.split(',') {
         let net: IpNet = item.trim().parse().map_err(|_| {
             ZhubError::validation(
                 "wireguard.allowed_ips",
-                format!("invalid CIDR: {:?}", item.trim()),
+                "invalid CIDR in Peer AllowedIPs",
             )
         })?;
         allowed_ips.push(net.trunc().to_string());
@@ -1351,9 +1453,11 @@ fn parse_wireguard(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
         peer_obj.insert("pre_shared_key".to_string(), json!(psk));
     }
     if let Some(ka) = peer_sec.get("persistentkeepalive") {
-        let ka_val: u32 = ka
-            .parse()
-            .map_err(|_| ZhubError::validation("wireguard", "invalid PersistentKeepalive"))?;
+        let ka_val: u32 = if ka.eq_ignore_ascii_case("off") {
+            0 // Documented disabled PersistentKeepalive has the same semantics as zero.
+        } else {
+            ka.parse().map_err(|_| ZhubError::validation("wireguard", "invalid PersistentKeepalive"))?
+        };
         peer_obj.insert("persistent_keepalive_interval".to_string(), json!(ka_val));
     }
 
@@ -1393,12 +1497,72 @@ const AWG_OBFS_KEYS: &[&str] = &[
     "i5",
 ];
 
+// These options identify a newer native file format. They are only used to
+// reject unsupported profiles rather than misclassify them as WireGuard or
+// silently discard settings. Their values must never be logged.
+const NEWER_AWG_OPTIONS: &[&str] = &[
+    "headerprotectionkey", "contentpaddingaddition", "rekeyaftertime", "rekeytimeout",
+    "rejectaftertime", "keepalivetimeout", "maxhandshakeattempts", "randomtrailers", "disablecookies",
+];
+
+// AmneziaWG 3.0/3.1 timing & padding directives accepted directly in .conf files.
+// `HeaderProtectionKey` remains rejected because it alters packet header crypto.
+const AWG3_RANGE_OPTIONS: &[(&str, &str)] = &[
+    ("contentpaddingaddition", "ContentPaddingAddition"),
+    ("rekeyaftertime", "RekeyAfterTime"),
+    ("rekeytimeout", "RekeyTimeout"),
+    ("rejectaftertime", "RejectAfterTime"),
+    ("keepalivetimeout", "KeepaliveTimeout"),
+    ("maxhandshakeattempts", "MaxHandshakeAttempts"),
+];
+
+const AWG3_BOOL_OPTIONS: &[(&str, &str)] = &[
+    ("randomtrailers", "RandomTrailers"),
+    ("disablecookies", "DisableCookies"),
+];
+
+fn validate_awg3_range(val: &str) -> Option<String> {
+    let s = val.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((a_raw, b_raw)) = s.split_once('-') {
+        let a = a_raw.trim().parse::<u32>().ok()?;
+        let b = b_raw.trim().parse::<u32>().ok()?;
+        if a > b {
+            return None;
+        }
+        Some(format!("{a}-{b}"))
+    } else {
+        let n = s.parse::<u32>().ok()?;
+        Some(n.to_string())
+    }
+}
+
+fn validate_awg3_bool(val: &str) -> Option<&'static str> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" => Some("on"),
+        "off" | "false" | "0" => Some("off"),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_awg3_supported_key(key: &str) -> bool {
+    AWG3_RANGE_OPTIONS.iter().any(|(k, _)| *k == key)
+        || AWG3_BOOL_OPTIONS.iter().any(|(k, _)| *k == key)
+}
+
+fn has_interface_header(text: &str) -> bool {
+    text.trim_start_matches('\u{feff}').lines().any(|line|
+        line.split('#').next().unwrap_or("").trim().eq_ignore_ascii_case("[Interface]"))
+}
+
 fn has_amneziawg_keys(text: &str) -> bool {
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some((k, _)) = trimmed.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
-            if AWG_OBFS_KEYS.contains(&key.as_str()) {
+            if AWG_OBFS_KEYS.contains(&key.as_str()) || NEWER_AWG_OPTIONS.contains(&key.as_str()) {
                 return true;
             }
         }
@@ -1408,55 +1572,90 @@ fn has_amneziawg_keys(text: &str) -> bool {
 
 /// Parses and sanitizes an AmneziaWG `.conf` (supporting AWG 1.0/1.5/2.0 parameters
 /// `Jc/Jmin/Jmax/S1..S4/H1..H4/I1..I5`) while blocking all shell hook directives.
-fn parse_amneziawg(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
-    let peer_count = text.to_ascii_lowercase().matches("[peer]").count();
-    if peer_count != 1 {
-        return Err(ZhubError::validation(
-            "amneziawg",
-            "expected AmneziaWG config with exactly one [Peer] section",
-        ));
-    }
+// A bare address in either representation denotes exactly one host.
+fn native_route_or_host(raw: &str) -> Option<IpNet> {
+    let item = raw.trim();
+    item.parse::<IpNet>().ok().or_else(|| item.parse::<IpAddr>().ok().map(IpNet::from))
+}
 
+fn parse_amneziawg(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
     let mut sections: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut current_section: Option<String> = None;
 
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+    for raw in text.trim_start_matches('\u{feff}').lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with(';') {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            let sec_name = line[1..line.len() - 1].trim().to_ascii_lowercase();
-            if sections.contains_key(&sec_name) {
-                return Err(ZhubError::validation(
-                    "amneziawg",
-                    format!("duplicate section [{sec_name}]"),
-                ));
+            let sec = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            if !matches!(sec.as_str(), "interface" | "peer") {
+                return Err(ZhubError::validation("amneziawg", "unsupported section in native client profile"));
             }
-            sections.insert(sec_name.clone(), HashMap::new());
-            current_section = Some(sec_name);
+            if sections.contains_key(&sec) {
+                let reason = if sec == "peer" {
+                    "native client profiles must have exactly one [Peer] section"
+                } else {
+                    "duplicate [Interface] section"
+                };
+                return Err(ZhubError::validation("amneziawg", reason));
+            }
+            sections.insert(sec.clone(), HashMap::new());
+            current_section = Some(sec);
             continue;
         }
-        let Some(ref sec) = current_section else {
-            return Err(ZhubError::validation(
-                "amneziawg",
-                "key-value outside section",
-            ));
-        };
-        let (k, v) = line
-            .split_once('=')
-            .ok_or_else(|| ZhubError::validation("amneziawg", format!("invalid line: {line:?}")))?;
-        let key_lower = k.trim().to_ascii_lowercase();
-        let val = v.trim().to_string();
-        if val.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
-            return Err(ZhubError::Security(
-                "control character in AmneziaWG config value".to_string(),
-            ));
+        let sec = current_section.as_deref().ok_or_else(||
+            ZhubError::validation("amneziawg", "key-value outside section"))?;
+        let (k, v) = line.split_once('=').ok_or_else(||
+            ZhubError::validation("amneziawg", "invalid line (expected option = value)"))?;
+        let k = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if val.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(ZhubError::validation("amneziawg", "empty or invalid option value"));
         }
-        sections
-            .get_mut(sec)
-            .expect("section exists")
-            .insert(key_lower, val);
+        if val.is_empty() {
+            let optional_empty = matches!(
+                k.as_str(),
+                "dns" | "mtu" | "presharedkey" | "persistentkeepalive" | "listenport"
+            ) || AWG_OBFS_KEYS.contains(&k.as_str())
+                || is_awg3_supported_key(&k);
+            if optional_empty {
+                continue;
+            }
+            return Err(ZhubError::validation("amneziawg", "empty or invalid option value"));
+        }
+        if matches!(k.as_str(), "preup" | "postup" | "predown" | "postdown" | "saveconfig") {
+            return Err(ZhubError::Security("AmneziaWG shell hooks and SaveConfig are not allowed".into()));
+        }
+        if k == "table" && val.eq_ignore_ascii_case("auto") {
+            continue;
+        }
+        let known = match sec {
+            "interface" => matches!(k.as_str(), "privatekey" | "address" | "dns" | "mtu" | "listenport")
+                || AWG_OBFS_KEYS.contains(&k.as_str())
+                || is_awg3_supported_key(&k),
+            "peer" => matches!(k.as_str(), "publickey" | "presharedkey" | "endpoint" | "allowedips" | "persistentkeepalive"),
+            _ => false,
+        };
+        if matches!(k.as_str(), "table" | "fwmark") {
+            return Err(ZhubError::validation("amneziawg", "custom routing (Table/FwMark) is not supported; profile was not imported"));
+        }
+        if !known {
+            // Newer native clients may support additional directives. Never drop one
+            // and claim the original settings/route policy have been preserved.
+            return Err(ZhubError::validation("amneziawg",
+                "unsupported profile option; this ZHub version cannot preserve the settings. Use a compatible native client"));
+        }
+        let fields = sections.get_mut(sec).expect("known section");
+        if let Some(old) = fields.get_mut(&k) {
+            if matches!(k.as_str(), "address" | "dns" | "allowedips") {
+                old.push_str(", ");
+                old.push_str(val);
+                continue;
+            }
+            return Err(ZhubError::validation("amneziawg", format!("duplicate option: {k}")));
+        }
+        fields.insert(k, val.to_string());
     }
 
     let iface = sections
@@ -1491,33 +1690,22 @@ fn parse_amneziawg(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
         .ok_or_else(|| ZhubError::validation("amneziawg", "missing Interface Address"))?;
     let mut addresses = Vec::new();
     for item in addr_raw.split(',') {
-        addresses.push(parse_ip_interface(item)?);
+        addresses.push(parse_ip_interface(item).map_err(|_| ZhubError::validation("amneziawg", "invalid Interface Address"))?);
     }
 
     let endpoint_raw = peer_sec
         .get("endpoint")
         .ok_or_else(|| ZhubError::validation("amneziawg", "missing Peer Endpoint"))?;
-    let ep_url = Url::parse(&format!("udp://{endpoint_raw}"))
-        .map_err(|_| ZhubError::validation("amneziawg", "invalid Peer Endpoint"))?;
-    let ep_host = ep_url
-        .host_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ZhubError::validation("amneziawg", "missing Endpoint host"))?;
-    let ep_port = ep_url
-        .port()
-        .filter(|&p| p > 0)
-        .ok_or_else(|| ZhubError::validation("amneziawg", "missing Endpoint port"))?;
+    let (ep_host, ep_port) = parse_ini_peer_endpoint(endpoint_raw, "amneziawg")?;
 
-    let allowed_raw = peer_sec
-        .get("allowedips")
-        .map(|s| s.as_str())
-        .unwrap_or("0.0.0.0/0, ::/0");
+    let allowed_raw = peer_sec.get("allowedips").ok_or_else(||
+        ZhubError::validation("amneziawg", "missing explicit AllowedIPs; refusing to assume a full tunnel"))?;
     let mut allowed_ips = Vec::new();
     for item in allowed_raw.split(',') {
-        let net: IpNet = item.trim().parse().map_err(|_| {
+        let net = native_route_or_host(item).ok_or_else(|| {
             ZhubError::validation(
                 "amneziawg.allowed_ips",
-                format!("invalid CIDR: {:?}", item.trim()),
+                "invalid network prefix in AllowedIPs",
             )
         })?;
         allowed_ips.push(net.trunc().to_string());
@@ -1528,20 +1716,44 @@ fn parse_amneziawg(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
     out.push_str("[Interface]\n");
     out.push_str(&format!("PrivateKey = {priv_key}\n"));
     out.push_str(&format!("Address = {}\n", addresses.join(", ")));
-    if let Some(dns) = iface.get("dns").filter(|s| !s.is_empty()) {
-        let valid_dns: Vec<String> = dns
-            .split(',')
-            .filter_map(|d| d.trim().parse::<IpAddr>().ok().map(|ip| ip.to_string()))
-            .collect();
-        if !valid_dns.is_empty() {
-            out.push_str(&format!("DNS = {}\n", valid_dns.join(", ")));
+    if let Some(dns) = iface.get("dns") {
+        let mut entries = Vec::new();
+        for entry in dns.split(',').map(str::trim) {
+            if let Ok(ip) = entry.parse::<IpAddr>() {
+                entries.push(ip.to_string());
+            } else {
+                // wg-quick accepts DNS search domains in the same list. Only retain
+                // plain DNS labels; never pass whitespace or shell syntax downstream.
+                let domain = entry.strip_suffix('.').unwrap_or(entry);
+                let is_domain = !domain.is_empty() && domain.len() <= 253
+                    && domain.chars().any(|c| c.is_ascii_alphabetic())
+                    && domain.split('.').all(|label| !label.is_empty() && label.len() <= 63
+                        && !label.starts_with('-') && !label.ends_with('-')
+                        && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
+                if !is_domain {
+                    return Err(ZhubError::validation("amneziawg", "invalid DNS address or search domain"));
+                }
+                entries.push(entry.to_string());
+            }
         }
+        out.push_str(&format!("DNS = {}\n", entries.join(", ")));
     }
     if let Some(mtu_str) = iface.get("mtu") {
         let mtu: u32 = mtu_str
             .parse()
             .map_err(|_| ZhubError::validation("amneziawg", "invalid MTU"))?;
+        // Match the native Windows client's parseMTU; leave other platforms unchanged.
+        #[cfg(windows)]
+        if !(576..=65535).contains(&mtu) {
+            return Err(ZhubError::validation("amneziawg", "MTU must be between 576 and 65535 on Windows"));
+        }
         out.push_str(&format!("MTU = {mtu}\n"));
+    }
+    if let Some(lp_str) = iface.get("listenport") {
+        // Zero asks the native client to assign the listening port.
+        let lp: u16 = lp_str.parse()
+            .map_err(|_| ZhubError::validation("amneziawg", "invalid ListenPort"))?;
+        out.push_str(&format!("ListenPort = {lp}\n"));
     }
     // Emit validated AmneziaWG obfuscation parameters in canonical casing
     for (lower_key, canon_key) in [
@@ -1575,13 +1787,35 @@ fn parse_amneziawg(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
                     format!("invalid numeric value for {canon_key}"),
                 ));
             }
-            if is_cps && val.len() > 2048 {
+            if is_cps && val.len() > 8192 {
                 return Err(ZhubError::validation(
                     "amneziawg",
                     format!("{canon_key} exceeds maximum length"),
                 ));
             }
             out.push_str(&format!("{canon_key} = {val}\n"));
+        }
+    }
+    for (lower_key, canon_key) in AWG3_RANGE_OPTIONS {
+        if let Some(val) = iface.get(*lower_key).filter(|s| !s.is_empty()) {
+            let norm = validate_awg3_range(val).ok_or_else(|| {
+                ZhubError::validation(
+                    "amneziawg",
+                    format!("invalid numeric or range value for {canon_key}"),
+                )
+            })?;
+            out.push_str(&format!("{canon_key} = {norm}\n"));
+        }
+    }
+    for (lower_key, canon_key) in AWG3_BOOL_OPTIONS {
+        if let Some(val) = iface.get(*lower_key).filter(|s| !s.is_empty()) {
+            let norm = validate_awg3_bool(val).ok_or_else(|| {
+                ZhubError::validation(
+                    "amneziawg",
+                    format!("invalid boolean value for {canon_key}"),
+                )
+            })?;
+            out.push_str(&format!("{canon_key} = {norm}\n"));
         }
     }
 
@@ -1593,9 +1827,11 @@ fn parse_amneziawg(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
     out.push_str(&format!("AllowedIPs = {}\n", allowed_ips.join(", ")));
     out.push_str(&format!("Endpoint = {ep_host}:{ep_port}\n"));
     if let Some(ka) = peer_sec.get("persistentkeepalive") {
-        let ka_val: u32 = ka
-            .parse()
-            .map_err(|_| ZhubError::validation("amneziawg", "invalid PersistentKeepalive"))?;
+        let ka_val: u32 = match ka.as_str() {
+            "off" | "(off)" => 0,
+            value => value.parse()
+                .map_err(|_| ZhubError::validation("amneziawg", "invalid PersistentKeepalive"))?,
+        };
         out.push_str(&format!("PersistentKeepalive = {ka_val}\n"));
     }
 
@@ -1614,48 +1850,218 @@ fn parse_amneziawg(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
 }
 
 /// Decodes official AmneziaVPN `vpn://...` containers (Base64URL + Qt `qCompress` zlib + JSON).
+fn validate_native_awg_metadata(value: &Value) -> ZhubResult<()> {
+    let Some(fields) = value.as_object() else { return Ok(()) };
+    let unsupported = fields.iter().any(|(name, val)| {
+        let key = name.to_ascii_lowercase();
+        if key == "protocol_version" {
+            return match val {
+                Value::Null => false,
+                Value::String(v) => !matches!(v.trim(), "" | "1" | "1.0" | "1.5" | "2" | "2.0"),
+                _ => true,
+            };
+        }
+        NEWER_AWG_OPTIONS.contains(&key.as_str()) && !val.is_null()
+            && !val.as_str().is_some_and(|v| v.trim().is_empty())
+    });
+    if unsupported {
+        return Err(ZhubError::validation("amneziawg", "unsupported AmneziaWG profile version or settings; use the matching native client"));
+    }
+    Ok(())
+}
+
+fn awg_from_container(export: &Value, section: &Value, label: &str) -> ZhubResult<VpnProfileSecret> {
+    validate_native_awg_metadata(section)?;
+    let missing = || ZhubError::validation("amneziawg", "missing client configuration; export a client profile, not server settings");
+    let last = section.get("last_config").ok_or_else(missing)?;
+    let decoded;
+    let metadata = match last {
+        Value::Object(_) => last,
+        Value::String(raw) if raw.trim_start().starts_with('{') => {
+            decoded = serde_json::from_str::<Value>(raw)
+                .map_err(|_| ZhubError::validation("amneziawg", "invalid client configuration wrapper"))?;
+            &decoded
+        }
+        Value::String(raw) => { decoded = json!({"config": raw}); &decoded }
+        _ => return Err(missing()),
+    };
+    validate_native_awg_metadata(metadata)?;
+    let ini = metadata.get("config").and_then(Value::as_str).ok_or_else(missing)?;
+    let mut profile = parse_amneziawg(ini, label)?;
+
+    // Official exports can contain a second routing list beside the INI. Do
+    // not let decoding one representation silently widen or narrow the other.
+    let expected: HashSet<String> = profile
+        .awg_config
+        .as_deref()
+        .ok_or_else(missing)?
+        .lines()
+        .find_map(|l| l.strip_prefix("AllowedIPs = "))
+        .ok_or_else(missing)?
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .collect();
+    let mut injected_dns: Option<Vec<IpAddr>> = None;
+    for source in [export, section, metadata] {
+        // App- and domain-based split policies cannot be represented by native
+        // network prefixes. Never silently route them through the wrong path.
+        // Official AmneziaVPN exports write splitTunnelType: 0 when disabled.
+        for key in ["splitTunnelSites", "splitTunnelApps", "splitTunnelType", "appSplitTunnelType", "allowedDnsServers"] {
+            if let Some(v) = source.get(key) {
+                let disabled = v.is_null()
+                    || v.as_bool() == Some(false)
+                    || v.as_array().is_some_and(Vec::is_empty)
+                    || (matches!(key, "splitTunnelType" | "appSplitTunnelType")
+                        && (v.as_u64() == Some(0)
+                            || v.as_i64() == Some(0)
+                            || v.as_str().is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "" | "0" | "none"))))
+                    || v.as_str().is_some_and(|s| s.trim().is_empty());
+                if !disabled {
+                    return Err(ZhubError::validation("amneziawg", "unsupported split-routing or DNS policy in the exported profile"));
+                }
+            }
+        }
+        let dns_conflict = || ZhubError::validation("amneziawg", "conflicting or unsupported DNS settings in the exported profile");
+        let mut resolvers = Vec::new();
+        for key in ["dns1", "dns2"] {
+            if let Some(raw) = source.get(key).filter(|v| !v.is_null()) {
+                let v = raw.as_str().ok_or_else(dns_conflict)?.trim();
+                if !v.is_empty() {
+                    resolvers.push(v.parse::<IpAddr>().map_err(|_| dns_conflict())?);
+                }
+            }
+        }
+        if !resolvers.is_empty() {
+            let ini_dns_line = profile
+                .awg_config
+                .as_deref()
+                .and_then(|c| c.lines().find_map(|l| l.strip_prefix("DNS = ")));
+            if let Some(line) = ini_dns_line {
+                let from_ini: Vec<IpAddr> = line.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if resolvers != from_ini { return Err(dns_conflict()); }
+            } else if let Some(previous) = &injected_dns {
+                if previous != &resolvers { return Err(dns_conflict()); }
+            } else {
+                injected_dns = Some(resolvers);
+            }
+        }
+        let cfg = profile.awg_config.as_deref().ok_or_else(missing)?;
+        let directive = |prefix| cfg.lines().find_map(|l| l.strip_prefix(prefix));
+        if let Some(raw) = source.get("client_ip").filter(|v| !v.is_null()) {
+            let bad = || ZhubError::validation("amneziawg", "conflicting or unsupported client address in the exported profile");
+            let ip = raw.as_str().ok_or_else(bad)?.trim();
+            if !ip.is_empty() {
+                let mut from_ini = directive("Address = ").unwrap_or("").split(',')
+                    .filter_map(|s| s.trim().parse::<IpNet>().ok());
+                let agrees = if ip.contains('/') {
+                    let net: IpNet = ip.parse().map_err(|_| bad())?;
+                    from_ini.any(|n| n == net)
+                } else {
+                    let ip: IpAddr = ip.parse().map_err(|_| bad())?;
+                    from_ini.any(|n| n.addr() == ip)
+                };
+                if !agrees { return Err(bad()); }
+            }
+        }
+        if let Some(raw) = source.get("allowed_ips").filter(|v| !v.is_null()) {
+            let mismatch = || ZhubError::validation("amneziawg", "conflicting or unsupported AllowedIPs in the profile and client configuration");
+            let list = raw.as_array().ok_or_else(mismatch)?;
+            // The upstream exporter omits allowed_ips when it is unspecified.
+            // An explicitly empty array cannot authorize the nonempty INI routes.
+            if list.is_empty() { return Err(mismatch()); }
+            let mut network_set = HashSet::new();
+            for entry in list {
+                for cidr in entry.as_str().ok_or_else(mismatch)?.split(',') {
+                    let network = native_route_or_host(cidr).ok_or_else(mismatch)?;
+                    network_set.insert(network.trunc().to_string());
+                }
+            }
+            if network_set.len() != expected.len() || !network_set.iter().all(|cidr| expected.contains(cidr.as_str())) {
+                return Err(mismatch());
+            }
+        }
+    }
+    if let Some(dns_list) = injected_dns {
+        if let Some(ref mut cfg) = profile.awg_config {
+            let dns_line = format!(
+                "DNS = {}\n",
+                dns_list.iter().map(|ip| ip.to_string()).collect::<Vec<_>>().join(", ")
+            );
+            if let Some(pos) = cfg.find("\n[Peer]") {
+                cfg.insert_str(pos, &dns_line);
+            }
+        }
+    }
+    Ok(profile)
+}
+
+fn read_amnezia_zlib(input: &[u8], limit: usize) -> ZhubResult<Vec<u8>> {
+    use flate2::read::ZlibDecoder;
+    use std::io::Read;
+
+    let mut decompressed = Vec::new();
+    ZlibDecoder::new(input)
+        .take(limit.saturating_add(1) as u64)
+        .read_to_end(&mut decompressed)
+        .map_err(|e| {
+            ZhubError::validation("amnezia", format!("failed to decompress vpn:// payload: {e}"))
+        })?;
+    if decompressed.len() > limit {
+        return Err(ZhubError::validation("amnezia", "decompressed vpn:// payload is too large"));
+    }
+    Ok(decompressed)
+}
+
+#[cfg(test)]
+#[test]
+fn amnezia_zlib_checks_actual_size_at_boundary() {
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(b"sample").unwrap();
+    let data = encoder.finish().unwrap();
+    assert_eq!(read_amnezia_zlib(&data, 6).unwrap(), b"sample");
+    assert!(read_amnezia_zlib(&data, 5).is_err());
+}
+
 fn parse_amnezia_vpn_uri(
     raw_uri: &str,
     default_name: &str,
 ) -> ZhubResult<(Vec<VpnProfileSecret>, Vec<String>)> {
-    use flate2::read::ZlibDecoder;
-    use std::io::Read;
-
     let payload = raw_uri
         .trim()
-        .strip_prefix("vpn://")
-        .or_else(|| raw_uri.trim().strip_prefix("VPN://"))
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("vpn"))
+        .map(|(_, payload)| payload)
         .ok_or_else(|| ZhubError::validation("amnezia", "expected vpn:// URI"))?;
-
     let raw_bytes = decode64_bytes(payload)?;
 
-    // Qt qCompress format: 4-byte big-endian uncompressed length followed by zlib stream.
-    let json_text = if raw_bytes.len() > 6 && (raw_bytes[4] & 0x0F) == 0x08 {
-        let decoder = ZlibDecoder::new(&raw_bytes[4..]);
-        let mut decompressed = Vec::new();
-        decoder
-            .take((MAX_SUBSCRIPTION_BYTES + 1) as u64)
-            .read_to_end(&mut decompressed)
-            .map_err(|e| {
-                ZhubError::validation("amnezia", format!("failed to decompress vpn:// payload: {e}"))
-            })?;
-        String::from_utf8(decompressed)
-            .map_err(|_| ZhubError::validation("amnezia", "decompressed vpn:// payload is not UTF-8"))?
-    } else if raw_bytes.len() > 2 && (raw_bytes[0] & 0x0F) == 0x08 {
-        let decoder = ZlibDecoder::new(&raw_bytes[..]);
-        let mut decompressed = Vec::new();
-        decoder
-            .take((MAX_SUBSCRIPTION_BYTES + 1) as u64)
-            .read_to_end(&mut decompressed)
-            .map_err(|e| {
-                ZhubError::validation("amnezia", format!("failed to decompress zlib payload: {e}"))
-            })?;
-        String::from_utf8(decompressed)
-            .map_err(|_| ZhubError::validation("amnezia", "decompressed payload is not UTF-8"))?
-    } else {
-        String::from_utf8(raw_bytes)
-            .map_err(|_| ZhubError::validation("amnezia", "vpn:// payload is not valid UTF-8 JSON"))?
+    // RFC 1950: both CMF and FLG identify a zlib stream. A low nibble
+    // alone collides with ordinary JSON property names (e.g. "schema").
+    let is_zlib = |bytes: &[u8]| match bytes {
+        [cmf, flg, ..] => (cmf & 0x0f) == 8
+            && (cmf >> 4) <= 7
+            && u16::from_be_bytes([*cmf, *flg]) % 31 == 0,
+        _ => false,
     };
+    let is_json = matches!(
+        raw_bytes.iter().find(|b| !b.is_ascii_whitespace()),
+        Some(b'{' | b'[')
+    );
+    let compressed = if is_json {
+        None
+    } else if is_zlib(&raw_bytes) {
+        Some(raw_bytes.as_slice())
+    } else {
+        // Qt qCompress prefixes zlib with a four-byte size hint, not a limit.
+        raw_bytes.get(4..).filter(|bytes| is_zlib(bytes))
+    };
+    let json_bytes = match compressed {
+        Some(bytes) => read_amnezia_zlib(bytes, MAX_SUBSCRIPTION_BYTES)?,
+        None => raw_bytes,
+    };
+    let json_text = String::from_utf8(json_bytes)
+        .map_err(|_| ZhubError::validation("amnezia", "vpn:// payload is not valid UTF-8 JSON"))?;
 
     let root: Value = serde_json::from_str(json_text.trim())
         .map_err(|e| ZhubError::validation("amnezia", format!("invalid Amnezia JSON container: {e}")))?;
@@ -1686,6 +2092,7 @@ fn parse_amnezia_vpn_uri(
     let mut profiles = Vec::new();
     let mut rejected = Vec::new();
 
+    check_document_count(containers.len())?;
     // Order defaultContainer first if present
     let mut ordered: Vec<&Value> = containers.iter().collect();
     if !default_container.is_empty() {
@@ -1714,13 +2121,52 @@ fn parse_amnezia_vpn_uri(
             .and_then(|v| v.as_str())
             .unwrap_or("");
         match cname {
-            "amnezia-awg" => {
-                if let Some(sec) = container.get("awg") {
+            "amnezia-awg" | "amnezia-awg2" => {
+                let profile = container.get("awg").or_else(|| container.get("awg2"))
+                    .ok_or_else(|| ZhubError::validation("amneziawg", "missing native client configuration"))
+                    .and_then(|section| awg_from_container(&root, section, &format!("{server_desc} (AmneziaWG)")));
+                match profile {
+                    Ok(p) => profiles.push(p),
+                    Err(e) => rejected.push(format!("{cname}: {e}")),
+                }
+            }
+            "amnezia-shadowsocks" => {
+                if let Some(sec) = container.get("shadowsocks") {
                     if let Some(cfg_text) = extract_last_config(sec) {
-                        let label = format!("{server_desc} (AmneziaWG)");
-                        match parse_amneziawg(&cfg_text, &label) {
+                        let parsed = serde_json::from_str::<Value>(cfg_text.trim())
+                            .map_err(|_| ZhubError::validation("amnezia-shadowsocks", "invalid shadowsocks configuration"));
+                        let res = parsed.and_then(|v| {
+                            let server = v.get("server").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                                .ok_or_else(|| ZhubError::validation("amnezia-shadowsocks", "missing server"))?;
+                            let port = v.get("server_port").or_else(|| v.get("port")).and_then(Value::as_u64)
+                                .and_then(|p| u16::try_from(p).ok()).filter(|&p| p > 0)
+                                .ok_or_else(|| ZhubError::validation("amnezia-shadowsocks", "missing server port"))?;
+                            let method = v.get("method").or_else(|| v.get("cipher")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                                .ok_or_else(|| ZhubError::validation("amnezia-shadowsocks", "missing cipher method"))?;
+                            let password = v.get("password").and_then(Value::as_str).filter(|s| !s.is_empty())
+                                .ok_or_else(|| ZhubError::validation("amnezia-shadowsocks", "missing password"))?;
+                            Ok(VpnProfileSecret {
+                                id: Uuid::new_v4().simple().to_string(),
+                                name: truncate_name(&format!("{server_desc} (Shadowsocks)")),
+                                kind: "shadowsocks".to_string(),
+                                outbound: Some(json!({
+                                    "type": "shadowsocks",
+                                    "server": server,
+                                    "server_port": port,
+                                    "method": method,
+                                    "password": password,
+                                })),
+                                endpoint: None,
+                                ovpn_config: None,
+                                awg_config: None,
+                                source_url: None,
+                                source_group: None,
+                                awg_junk: None,
+                            })
+                        });
+                        match res {
                             Ok(p) => profiles.push(p),
-                            Err(e) => rejected.push(format!("amnezia-awg: {e}")),
+                            Err(e) => rejected.push(format!("{cname}: {e}")),
                         }
                     }
                 }
@@ -1745,9 +2191,11 @@ fn parse_amnezia_vpn_uri(
                     if let Some(cfg_text) = extract_last_config(sec) {
                         match parse_json_subscription(cfg_text.trim(), &format!("{server_desc} (Xray)")) {
                             Ok((mut ps, mut rj)) => {
+                                check_document_count(profiles.len() + rejected.len() + ps.len() + rj.len())?;
                                 profiles.append(&mut ps);
                                 rejected.append(&mut rj);
                             }
+                            Err(e) if is_document_count_error(&e) => return Err(e),
                             Err(e) => rejected.push(format!("amnezia-xray: {e}")),
                         }
                     }
@@ -1778,6 +2226,7 @@ fn parse_amnezia_vpn_uri(
                 // Unknown or auxiliary container (e.g. amnezia-dns); skip quietly
             }
         }
+        check_document_count(profiles.len() + rejected.len())?;
     }
 
     if profiles.is_empty() && rejected.is_empty() {
@@ -1860,6 +2309,8 @@ fn shlex_split(line: &str) -> ZhubResult<Vec<String>> {
 }
 
 fn sanitize_openvpn(text: &str) -> ZhubResult<String> {
+    // Native OpenVPN accepts a UTF-8 byte-order mark at the start of a file.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let allowed: HashSet<&str> = OVPN_ALLOWED.iter().copied().collect();
     let dropped: HashSet<&str> = OVPN_DROPPED.iter().copied().collect();
 
@@ -1867,7 +2318,8 @@ fn sanitize_openvpn(text: &str) -> ZhubResult<String> {
     let mut active_block: Option<String> = None;
     let mut has_dev = false;
 
-    for raw in text.lines() {
+    for (index, raw) in text.lines().enumerate() {
+        let line_number = index + 1;
         let line = raw.trim();
         if let Some(ref block) = active_block {
             result.push(raw.to_string());
@@ -1882,7 +2334,7 @@ fn sanitize_openvpn(text: &str) -> ZhubResult<String> {
         if line.starts_with('<') {
             if !OVPN_INLINE_BLOCKS.contains(&line) {
                 return Err(ZhubError::Security(format!(
-                    "unsupported OpenVPN inline block: {line}"
+                    "unsupported OpenVPN inline block on line {line_number}"
                 )));
             }
             active_block = Some(line[1..line.len() - 1].to_string());
@@ -1896,7 +2348,7 @@ fn sanitize_openvpn(text: &str) -> ZhubResult<String> {
         let key = first.strip_prefix("--").unwrap_or(first.as_str());
         if !allowed.contains(key) {
             return Err(ZhubError::Security(format!(
-                "OpenVPN directive '{key}' is not allowed; use inline certificates"
+                "OpenVPN directive on line {line_number} is not allowed; use inline certificates"
             )));
         }
         if key == "auth-user-pass" && parts.len() != 1 {
@@ -1939,6 +2391,51 @@ fn sanitize_openvpn(text: &str) -> ZhubResult<String> {
         ));
     }
     Ok(clean)
+}
+
+/// A stored native profile can originate from a legacy state or backup, not
+/// just the text importer. Validate the declared format before preparing a
+/// backend; do not reclassify it, rewrite stored bytes, or include input in errors.
+pub(crate) fn validate_saved_native_profile(profile: &VpnProfileSecret) -> ZhubResult<()> {
+    let bad = |kind: &str, check: &str| {
+        ZhubError::validation("vpn.profile", format!(
+            "Saved {kind} profile is invalid or unsupported. {check} Re-import the original configuration."
+        ))
+    };
+    if profile.kind.eq_ignore_ascii_case("amneziawg") {
+        let config = profile.awg_config.as_deref().unwrap_or("");
+        parse_amneziawg(config, &profile.name)
+            .map(|_| ())
+            .map_err(|_| bad("AmneziaWG", "Check the Interface, Peer, endpoint and allowed routes."))
+    } else if profile.kind.eq_ignore_ascii_case("openvpn") {
+        let config = profile.ovpn_config.as_deref().unwrap_or("");
+        sanitize_openvpn(config)
+            .map(|_| ())
+            .map_err(|_| bad("OpenVPN", "Check the remote directive and inline blocks."))
+    } else {
+        Ok(())
+    }
+}
+
+/// Only explicit, dual-stack, validated native profile routes establish that
+/// a saved VPN-only domain rule cannot change which route is used. Never
+/// expand a partial profile or log its configuration.
+pub(crate) fn native_awg_has_full_routes(config: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(config) else { return false; };
+    let Ok(parsed) = parse_amneziawg(text, "Route compatibility") else { return false; };
+    let Some(canonical) = parsed.awg_config.as_deref() else { return false; };
+    let networks = |name: &str| canonical.lines()
+        .find_map(|line| line.strip_prefix(name))
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .filter_map(|value| value.trim().parse::<IpNet>().ok())
+        .collect::<Vec<_>>();
+    let addresses = networks("Address = ");
+    let allowed = networks("AllowedIPs = ");
+    addresses.iter().any(|net| net.addr().is_ipv4() && !net.addr().is_unspecified())
+        && addresses.iter().any(|net| net.addr().is_ipv6() && !net.addr().is_unspecified())
+        && allowed.iter().any(|net| net.addr().is_ipv4() && net.prefix_len() == 0)
+        && allowed.iter().any(|net| net.addr().is_ipv6() && net.prefix_len() == 0)
 }
 
 fn format_hwid_uuid(digest: &[u8]) -> String {
@@ -2583,7 +3080,7 @@ fn convert_singbox_wireguard(
     let mut first_server = String::new();
 
     if let Some(peer_arr) = ob.get("peers").and_then(|v| v.as_array()) {
-        for pval in peer_arr {
+        for (peer_index, pval) in peer_arr.iter().enumerate() {
             let Some(pobj) = pval.as_object() else {
                 continue;
             };
@@ -2609,22 +3106,23 @@ fn convert_singbox_wireguard(
                 })?;
             validate_wg_key(pub_key, "singbox.wireguard.public_key")?;
 
-            let mut allowed_ips = Vec::new();
-            if let Some(a_arr) = pobj.get("allowed_ips").and_then(|v| v.as_array()) {
-                for a in a_arr {
-                    if let Some(s) = a.as_str() {
-                        let net: IpNet = s.trim().parse().map_err(|_| {
-                            ZhubError::validation(
-                                "singbox.wireguard.allowed_ips",
-                                format!("invalid CIDR: {s:?}"),
-                            )
-                        })?;
-                        allowed_ips.push(net.trunc().to_string());
-                    }
-                }
-            }
-            if allowed_ips.is_empty() {
-                allowed_ips = vec!["0.0.0.0/0".to_string(), "::/0".to_string()];
+            // The upstream Listable<Prefix> accepts a single prefix or a list.
+            // Neither a missing policy nor malformed entries imply a default route.
+            let field = "singbox.wireguard.allowed_ips";
+            let routes: &[Value] = match pobj.get("allowed_ips") {
+                Some(Value::Array(list)) if !list.is_empty() => list,
+                Some(single @ Value::String(_)) => std::slice::from_ref(single),
+                _ => return Err(ZhubError::validation(field, format!(
+                    "peer {}: expected one or more explicit allowed IP prefixes", peer_index + 1
+                ))),
+            };
+            let mut allowed_ips = Vec::with_capacity(routes.len());
+            for (route_index, item) in routes.iter().enumerate() {
+                let net = item.as_str().and_then(|v| v.trim().parse::<IpNet>().ok())
+                    .ok_or_else(|| ZhubError::validation(field, format!(
+                        "peer {}, prefix {}: invalid CIDR", peer_index + 1, route_index + 1
+                    )))?;
+                allowed_ips.push(net.trunc().to_string());
             }
 
             let mut clean_peer = Map::new();
@@ -2818,7 +3316,7 @@ fn convert_singbox_outbound(
         .filter(|&p| p > 0)
     {
         Some(p) => p,
-        None if kind == "ssh" => {
+        None if kind == "ssh" && !clean_ob.contains_key("server_port") => {
             clean_ob.insert("server_port".to_string(), json!(22));
             22
         }
@@ -2830,6 +3328,19 @@ fn convert_singbox_outbound(
         }
     };
     let _ = port;
+
+    // Fields required by the supported sing-box outbound schemas. Validate
+    // presence and string type only; do not normalize or echo credentials.
+    let credential = match kind.as_str() {
+        "vless" | "vmess" => Some("uuid"),
+        "trojan" => Some("password"),
+        _ => None,
+    };
+    if let Some(field) = credential {
+        if !clean_ob.get(field).and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+            return Err(ZhubError::validation("singbox", format!("missing or invalid required {field}")));
+        }
+    }
 
     match kind.as_str() {
         "shadowsocks" => {
@@ -2967,7 +3478,14 @@ fn process_json_config_obj(
     profiles: &mut Vec<VpnProfileSecret>,
     rejected: &mut Vec<String>,
     notices: &mut Vec<String>,
-) {
+) -> ZhubResult<()> {
+    // A selector/urltest outbound uses an array of tag strings named
+    // "outbounds"; those tags are not malformed entries of a config document.
+    if obj.get("type").and_then(Value::as_str).is_some_and(|kind|
+        kind.eq_ignore_ascii_case("selector") || kind.eq_ignore_ascii_case("urltest"))
+    {
+        return Ok(());
+    }
     let remarks = obj
         .get("remarks")
         .and_then(|v| v.as_str())
@@ -2978,15 +3496,18 @@ fn process_json_config_obj(
     let outbounds = obj.get("outbounds").and_then(|v| v.as_array());
     let endpoints = obj.get("endpoints").and_then(|v| v.as_array());
 
+    check_document_count(outbounds.map_or(0, Vec::len) + endpoints.map_or(0, Vec::len))?;
     if outbounds.is_none() && endpoints.is_none() {
         rejected.push(format!("{idx_label}: missing outbounds/endpoints array"));
-        return;
+        return check_document_count(profiles.len() + rejected.len());
     }
 
     // Parse modern sing-box 1.11+ `endpoints` array (e.g. wireguard)
     if let Some(eps) = endpoints {
-        for ep_val in eps {
+        for (index, ep_val) in eps.iter().enumerate() {
             let Some(ep) = ep_val.as_object() else {
+                rejected.push(format!("{idx_label}: endpoint {}: expected an object", index + 1));
+                check_document_count(profiles.len() + rejected.len())?;
                 continue;
             };
             match convert_singbox_outbound(ep, remarks) {
@@ -2994,11 +3515,12 @@ fn process_json_config_obj(
                 Ok(None) => {}
                 Err(err) => rejected.push(format!("{idx_label}: {err}")),
             }
+            check_document_count(profiles.len() + rejected.len())?;
         }
     }
 
     let Some(outbounds) = outbounds else {
-        return;
+        return check_document_count(profiles.len() + rejected.len());
     };
 
     // Detect Xray (`protocol`) vs sing-box (`type`)
@@ -3009,13 +3531,17 @@ fn process_json_config_obj(
     let mut added_from_cfg = false;
     let mut last_err: Option<String> = None;
 
-    for ob_val in outbounds {
+    for (index, ob_val) in outbounds.iter().enumerate() {
         let Some(ob) = ob_val.as_object() else {
+            rejected.push(format!("{idx_label}: outbound {}: expected an object", index + 1));
+            check_document_count(profiles.len() + rejected.len())?;
             continue;
         };
         if is_xray {
             if added_from_cfg {
-                break;
+                // Preserve Xray's first-usable-node policy, but continue to
+                // account for malformed structural entries in this document.
+                continue;
             }
             match convert_xray_outbound(ob, remarks) {
                 Ok(Some(prof)) => {
@@ -3039,6 +3565,7 @@ fn process_json_config_obj(
                 }
             }
         }
+        check_document_count(profiles.len() + rejected.len())?;
     }
 
     if is_xray && !added_from_cfg {
@@ -3059,6 +3586,7 @@ fn process_json_config_obj(
             }
         }
     }
+    check_document_count(profiles.len() + rejected.len())
 }
 
 fn parse_json_subscription(
@@ -3074,7 +3602,8 @@ fn parse_json_subscription(
 
     match val {
         Value::Array(items) => {
-            for (idx, item) in items.iter().take(MAX_PROFILES).enumerate() {
+            check_document_count(items.len())?;
+            for (idx, item) in items.iter().enumerate() {
                 if let Some(obj) = item.as_object() {
                     if obj.get("outbounds").is_some() || obj.get("endpoints").is_some() {
                         process_json_config_obj(
@@ -3084,7 +3613,7 @@ fn parse_json_subscription(
                             &mut profiles,
                             &mut rejected,
                             &mut notices,
-                        );
+                        )?;
                     } else if obj.get("protocol").is_some() {
                         match convert_xray_outbound(obj, default_name) {
                             Ok(Some(p)) => profiles.push(p),
@@ -3098,7 +3627,10 @@ fn parse_json_subscription(
                             Err(e) => rejected.push(format!("item {}: {e}", idx + 1)),
                         }
                     }
+                } else {
+                    rejected.push(format!("item {}: expected an object", idx + 1));
                 }
+                check_document_count(profiles.len() + rejected.len())?;
             }
         }
         Value::Object(obj) => {
@@ -3110,7 +3642,7 @@ fn parse_json_subscription(
                     &mut profiles,
                     &mut rejected,
                     &mut notices,
-                );
+                )?;
             } else if obj.get("protocol").is_some() {
                 if let Some(p) = convert_xray_outbound(&obj, default_name)? {
                     profiles.push(p);
@@ -3175,7 +3707,7 @@ fn parse_clash_yaml_proxies(
         let indent = raw_line.len() - raw_line.trim_start().len();
         if indent == 0 && !(in_proxies && trimmed.starts_with("- ")) {
             if let Some(cur) = current.take() {
-                entries.push(cur);
+                push_document_entry(&mut entries, cur)?;
             }
             sub_prefix = None;
             in_proxies = trimmed == "proxies:" || trimmed.starts_with("proxies:");
@@ -3186,7 +3718,7 @@ fn parse_clash_yaml_proxies(
         }
         if let Some(rest) = trimmed.strip_prefix("- ") {
             if let Some(cur) = current.take() {
-                entries.push(cur);
+                push_document_entry(&mut entries, cur)?;
             }
             sub_prefix = None;
             let mut map = HashMap::new();
@@ -3198,7 +3730,7 @@ fn parse_clash_yaml_proxies(
                         map.insert(k.trim().to_ascii_lowercase(), unquote_yaml_val(v));
                     }
                 }
-                entries.push(map);
+                push_document_entry(&mut entries, map)?;
                 continue;
             }
             if let Some((k, v)) = rest_t.split_once(':') {
@@ -3228,14 +3760,14 @@ fn parse_clash_yaml_proxies(
         }
     }
     if let Some(cur) = current.take() {
-        entries.push(cur);
+        push_document_entry(&mut entries, cur)?;
     }
 
     let mut profiles = Vec::new();
     let mut rejected = Vec::new();
     let mut notices = Vec::new();
 
-    for (idx, m) in entries.into_iter().take(MAX_PROFILES).enumerate() {
+    for (idx, m) in entries.into_iter().enumerate() {
         let ptype = m.get("type").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
         let name = m.get("name").cloned().unwrap_or_else(|| format!("Node {}", idx + 1));
         let server = m.get("server").cloned().unwrap_or_default();
@@ -3634,8 +4166,11 @@ fn parse_clash_yaml_proxies(
             } else if let Some(alpn_items) = default_alpn {
                 tls_obj.insert("alpn".to_string(), json!(alpn_items));
             }
+            let out_kind_preview = out.get("type").and_then(|v| v.as_str()).unwrap_or("");
             if let Some(fp) = m.get("client-fingerprint").filter(|s| !s.is_empty()) {
-                tls_obj.insert("utls".to_string(), json!({ "enabled": true, "fingerprint": fp }));
+                if supports_utls_outbound_type(out_kind_preview) {
+                    tls_obj.insert("utls".to_string(), json!({ "enabled": true, "fingerprint": fp }));
+                }
             }
             if let Some(pbk) = m.get("reality-opts.public-key").filter(|s| !s.is_empty()) {
                 let sid = m.get("reality-opts.short-id").map(|s| s.as_str()).unwrap_or("");
@@ -3695,10 +4230,105 @@ fn is_provider_notice_stub(profile: &VpnProfileSecret) -> bool {
         || (summary.server == "0.0.0.0" && summary.port.unwrap_or(0) <= 10)
 }
 
+/// Local, secret-free validation result for the Studio. This is format
+/// compatibility, not a component/connection health verdict. No registration,
+/// subscriptions, routing changes or persistence are performed by this call.
+#[derive(Debug, serde::Serialize)]
+pub struct LocalProfilePreview {
+    pub format: &'static str,
+    pub engine: &'static str,
+    pub combined_eligible: bool,
+    pub address_count: usize,
+    pub route_count: usize,
+    pub default_ipv4: bool,
+    pub default_ipv6: bool,
+    pub dns_explicit: bool,
+    pub mtu: Option<u64>,
+}
+
+pub fn preview_local_vpn_profile(text: &str) -> ZhubResult<LocalProfilePreview> {
+    let invalid = || ZhubError::validation("profile_studio", "invalid or unsupported local configuration");
+    // Never treat a link, document or subscription as a Studio profile.
+    if text.len() > 64 * 1024 || !has_interface_header(text) {
+        return Err(invalid());
+    }
+    let (profiles, rejected) = import_profiles_report(text, None).map_err(|error| {
+        // Only use our own fixed diagnostics. Do not expose arbitrary parser
+        // text, user-provided field values, or any secret configuration bytes.
+        let reason = match &error {
+            ZhubError::Validation { field, .. } => match field.as_str() {
+                "wireguard.dns" => "explicit profile DNS cannot be preserved by this managed runtime",
+                "wireguard.listen_port" => "fixed ListenPort cannot be preserved by this managed runtime",
+                "wireguard.table" => "custom route tables cannot be preserved by this managed runtime",
+                "wireguard.private_key" => "invalid private key",
+                "wireguard.public_key" => "invalid public key",
+                "wireguard.preshared_key" => "invalid preshared key",
+                "wireguard.address" => "invalid interface address",
+                "wireguard.allowed_ips" => "missing or invalid allowed IPs",
+                _ => "invalid or unsupported local configuration",
+            },
+            ZhubError::Security(_) => "unsafe directive in local configuration",
+            _ => "invalid or unsupported local configuration",
+        };
+        ZhubError::validation("profile_studio", reason)
+    })?;
+    if profiles.len() != 1 || !rejected.is_empty() {
+        return Err(invalid());
+    }
+    let profile = &profiles[0];
+    let (format, engine, combined_eligible, addresses, allowed, dns_explicit, mtu) =
+        if profile.kind == "wireguard" {
+            let ep = profile.endpoint.as_ref().ok_or_else(invalid)?;
+            let addresses = ep.get("address").and_then(Value::as_array).ok_or_else(invalid)?;
+            let allowed = ep.get("peers").and_then(Value::as_array)
+                .and_then(|peers| peers.first())
+                .and_then(|peer| peer.get("allowed_ips")).and_then(Value::as_array).ok_or_else(invalid)?;
+            let addresses: Vec<IpNet> = addresses.iter().filter_map(|value|
+                value.as_str().and_then(|value| value.parse::<IpNet>().ok())).collect();
+            let allowed: Vec<IpNet> = allowed.iter().filter_map(|value|
+                value.as_str().and_then(|value| value.parse::<IpNet>().ok())).collect();
+            ("wireguard", "sing-box", true, addresses, allowed, false,
+             ep.get("mtu").and_then(Value::as_u64))
+        } else if profile.kind == "amneziawg" {
+            let canonical = profile.awg_config.as_deref().ok_or_else(invalid)?;
+            // Read only standard network metadata from the canonical parser
+            // result; never return a config string or extended options.
+            let field = |name: &str| canonical.lines().find_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                key.trim().eq_ignore_ascii_case(name).then_some(value.trim())
+            });
+            let networks = |name: &str| field(name).into_iter()
+                .flat_map(|value| value.split(','))
+                .filter_map(native_route_or_host).collect::<Vec<_>>();
+            let eligible = profile.to_summary(None).native_only == Some(false);
+            ("amneziawg", if eligible { "sing-box" } else { "AmneziaWG" }, eligible,
+             networks("Address"), networks("AllowedIPs"),
+             field("DNS").is_some_and(|value| !value.is_empty()),
+             field("MTU").and_then(|value| value.parse::<u64>().ok()))
+        } else {
+            return Err(invalid());
+        };
+    if addresses.is_empty() || allowed.is_empty() {
+        return Err(invalid());
+    }
+    Ok(LocalProfilePreview {
+        format,
+        engine,
+        combined_eligible,
+        address_count: addresses.len(),
+        route_count: allowed.len(),
+        default_ipv4: allowed.iter().any(|net| net.addr().is_ipv4() && net.prefix_len() == 0),
+        default_ipv6: allowed.iter().any(|net| net.addr().is_ipv6() && net.prefix_len() == 0),
+        dns_explicit,
+        mtu,
+    })
+}
+
 pub fn import_profiles_report(
     text: &str,
     default_name: Option<&str>,
 ) -> ZhubResult<(Vec<VpnProfileSecret>, Vec<String>)> {
+    check_import_text_size(text)?;
     let trimmed = text.trim();
     let name = default_name
         .map(str::trim)
@@ -3721,7 +4351,7 @@ pub fn import_profiles_report(
         return parse_amnezia_vpn_uri(trimmed, name);
     }
 
-    if trimmed.contains("[Interface]") {
+    if has_interface_header(trimmed) {
         let prof = if has_amneziawg_keys(trimmed) {
             parse_amneziawg(trimmed, name)?
         } else {
@@ -3767,27 +4397,32 @@ pub fn import_profiles_report(
         })?
     };
 
-    if content.trim_start().starts_with('{') || content.trim_start().starts_with('[') {
-        return parse_json_subscription(content.trim(), name);
-    }
-    if content.lines().any(|l| l.trim() == "proxies:") {
-        return parse_clash_yaml_proxies(&content);
-    }
-    if content.contains("[Interface]") {
-        let prof = if has_amneziawg_keys(&content) {
-            parse_amneziawg(&content, name)?
+    let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    // A native INI begins with [Interface], which is not a JSON array.
+    // Preserve the same format precedence as the unwrapped import path.
+    if has_interface_header(content) {
+        let prof = if has_amneziawg_keys(content) {
+            parse_amneziawg(content, name)?
         } else {
-            parse_wireguard(&content, name)?
+            parse_wireguard(content, name)?
         };
         return Ok((vec![prof], Vec::new()));
     }
 
+    if content.trim_start().starts_with('{') || content.trim_start().starts_with('[') {
+        return parse_json_subscription(content.trim(), name);
+    }
+    if content.lines().any(|l| l.trim() == "proxies:") {
+        return parse_clash_yaml_proxies(content);
+    }
     let lines: Vec<&str> = content
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .take(MAX_PROFILES + 1)
         .collect();
-    if lines.is_empty() || lines.len() > MAX_PROFILES {
+    check_document_count(lines.len())?;
+    if lines.is_empty() {
         return Err(ZhubError::validation(
             "import",
             format!("expected between 1 and {MAX_PROFILES} profiles"),
@@ -3801,11 +4436,14 @@ pub fn import_profiles_report(
         if line.to_ascii_lowercase().starts_with("vpn://") {
             match parse_amnezia_vpn_uri(line, name) {
                 Ok((mut ps, mut rj)) => {
+                    check_document_count(profiles.len() + rejected.len() + ps.len() + rj.len())?;
                     profiles.append(&mut ps);
                     rejected.append(&mut rj);
                 }
+                Err(err) if is_document_count_error(&err) => return Err(err),
                 Err(err) => rejected.push(format!("line {}: {err}", idx + 1)),
             }
+            check_document_count(profiles.len() + rejected.len())?;
             continue;
         }
         match parse_link(line) {
@@ -3820,6 +4458,7 @@ pub fn import_profiles_report(
             }
             Err(err) => rejected.push(format!("line {}: {err}", idx + 1)),
         }
+        check_document_count(profiles.len() + rejected.len())?;
     }
     if profiles.is_empty() && rejected.is_empty() {
         if !notices.is_empty() {
@@ -3884,7 +4523,7 @@ fn extract_body_profile_title(body: &str) -> Option<String> {
     if !trimmed.is_empty()
         && !trimmed.starts_with('{')
         && !trimmed.starts_with('[')
-        && !trimmed.contains("[Interface]")
+        && !has_interface_header(trimmed)
         && !starts_with_node_link(trimmed)
     {
         if let Ok(decoded) = decode64(trimmed) {
@@ -3956,15 +4595,70 @@ fn subscription_meta_from_headers(
     }
 }
 
+fn subscription_http_error(phase: &'static str, error: reqwest::Error) -> ZhubError {
+    // reqwest's Display can include credentials in a full subscription URL.
+    // Report only a category and the numeric HTTP status, never the source text.
+    let reason = if let Some(status) = error.status() {
+        format!("HTTP {}", status.as_u16())
+    } else if error.is_timeout() {
+        "timed out".into()
+    } else if error.is_redirect() {
+        "redirect rejected".into()
+    } else if error.is_connect() {
+        "connection failed".into()
+    } else if error.is_body() || error.is_decode() {
+        "could not read response body".into()
+    } else if error.is_builder() {
+        "invalid request configuration".into()
+    } else {
+        "transport error".into()
+    };
+    ZhubError::Network(format!("{phase}: {reason}"))
+}
+
+fn subscription_issue_label(source: &str, position: usize) -> String {
+    // Only network URLs have a meaningful hostname here. The authority of an
+    // opaque deep link can be an encoded bearer URL, not a human-readable host.
+    let host = Url::parse(source.trim()).ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .and_then(|url| url.host_str().map(str::to_owned));
+    match host {
+        Some(host) => format!("subscription {position} ({host})"),
+        None => format!("subscription {position}"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn subscription_http_failure_does_not_expose_request_url() {
+    let source = Url::parse("https://example.test/path/private-fixture-token?q=private-fixture-token").unwrap();
+    // A local HTTP response supplies a real reqwest error without creating a
+    // client, opening a socket or relying on a TLS provider during this test.
+    let response: reqwest::Response = http::Response::builder().status(503).body("").unwrap().into();
+    let error = response.error_for_status().unwrap_err().with_url(source);
+    let shown = subscription_http_error("subscription request failed", error).to_string();
+    assert!(shown.contains("subscription request failed") && shown.contains("503"));
+    assert!(!shown.contains("private-fixture-token") && !shown.contains("https://"));
+}
+
 pub async fn fetch_subscription_with_meta(
     url: &str,
+) -> ZhubResult<(Vec<VpnProfileSecret>, Vec<String>, SubscriptionMeta)> {
+    fetch_subscription_with_meta_as(url, None).await
+}
+
+pub async fn fetch_subscription_with_meta_as(
+    url: &str,
+    identity: Option<&crate::sub_proxy::DeviceIdentity>,
 ) -> ZhubResult<(Vec<VpnProfileSecret>, Vec<String>, SubscriptionMeta)> {
     crate::init_crypto_provider();
 
     let unwrapped = unwrap_subscription_url(url)?;
     let parsed = Url::parse(&unwrapped)
         .map_err(|e| ZhubError::validation("url", format!("invalid subscription URL: {e}")))?;
-    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+    let is_local_http = parsed.scheme() == "http"
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    if (parsed.scheme() != "https" && !is_local_http) || parsed.host_str().is_none() {
         return Err(ZhubError::Security(
             "subscription URL must use HTTPS".to_string(),
         ));
@@ -3984,26 +4678,49 @@ pub async fn fetch_subscription_with_meta(
         .timeout(Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS))
         .redirect(redirect_policy)
         .build()
-        .map_err(|e| ZhubError::Network(format!("failed to create HTTP client: {e}")))?;
+        .map_err(|e| subscription_http_error("failed to create HTTP client", e))?;
 
-    let hwid = deterministic_device_hwid();
-    let (ua, dev_os) = if cfg!(windows) {
-        ("Happ/4.6.0/windows", "Windows")
+    let mut req = client.get(parsed.clone()).header("Accept", "*/*");
+    if let Some(id) = identity {
+        if !id.user_agent.trim().is_empty() {
+            req = req.header("User-Agent", id.user_agent.trim());
+        }
+        if !id.hwid.trim().is_empty() {
+            req = req.header("x-hwid", id.hwid.trim());
+        }
+        if !id.device_os.trim().is_empty() {
+            req = req.header("x-device-os", id.device_os.trim());
+        }
+        if !id.ver_os.trim().is_empty() {
+            req = req.header("x-ver-os", id.ver_os.trim());
+        }
+        if !id.device_model.trim().is_empty() {
+            req = req.header("x-device-model", id.device_model.trim());
+        }
+        for (k, v) in &id.extra_headers {
+            if !k.trim().is_empty() && !v.trim().is_empty() {
+                req = req.header(k.trim(), v.trim());
+            }
+        }
     } else {
-        ("Happ/4.6.0/linux", "Linux")
-    };
+        let hwid = deterministic_device_hwid();
+        let (ua, dev_os) = if cfg!(windows) {
+            ("Happ/4.6.0/windows", "Windows")
+        } else {
+            ("Happ/4.6.0/linux", "Linux")
+        };
+        req = req
+            .header("User-Agent", ua)
+            .header("x-hwid", &hwid)
+            .header("x-device-os", dev_os)
+            .header("x-ver-os", "11")
+            .header("x-device-model", "PC");
+    }
 
-    let resp = client
-        .get(parsed.clone())
-        .header("User-Agent", ua)
-        .header("Accept", "*/*")
-        .header("x-hwid", &hwid)
-        .header("x-device-os", dev_os)
-        .header("x-ver-os", "11")
-        .header("x-device-model", "PC")
+    let resp = req
         .send()
         .await
-        .map_err(|e| ZhubError::Network(format!("subscription request failed: {e}")))?;
+        .map_err(|e| subscription_http_error("subscription request failed", e))?;
 
     if !resp.status().is_success() {
         return Err(ZhubError::Network(format!(
@@ -4045,7 +4762,7 @@ pub async fn fetch_subscription_with_meta(
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let bytes =
-            chunk.map_err(|e| ZhubError::Network(format!("failed reading subscription: {e}")))?;
+            chunk.map_err(|e| subscription_http_error("failed reading subscription", e))?;
         if body.len().saturating_add(bytes.len()) > MAX_SUBSCRIPTION_BYTES {
             return Err(ZhubError::Network(
                 format!(
@@ -4092,6 +4809,15 @@ pub async fn import_smart_with_meta(
     text: &str,
     default_name: Option<&str>,
 ) -> ZhubResult<(Vec<VpnProfileSecret>, Vec<String>, Vec<SubscriptionMeta>)> {
+    import_smart_with_meta_as(text, default_name, None).await
+}
+
+pub async fn import_smart_with_meta_as(
+    text: &str,
+    default_name: Option<&str>,
+    identity: Option<&crate::sub_proxy::DeviceIdentity>,
+) -> ZhubResult<(Vec<VpnProfileSecret>, Vec<String>, Vec<SubscriptionMeta>)> {
+    check_import_text_size(text)?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(ZhubError::validation("import", "input is empty"));
@@ -4120,7 +4846,7 @@ pub async fn import_smart_with_meta(
             .to_ascii_lowercase()
             .starts_with("vpn://");
 
-    if trimmed.contains("[Interface]")
+    if has_interface_header(trimmed)
         || OVPN_DETECT_RE.is_match(trimmed)
         || trimmed.starts_with('{')
         || trimmed.starts_with('[')
@@ -4198,18 +4924,21 @@ pub async fn import_smart_with_meta(
             && crypt_lines.is_empty();
 
         if sub_urls.len() > MAX_SMART_SUBSCRIPTIONS {
-            for extra in sub_urls.drain(MAX_SMART_SUBSCRIPTIONS..) {
+            for (offset, extra) in sub_urls.drain(MAX_SMART_SUBSCRIPTIONS..).enumerate() {
+                let label = subscription_issue_label(&extra, MAX_SMART_SUBSCRIPTIONS + offset + 1);
                 all_rejected.push(format!(
-                    "{extra}: skipped (max {MAX_SMART_SUBSCRIPTIONS} subscriptions per import)"
+                    "{label}: skipped (max {MAX_SMART_SUBSCRIPTIONS} subscriptions per import)"
                 ));
             }
         }
 
         let single_sub = sub_urls.len() == 1;
-        let futures = sub_urls.iter().map(|u| fetch_subscription_with_meta(u));
+        let futures = sub_urls
+            .iter()
+            .map(|u| fetch_subscription_with_meta_as(u, identity));
         let results = futures_util::future::join_all(futures).await;
 
-        for (url, res) in sub_urls.into_iter().zip(results.into_iter()) {
+        for (index, (url, res)) in sub_urls.into_iter().zip(results).enumerate() {
             match res {
                 Ok((mut ps, mut rj, meta)) => {
                     all_metas.push(meta);
@@ -4227,7 +4956,7 @@ pub async fn import_smart_with_meta(
                     if single_sub_only {
                         return Err(err);
                     }
-                    let label = display_host_for_url(&url).unwrap_or_else(|| "subscription".to_string());
+                    let label = subscription_issue_label(&url, index + 1);
                     all_rejected.push(format!("{label}: {err}"));
                 }
             }
@@ -4307,7 +5036,14 @@ pub async fn import_smart(
     Ok((profiles, rejected))
 }
 
+fn supports_utls_outbound_type(out_type: &str) -> bool {
+    !matches!(out_type, "hysteria2" | "hysteria" | "tuic")
+}
+
 fn is_tcp_only_profile(profile: &VpnProfileSecret) -> bool {
+    if profile.id.starts_with("warp-masque-") {
+        return true;
+    }
     match profile.kind.as_str() {
         "http" | "ssh" => true,
         "socks" => {
@@ -4470,29 +5206,48 @@ pub fn build_singbox_config(
     } else {
         json!({ "type": "udp", "tag": "dns", "server": "1.1.1.1", "detour": "vpn" })
     };
+    let dns_final = if default_route == "vpn" { "dns" } else { "bootstrap" };
     cfg.insert(
         "dns".to_string(),
         json!({
             "servers": [
                 primary_dns,
-                { "type": "udp", "tag": "bootstrap", "server": "1.1.1.1" }
+                { "type": "local", "tag": "bootstrap" }
             ],
-            "final": "dns"
+            "final": dns_final
         }),
     );
 
-    let tun_addresses = if is_linux_ipv6_disabled() {
-        json!(["172.29.209.1/30"])
+    let include_ipv6_tun = if cfg!(target_os = "linux") {
+        !is_linux_ipv6_disabled()
+    } else if cfg!(windows) {
+        #[cfg(windows)]
+        {
+            crate::platform::windows_has_ipv6_default_route()
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
     } else {
+        true
+    };
+    let tun_addresses = if include_ipv6_tun {
         json!(["172.29.209.1/30", "fd77:7a68:7562::1/126"])
+    } else {
+        json!(["172.29.209.1/30"])
     };
     let mut tun_inbound = Map::new();
     tun_inbound.insert("type".to_string(), json!("tun"));
     tun_inbound.insert("tag".to_string(), json!("tun"));
     tun_inbound.insert("interface_name".to_string(), json!("zh-tun"));
     tun_inbound.insert("address".to_string(), tun_addresses);
+    tun_inbound.insert("mtu".to_string(), json!(1280));
     tun_inbound.insert("auto_route".to_string(), json!(true));
     tun_inbound.insert("strict_route".to_string(), json!(true));
+    if cfg!(windows) {
+        tun_inbound.insert("stack".to_string(), json!("mixed"));
+    }
     if cfg!(target_os = "linux") {
         tun_inbound.insert("auto_redirect".to_string(), json!(true));
     }
@@ -4531,6 +5286,14 @@ pub fn build_singbox_config(
                 .clone()
                 .and_then(|v| v.as_object().cloned())
                 .ok_or_else(|| ZhubError::Config("VPN profile is missing outbound".to_string()))?;
+            // QUIC-based outbounds (hysteria2, hysteria, tuic) do not support uTLS in sing-box
+            // and fail at runtime with "unsupported usage for uTLS". Strip it for saved profiles.
+            let out_type = out.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if !supports_utls_outbound_type(&out_type) {
+                if let Some(tls_map) = out.get_mut("tls").and_then(|v| v.as_object_mut()) {
+                    tls_map.remove("utls");
+                }
+            }
             // Imported clients may serialize the Go uTLS ID instead of the sing-box name.
             // Normalize at runtime so already saved profiles work without reimport.
             if let Some(fp) = out.get_mut("tls").and_then(|tls| tls.pointer_mut("/utls/fingerprint")) {
@@ -4798,7 +5561,20 @@ mod tests {
             assert!(cfg["inbounds"][1].get("auto_redirect").is_none());
         }
 
+        assert_eq!(cfg["dns"]["final"], "bootstrap");
+        assert_eq!(cfg_auto["dns"]["final"], "dns");
         assert!(build_singbox_config(&profiles[0], &[], None, "invalid").is_err());
+
+        // QUIC outbounds (hysteria2/hysteria/tuic) must never emit tls.utls (sing-box rejects uTLS on QUIC).
+        let (hy_profiles, _) =
+            import_profiles_report("hy2://pw123@hy.example.com:443?sni=hy.example.com&fp=chrome#HyNode", None)
+                .unwrap();
+        assert!(hy_profiles[0].outbound.as_ref().unwrap()["tls"].get("utls").is_none());
+        let mut legacy_hy = hy_profiles[0].clone();
+        legacy_hy.outbound.as_mut().unwrap()["tls"]["utls"] =
+            json!({ "enabled": true, "fingerprint": "chrome" });
+        let hy_cfg = build_singbox_config(&legacy_hy, &[], None, "vpn").unwrap();
+        assert!(hy_cfg["outbounds"][1]["tls"].get("utls").is_none());
     }
 
     #[tokio::test]

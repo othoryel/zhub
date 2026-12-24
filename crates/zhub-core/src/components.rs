@@ -15,7 +15,7 @@ const AWG: &str = if cfg!(windows) {
 const OVPN: &str = "https://api.github.com/repos/OpenVPN/openvpn/releases/latest";
 
 fn version(s: &str) -> Option<String> {
-    regex::Regex::new(r"\b[vV]?(\d+\.\d+(?:\.\d+){0,2})\b")
+    regex::Regex::new(r"\b[vV]?(\d+\.\d+(?:\.\d+){0,2}(?:-lx\.\d+)?)\b")
         .ok()?
         .captures(s)?
         .get(1)
@@ -73,6 +73,10 @@ pub async fn versions(paths: &AppPaths, online: bool) -> Result<Value, String> {
         let client = client.clone();
         async move {
             let found = bin.is_some();
+            let needs_lx_upgrade = id == "singbox"
+                && bin
+                    .as_deref()
+                    .is_some_and(|p| !platform::singbox_supports_native_awg(p));
             let current = installed_version(id, bin).await;
             let latest = if online {
                 updater::fetch_release_latest(&client, url, id)
@@ -82,10 +86,11 @@ pub async fn versions(paths: &AppPaths, online: bool) -> Result<Value, String> {
             } else {
                 None
             };
-            let update = current
-                .as_ref()
-                .zip(latest.as_ref())
-                .is_some_and(|(a, b)| updater::is_newer_version(a, b));
+            let update = needs_lx_upgrade
+                || current
+                    .as_ref()
+                    .zip(latest.as_ref())
+                    .is_some_and(|(a, b)| updater::is_newer_version(a, b));
             json!({"found":found,"current":current,"latest":latest,"update":update})
         }
     };
@@ -229,6 +234,48 @@ pub async fn install(id: &str) -> Result<(), String> {
     } else {
         Err(format!("Installer: {status}"))
     }
+}
+
+#[cfg(windows)]
+pub async fn uninstall_amneziawg() -> Result<(), String> {
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$roots = @(
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)
+$item = Get-ItemProperty $roots -ErrorAction SilentlyContinue |
+    Where-Object { $_.DisplayName -like 'AmneziaWG*' } |
+    Select-Object -First 1
+if (-not $item) { exit 0 }
+$code = $item.PSChildName
+if ($code -match '^\{[0-9A-Fa-f-]+\}$') {
+    $p = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList @('/x', $code, '/qn', '/norestart') -Wait -PassThru -WindowStyle Hidden
+    if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010 -and $p.ExitCode -ne 1605) { exit $p.ExitCode }
+}
+exit 0
+"#;
+    let out = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(0x08000000)
+        .output()
+        .await
+        .map_err(|e| format!("Failed to launch uninstaller: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("AmneziaWG uninstall failed ({})", out.status)
+        } else {
+            stderr
+        })
+    }
+}
+
+#[cfg(not(windows))]
+pub async fn uninstall_amneziawg() -> Result<(), String> {
+    Err("Uninstalling AmneziaWG automatically is only supported on Windows".into())
 }
 
 #[cfg(not(windows))]

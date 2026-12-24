@@ -1,3 +1,4 @@
+import { isGeneratedWarp, warpStatus } from '../utils/warpStatus';
 import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
@@ -206,27 +207,31 @@ export function HomePage() {
   const combined = viewTab === 'combined';
   const zap = combined || viewTab === 'zapret';
   const vpn = combined || isVpnContext;
-  const compatible = state.profiles.filter((p) => acceptsCombined(p.kind));
+  const compatible = state.profiles.filter((p) => acceptsCombined(p.kind, p.native_only));
   const engineLabel = state.zapret_engine === 'zapret2' ? 'Zapret 2' : 'Zapret 1';
   const isBusy = Boolean(state.busy) || switchingMode || state.scan.running;
   const activeStrategyObj = state.strategies.find((s) => s.id === state.active_strategy);
   const activeRating = state.ratings[state.active_strategy];
 
   const pick = (both: boolean) => {
-    const list = both ? compatible : state.profiles;
+    // Keep an explicitly selected profile even when the requested mode is
+    // incompatible. Filtering it out would silently change the VPN peer.
+    const list = state.profiles;
     return (
       [state.active_profile, selectedVpnId, selectedCombined, state.combined_profile]
         .map((id) => list.find((p) => p.id === id))
-        .find(Boolean) ?? list[0]
+        .find(Boolean) ?? (both ? compatible[0] ?? list[0] : list[0])
     );
   };
   const chosenVpnProfile = pick(combined);
-  const vpnSelectOptions: SelectOption[] = (combined ? compatible : state.profiles).map((p) => ({
+  const selectedAcceptsCombined = chosenVpnProfile
+    ? acceptsCombined(chosenVpnProfile.kind, chosenVpnProfile.native_only) : false;
+  const vpnSelectOptions: SelectOption[] = state.profiles.map((p) => ({
     value: p.id,
     label: p.name,
     description:
       p.ping?.ok && p.ping.ms !== null
-        ? `${p.kind} · ${p.ping.ms} ${t(lang, 'common.ms')}`
+        ? `${p.kind} · ${p.ping.method ?? 'ICMP'} ${p.ping.ms} ${t(lang, 'common.ms')}`
         : `${p.kind}${p.server ? ` · ${p.server}` : ''}`,
   }));
 
@@ -237,15 +242,12 @@ export function HomePage() {
       setSettingsTab('engine');
       return;
     }
-    if (
-      target === 'combined' &&
-      state.mode === 'vpn' &&
-      state.profiles.some((p) => p.id === state.active_profile && !acceptsCombined(p.kind))
-    ) {
+    const server = id || pick(target === 'combined')?.id;
+    const profile = state.profiles.find((p) => p.id === server);
+    if (target === 'combined' && profile && !acceptsCombined(profile.kind, profile.native_only)) {
       showToast(t(lang, 'combined.profileHelp'), 'info');
       return;
     }
-    const server = id || pick(target === 'combined')?.id;
     if ((target === 'combined' || target === 'vpn') && !server) {
       showToast(
         t(lang, target === 'combined' ? 'combined.profileNeeded' : 'home.vpnAddProfileHint'),
@@ -314,7 +316,10 @@ export function HomePage() {
     }
   };
 
+  const checkingNow = checking || state.busy === 'check';
+
   const handleCheckNow = async () => {
+    if (checkingNow || checkingId !== null || state.scan.running) return;
     setChecking(true);
     try {
       await runCheck(null, false);
@@ -324,7 +329,7 @@ export function HomePage() {
   };
 
   const handleCheckOne = async (id: string) => {
-    if (checking || checkingId !== null || state.scan.running) return;
+    if (checkingNow || checkingId !== null || state.scan.running) return;
     setCheckingId(id);
     try {
       await runCheck([id], false);
@@ -343,9 +348,10 @@ export function HomePage() {
     }
   };
 
+  const activeWarp = running && vpn && isGeneratedWarp(state.active_profile) ? warpStatus(lang, state.masque_status) : null;
   const dialLabel = state.scan.running
     ? t(lang, 'strategies.scanning')
-    : running
+    : activeWarp ? activeWarp.started : running
       ? ru
         ? 'Включено'
         : 'Connected'
@@ -354,7 +360,7 @@ export function HomePage() {
         : 'Disconnected';
   const dialSublabel = state.scan.running
     ? activeStrategyObj?.name ?? engineLabel
-    : running
+    : activeWarp ? activeWarp.unverified : running
       ? combined
         ? `${engineLabel} + VPN`
         : zap
@@ -370,6 +376,8 @@ export function HomePage() {
 
   const usesVpn =
     state.combined_default_route === 'vpn' || state.combined_rules.some((r) => r.route === 'vpn');
+  const defaultDirect = state.combined_default_route === 'direct';
+  const saveAppRules = useZhubStore((s) => s.saveAppRules);
   const usesZapret =
     state.combined_default_route === 'zapret' ||
     state.combined_rules.some((r) => r.route === 'zapret');
@@ -384,7 +392,7 @@ export function HomePage() {
           ? 'Не выбраны приложения для Zapret'
           : 'No apps assigned to Zapret'
         : ru
-          ? 'Правила приложений'
+          ? 'Маршрутизация'
           : 'App routing';
 
   void nowTick;
@@ -506,7 +514,7 @@ export function HomePage() {
                   ? 'Включить выбранные компоненты'
                   : 'Start selected components'
             }
-            disabled={isBusy || (!zap && !vpn)}
+            disabled={isBusy || (!zap && !vpn) || (!running && combined && !!chosenVpnProfile && !selectedAcceptsCombined)}
             onToggle={() =>
               void start(running ? 'off' : combined ? 'combined' : zap ? 'zapret' : 'vpn')
             }
@@ -558,7 +566,7 @@ export function HomePage() {
                       options={vpnSelectOptions}
                       renderMenu={(choose) => (
                         <VpnServerMenu
-                          profiles={combined ? compatible : state.profiles}
+                          profiles={state.profiles}
                           selected={chosenVpnProfile.id}
                           choose={choose}
                         />
@@ -581,6 +589,37 @@ export function HomePage() {
                 ) : null}
               </div>
             </div>
+
+            {vpn && chosenVpnProfile && (
+              <div className="space-y-2 text-[12px] text-[var(--text-secondary)]">
+                {isGeneratedWarp(chosenVpnProfile.id) && <p>{ru ? 'Профиль типа WARP ZHub' : 'ZHub WARP profile type'}</p>}
+                {combined && !selectedAcceptsCombined && (
+                  <p className="text-[var(--status-warn)]">{t(lang, 'combined.profileHelp')}</p>
+                )}
+                {combined && selectedAcceptsCombined && !state.capabilities.singbox_found && (
+                  <p className="text-[var(--status-warn)]">{ru ? 'Для совместного режима нужен компонент sing-box.' : 'Combined mode requires the sing-box component.'}</p>
+                )}
+                {defaultDirect && (
+                  <div className="surface-card p-2 space-y-1">
+                    <p className="text-[var(--status-warn)] font-medium">{ru ? 'Маршрут по умолчанию: Напрямую' : 'Default route: Direct'}</p>
+                    <p>{ru ? 'Нативный VPN не применяет маршрут по умолчанию «Напрямую». Его изменение не меняет сохранённые исключения приложений и доменов и не делает нативный профиль совместимым с совместным режимом.' : 'Native VPN cannot apply a Direct default route. Changing it does not change any saved app/domain exceptions or make a native-only profile combined-compatible.'}</p>
+                    {state.mode === 'off' && (
+                      <Button size="sm" variant="secondary" disabled={isBusy}
+                        onClick={async () => {
+                          const current = useZhubStore.getState().state;
+                          if (isBusy || !current || current.busy || current.mode !== 'off'
+                            || current.combined_default_route !== 'direct') return;
+                          setSwitchingMode(true);
+                          try { await saveAppRules(current.combined_rules, 'vpn', true); }
+                          finally { setSwitchingMode(false); }
+                        }}>
+                        {ru ? 'Маршрут по умолчанию через VPN' : 'Set default route to VPN'}
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             <button
               type="button"
@@ -693,7 +732,7 @@ export function HomePage() {
                   <div className="flex items-center gap-1 shrink-0">
                     <span className="font-mono text-[11.5px] tabular-nums text-[var(--text-tertiary)] whitespace-nowrap">
                       {chosenVpnProfile?.ping?.ok && chosenVpnProfile.ping.ms !== null
-                        ? `${chosenVpnProfile.ping.ms} ${t(lang, 'common.ms')}`
+                        ? `${chosenVpnProfile.ping.method ?? 'ICMP'} ${chosenVpnProfile.ping.ms} ${t(lang, 'common.ms')}`
                         : chosenVpnProfile?.kind ?? '—'}
                     </span>
                     <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" strokeWidth={1.7} aria-hidden="true" />
@@ -875,11 +914,11 @@ export function HomePage() {
             <Button
               variant="secondary"
               size="sm"
-              disabled={checking || state.scan.running}
+              disabled={checkingNow || state.scan.running}
               onClick={handleCheckNow}
             >
               <RefreshCw
-                className={`w-3.5 h-3.5 ${checking ? 'animate-spin text-[var(--accent)]' : ''}`}
+                className={`w-3.5 h-3.5 ${checkingNow ? 'animate-spin text-[var(--accent)]' : ''}`}
                 strokeWidth={1.6}
                 aria-hidden="true"
               />
@@ -911,7 +950,7 @@ export function HomePage() {
               <button
                 key={row.id}
                 type="button"
-                disabled={checking || isRowChecking || state.scan.running}
+                disabled={checkingNow || isRowChecking || state.scan.running}
                 onClick={() => handleCheckOne(row.id)}
                 aria-label={`${t(lang, 'common.refresh')} ${row.name}`}
                 className="w-full px-4 py-2.5 flex items-center gap-3 text-left hover:bg-[var(--bg-hover)] transition-colors disabled:opacity-70 focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)]"

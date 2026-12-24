@@ -638,17 +638,45 @@ export function ServicesPage() {
       : [...state.monitored_services, id];
     void updateSettings({ monitored_services: next });
   };
+  const checkingNow = checkingAll || state.busy === 'check';
+
   const handleCheck = async (failedOnly: boolean) => {
-    if (checkingAll || checkingId !== null || state.scan.running) return;
+    if (checkingNow || checkingId !== null || state.scan.running) return;
+    let targetIds: string[] | null = null;
+    if (failedOnly) {
+      targetIds = filteredCatalog
+        .filter((item) => {
+          const health = summarizeServiceProbes(state.results[item.id] ?? []).health;
+          return health === 'fail' || health === 'degraded' || health === 'pending';
+        })
+        .map((item) => item.id);
+      if (targetIds.length === 0) {
+        useZhubStore
+          .getState()
+          .showToast(
+            ru ? 'Среди показанных сервисов нет сбоев' : 'No failed services in current view',
+            'info',
+          );
+        return;
+      }
+    } else if (!(filterTab === 'monitored' && !search.trim())) {
+      targetIds = filteredCatalog.map((item) => item.id);
+      if (targetIds.length === 0) {
+        useZhubStore
+          .getState()
+          .showToast(ru ? 'Нет сервисов для проверки' : 'No services to check', 'info');
+        return;
+      }
+    }
     setCheckingAll(true);
     try {
-      await runCheck(null, failedOnly);
+      await runCheck(targetIds, failedOnly);
     } finally {
       setCheckingAll(false);
     }
   };
   const handleCheckOne = async (id: string) => {
-    if (checkingAll || checkingId !== null || state.scan.running) return;
+    if (checkingNow || checkingId !== null || state.scan.running) return;
     setCheckingId(id);
     try {
       await runCheck([id], false);
@@ -751,12 +779,12 @@ export function ServicesPage() {
                   <Plus className="w-3.5 h-3.5" strokeWidth={1.7} aria-hidden="true" />
                   <span>{ru ? 'Добавить сайт' : 'Add site'}</span>
                 </Button>
-                <Button variant="secondary" size="sm" disabled={checkingAll || state.scan.running} onClick={() => handleCheck(true)}>
+                <Button variant="secondary" size="sm" disabled={checkingNow || state.scan.running} onClick={() => handleCheck(true)}>
                   {t(lang, 'services.checkFailed')}
                 </Button>
-                <Button variant="primary" size="sm" disabled={checkingAll || state.scan.running} onClick={() => handleCheck(false)}>
+                <Button variant="primary" size="sm" disabled={checkingNow || state.scan.running} onClick={() => handleCheck(false)}>
                   <RefreshCw
-                    className={`w-3.5 h-3.5 ${checkingAll ? 'animate-spin' : ''}`}
+                    className={`w-3.5 h-3.5 ${checkingNow ? 'animate-spin' : ''}`}
                     strokeWidth={1.6}
                     aria-hidden="true"
                   />
@@ -781,20 +809,46 @@ export function ServicesPage() {
                   { id: 'issues', label: filterTabLabels.issues, count: counts.issues },
                 ]}
               />
-              {(filterTab !== 'all' || search.trim() !== '') ? (
-                <span className="font-mono text-[11.5px] tabular-nums text-[var(--text-tertiary)] shrink-0">
-                  {ru
-                    ? `Показано ${filteredCatalog.length} из ${counts.all}`
-                    : `Showing ${filteredCatalog.length} of ${counts.all}`}
-                </span>
-              ) : null}
+              <div className="flex items-center gap-2 shrink-0">
+                {(filterTab !== 'all' || search.trim() !== '') ? (
+                  <span className="font-mono text-[11.5px] tabular-nums text-[var(--text-tertiary)] shrink-0">
+                    {ru
+                      ? `Показано ${filteredCatalog.length} из ${counts.all}`
+                      : `Showing ${filteredCatalog.length} of ${counts.all}`}
+                  </span>
+                ) : null}
+                {state.monitored_services.length > 0 ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setExpanded('');
+                      void updateSettings({ monitored_services: [] });
+                    }}
+                  >
+                    <span>{ru ? 'Скрыть все' : 'Hide all'}</span>
+                  </Button>
+                ) : (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      void updateSettings({
+                        monitored_services: state.catalog.map((c) => c.id),
+                      });
+                    }}
+                  >
+                    <span>{ru ? 'Выбрать все' : 'Select all'}</span>
+                  </Button>
+                )}
+              </div>
             </div>
           </div>
 
           {customSitesOpen ? <CustomDomains onAdded={reveal} /> : null}
 
           <SectionCard>
-            <div className="hidden md:grid md:grid-cols-[24px_28px_minmax(180px,1.3fr)_minmax(220px,1.8fr)_84px_34px_28px] items-center gap-3 px-4 py-2 border-b border-[var(--border-subtle)] text-[12px] font-medium text-[var(--text-tertiary)]">
+            <div className="hidden md:grid md:grid-cols-[24px_28px_minmax(0,1.3fr)_minmax(0,1.8fr)_84px_34px_28px] items-center gap-3 px-4 py-2 border-b border-[var(--border-subtle)] text-[12px] font-medium text-[var(--text-tertiary)]">
               <span aria-hidden="true" />
               <span aria-hidden="true" />
               <span className="truncate">{cols.service}</span>
@@ -850,7 +904,7 @@ export function ServicesPage() {
                   return (
                     <div
                       key={item.id}
-                      className="grid grid-cols-[24px_28px_1fr_auto_32px_28px] md:grid-cols-[24px_28px_minmax(180px,1.3fr)_minmax(220px,1.8fr)_84px_34px_28px] items-center gap-x-3 gap-y-1.5 px-4 py-3 hover:bg-[var(--bg-hover)] transition-colors"
+                      className="grid grid-cols-[24px_28px_1fr_auto_32px_28px] md:grid-cols-[24px_28px_minmax(0,1.3fr)_minmax(0,1.8fr)_84px_34px_28px] items-center gap-x-3 gap-y-1.5 px-4 py-3 hover:bg-[var(--bg-hover)] transition-colors"
                     >
                       <Tooltip content={ru ? 'Включать в общую проверку' : 'Include in checks'}>
                         <button
@@ -966,7 +1020,7 @@ export function ServicesPage() {
                         variant="ghost"
                         size="sm"
                         iconOnly
-                        disabled={isChecking || checkingAll || state.scan.running}
+                        disabled={isChecking || checkingNow || state.scan.running}
                         onClick={() => handleCheckOne(item.id)}
                         aria-label={`${t(lang, 'common.refresh')} ${item.name}`}
                         tooltip={t(lang, 'common.refresh')}

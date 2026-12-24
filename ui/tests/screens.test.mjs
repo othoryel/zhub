@@ -1,17 +1,12 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
-import { createServer } from 'vite';
+import { createOfflineSsrServer } from './offlineSsr.mjs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 let vite, store, sample;
 before(async () => {
-  vite = await createServer({
-    root: fileURLToPath(new URL('../', import.meta.url)),
-    server: { middlewareMode: true, hmr: false, watch: null },
-    configFile: false, esbuild: { jsx: 'automatic' }, appType: 'custom',
-  });
+  vite = await createOfflineSsrServer();
   const { api } = await vite.ssrLoadModule('/src/api.ts');
   sample = await api.getState();
   store = (await vite.ssrLoadModule('/src/store.ts')).useZhubStore;
@@ -44,10 +39,11 @@ for (const lang of ['ru', 'en']) {
     const caps = state.capabilities;
     Object.assign(caps, {openvpn_found:false, amneziawg_found:false, singbox_found:true});
     const html = await render('Vpn',lang,state);
-    assert.equal(html.match(/role="status"/g)?.length, 2);
+    assert.equal(html.match(/role="status"/g)?.length, 1);
     assert.match(html, /status-warn/);
     const prefix = lang === 'ru' ? 'Требуется' : 'Requires';
-    assert.ok(html.includes(prefix + ' OpenVPN') && html.includes(prefix + ' AmneziaWG'));
+    assert.ok(html.includes(prefix + ' OpenVPN'));
+    assert.ok(!html.includes(prefix + ' AmneziaWG'));
     Object.assign(caps, {openvpn_found:true, amneziawg_found:true});
     const ready = await render('Vpn',lang,state);
     assert.ok(!ready.includes('role="status"'));
@@ -190,7 +186,8 @@ test('adding a checked site reuses diagnostics and deleting it needs one save', 
 
 test('update bubble identifies the release and offers an in-app update in settings', async () => {
   const state = structuredClone(sample);
-  state.updates.zhub_latest = 'v1.2';
+  state.updates.zhub_latest = 'v1.2.4';
+  state.updates.zhub_installable_tag = 'v1.2.4';
   state.updates.zhub_update_available = true;
   const settings = await render('Settings','ru',state);
   const {UpdateBubble} = await vite.ssrLoadModule('/src/components/UpdateBubble.tsx');
@@ -199,6 +196,21 @@ test('update bubble identifies the release and offers an in-app update in settin
   assert.ok(bubble().includes('v1.2') && bubble().includes('проверяем файл'));
   state.updates.zhub_update_available = false;
   assert.equal(bubble(),'');
+});
+
+test('discovery without a verified matching installer never offers installation', async () => {
+  const {UpdateBubble} = await vite.ssrLoadModule('/src/components/UpdateBubble.tsx');
+  for (const verified of [undefined, null, 'v1.2.3']) {
+    const state = structuredClone(sample);
+    Object.assign(state.updates, {zhub_latest: 'v1.2.4', zhub_update_available: true});
+    if (verified === undefined) delete state.updates.zhub_installable_tag;
+    else state.updates.zhub_installable_tag = verified;
+    const settings = await render('Settings', 'en', state);
+    assert.ok(settings.includes('v1.2.4'), 'keep the release notice');
+    assert.ok(!settings.includes('Update ZHub'), 'do not promise installation');
+    assert.ok(settings.includes('Open release'), 'allow access to the official release page');
+    assert.equal(renderToStaticMarkup(createElement(UpdateBubble)), '', 'do not prepare a package');
+  }
 });
 
 test('ZapretHubPage and AddressCheck render cleanly in ru and en', async () => {
@@ -315,12 +327,12 @@ test('StrategiesPage renders safely with null state before hydrating', async () 
   assert.ok(full.includes('Автопроверка и автоподбор стратегии'));
 });
 
-test('VpnPage renders single WARP (AmneziaWG) button without free labels in ru and en', async () => {
+test('VpnPage renders single WARP Generator button without free labels in ru and en', async () => {
   for (const lang of ['ru', 'en']) {
     const state = structuredClone(sample);
     state.ui_prefs.language = lang;
     const html = await render('Vpn', lang, state);
-    assert.ok(html.includes('WARP (AmneziaWG)'));
+    assert.ok(html.includes(lang === 'ru' ? 'Генератор WARP' : 'WARP Generator'));
     assert.ok(!html.includes('>WARP<'));
     assert.ok(!html.includes('бесплатно'));
     assert.ok(!html.includes('Create free WARP'));
@@ -336,4 +348,169 @@ test('AppsPage renders app name and path in separate stacked rows', async () => 
   assert.ok(html.includes('flex-col gap-0.5'));
   assert.ok(html.includes('PioneerGame.exe'));
   assert.doesNotMatch(html, />undefined<|>NaN</);
+});
+
+test('WARP reports ICMP and engine state separately from tunnel verification', async () => {
+  const state = structuredClone(sample);
+  state.capabilities.singbox_found = true;
+  state.profiles = [{id:'warp-awg-fixture', kind:'wireguard', name:'WARP test',
+    server:'192.0.2.1', port:1234, ping:{ok:true, ms:10, error:'', tested_at:0}}];
+  for (const lang of ['en', 'ru']) {
+    state.mode = 'off';
+    state.active_profile = null;
+    const idle = await render('Vpn', lang, state);
+    assert.ok(idle.includes('ICMP'));
+    const unverified = lang === 'ru' ? '\u0422\u0443\u043d\u043d\u0435\u043b\u044c WARP \u043d\u0435 \u043f\u0440\u043e\u0432\u0435\u0440\u0435\u043d' : 'WARP tunnel not verified';
+    assert.ok(!idle.includes(unverified));
+    state.mode = 'vpn';
+    state.active_profile = state.profiles[0].id;
+    const active = await render('Vpn', lang, state);
+    assert.ok(active.includes(unverified));
+    assert.ok((await render('Home', lang, state)).includes(unverified));
+    state.profiles[0].ping = null;
+    assert.ok((await render('Vpn', lang, state)).includes(unverified));
+    state.profiles[0].ping = {ok:true, ms:10, error:'', tested_at:0};
+  }
+});
+
+test('WARP store reports creation prerequisites and does not claim a handshake', async (ctx) => {
+  const { api } = await vite.ssrLoadModule('/src/api.ts');
+  const state = structuredClone(sample);
+  state.ui_prefs.language = 'en';
+  state.capabilities.singbox_found = false;
+  state.mode = 'off';
+  state.active_profile = null;
+  const previous = store.getState();
+  const notices = [];
+  ctx.mock.method(api, 'generateWarpProfile', async () => state);
+  ctx.mock.method(api, 'connectVpn', async () => ({ ...state, mode: 'vpn', active_profile: 'warp-fixture' }));
+  try {
+    store.setState({ state, lang: 'en', showToast: (text) => notices.push(text) });
+    assert.equal(await store.getState().generateWarpProfile(), true);
+    assert.match(notices.at(-1), /created.*install sing-box/);
+    state.capabilities.singbox_found = true;
+    await store.getState().generateWarpProfile();
+    assert.doesNotMatch(notices.at(-1), /install/);
+    await store.getState().connectVpn('warp-fixture');
+    assert.match(notices.at(-1), /Client started.*WARP tunnel not verified/);
+  } finally {
+    store.setState(previous, true);
+  }
+});
+test('MASQUE separates verified transport from reconnecting and ordinary WireGuard', async () => {
+  const state = structuredClone(sample);
+  state.capabilities.singbox_found = true;
+  state.profiles = [{id:'warp-masque-test',kind:'masque',name:'WARP',server:'162.159.197.2',port:443,ping:null}];
+  state.mode = 'vpn';
+  state.active_profile = state.profiles[0].id;
+  for (const [status, label] of [['h3','HTTP/3'],['h2','HTTP/2'],['reconnecting','Reconnecting WARP']]) {
+    state.masque_status = status;
+    for (const page of ['Vpn','Home']) {
+      const html = await render(page,'en',state);
+      assert.ok(html.includes(label), page + ' ' + label);
+      assert.equal(html.includes('Tunnel verified'), status !== 'reconnecting');
+    }
+  }
+});
+
+test('Zapret builder includes game ports only when selected and normalizes custom targets', async () => {
+  const { buildZapret1Config, buildZapret1Import, buildZapret2Preset } = await vite.ssrLoadModule('/src/pages/ZapretConfigPage.tsx');
+  for (const games of [false, true]) {
+    const options = {
+      targets: { youtube: true, discord: true, general: true, games, custom: true },
+      method: 'multisplit_seqovl', fooling: 'none', fakePacket: 'tls_google',
+      customDomainsRaw: 'https://Example.org/path,example.org,not-a-domain',
+    };
+    const first = buildZapret1Config(options);
+    const second = buildZapret2Preset(options);
+    assert.match(buildZapret1Import(first), /\/opt\/zapret\/files\/fake\//);
+    assert.equal(first.nfqws_ports_udp.includes('1024-65535'), games);
+    assert.equal(second.includes('%GameFilterTCP%'), games);
+    assert.equal(second.includes('%GameFilterUDP%'), games);
+    assert.equal(second.includes('ipset-all.txt'), games);
+    assert.ok(first.rules.some(rule => rule.hostlist_domains === 'example.org'));
+    assert.match(second, /--hostlist-domains=example\.org /);
+    assert.doesNotMatch(second, /not-a-domain/);
+  }
+});
+test('native updater honors the local Linux installation method before offering a download', async () => {
+  const {UpdateBubble} = await vite.ssrLoadModule('/src/components/UpdateBubble.tsx');
+  for (const [platform, method, note, native] of [
+    ['linux','package_manager','Use your package manager to update this installation.',false],
+    ['linux','manual','Update this copy manually.',false],
+    ['linux','missing_pkexec','Install pkexec to enable in-app updates.',false],
+    ['linux',undefined,'Update this copy manually.',false],
+    ['linux','future_value','Update this copy manually.',false],
+    ['linux','native','',true],
+    ['windows','native','',true],
+    ['windows',undefined,'',true],
+    ['unknown','native','Update this copy manually.',false],
+  ]) {
+    const state = structuredClone(sample);
+    state.platform = platform;
+    Object.assign(state.updates, {zhub_latest:'v1.2.4', zhub_installable_tag:'v1.2.4', zhub_update_available:true});
+    if (method === undefined) delete state.capabilities.app_update_method;
+    else state.capabilities.app_update_method = method;
+    const settings = await render('Settings','en',state);
+    const bubble = renderToStaticMarkup(createElement(UpdateBubble));
+    assert.equal(settings.includes('Update ZHub'),native, platform + ': ' + method);
+    assert.equal(bubble.includes('v1.2.4'),native, 'never mount the downloader for ' + method);
+    if (!native) {
+      assert.ok(settings.includes(note),method);
+      assert.ok(settings.includes('Open release'),method);
+    }
+  }
+});
+
+test('imported AWG offers an explicit VPN-only choice without silently changing active protection', async () => {
+  const state = structuredClone(sample);
+  state.profiles = [{kind: 'amneziawg', id: 'fixture', name: 'Local test', server: 'example.invalid', port: 51820, ping: null}];
+  state.ui_prefs.language = 'en';
+  Object.assign(state.capabilities, {amneziawg_found: true, singbox_found: true});
+  for (const mode of ['zapret', 'combined']) {
+    state.mode = mode;
+    const html = await render('Vpn', 'en', state);
+    assert.ok(html.includes('VPN only (turn off Zapret)'));
+  }
+  state.mode = 'off';
+  assert.ok(!(await render('Vpn', 'en', state)).includes('VPN only (turn off Zapret)'));
+  const {chooseVpnAction} = await vite.ssrLoadModule('/src/pages/VpnPage.tsx');
+  assert.equal(chooseVpnAction('amneziawg','zapret',false), 'combined');
+  assert.equal(chooseVpnAction('amneziawg','combined',true), 'vpn');
+  assert.equal(chooseVpnAction('amneziawg','zapret',true), 'vpn');
+  assert.equal(chooseVpnAction('amneziawg','off',false), 'vpn');
+});
+
+test('default VPN does not visually hide saved Direct application or domain exceptions', async () => {
+  const state = structuredClone(sample);
+  state.mode = 'off';
+  state.combined_default_route = 'vpn';
+  state.combined_rules = [{process:'saved-manual-fixture.exe',route:'direct'}];
+  state.domain_rules = [{domain_suffix:'private-test.invalid', route:'direct',source:'manual'}];
+  const html = await render('Apps','en',state);
+  assert.match(html,/Saved Direct exceptions: 1 app, 1 domain/);
+  assert.match(html,/saved-manual-fixture\.exe/);
+  assert.match(html,/private-test\.invalid/);
+  assert.ok(html.includes('aria-label="Set VPN for saved-manual-fixture.exe"'));
+  assert.ok(html.includes('aria-label="Set VPN for private-test.invalid"'));
+});
+
+test('Home preserves the selected imported native AWG in combined view and explains actual compatibility', async () => {
+  const state = structuredClone(sample);
+  state.mode = 'off';
+  state.combined_default_route = 'direct';
+  state.profiles = [
+    {id:'imported-fixture',name:'WARP imported fixture',kind:'amneziawg',native_only:true,server:'example.invalid',port:51820,ping:null},
+    {id:'warp-generated-fixture',name:'Built in WARP fixture',kind:'wireguard',server:'example.invalid',port:51820,ping:null},
+  ];
+  state.combined_profile = 'imported-fixture';
+  const init = store.getInitialState();
+  const old = {homeTab:init.homeTab, combinedChoice:init.combinedChoice};
+  try {
+    Object.assign(init,{homeTab:'combined',combinedChoice:'imported-fixture'});
+    const html = await render('Home','en',state);
+    assert.match(html,/native VPN component support VPN-only/);
+    assert.match(html,/Default route: Direct/);
+    assert.match(html,/Set default route to VPN/);
+  } finally { Object.assign(init,old); }
 });

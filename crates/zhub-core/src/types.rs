@@ -5,9 +5,22 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const ZHUB_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AppUpdateMethod {
+    Native,
+    PackageManager,
+    MissingPkexec,
+    #[default]
+    #[serde(other)]
+    Manual,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub struct Capabilities {
+    #[serde(default)]
+    pub app_update_method: AppUpdateMethod,
     pub zapret: bool,
     pub vpn: bool,
     pub is_admin: bool,
@@ -117,6 +130,10 @@ pub struct DownloadProgress {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub struct PingResult {
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub method: String,
     pub ok: bool,
     pub ms: Option<u32>,
     pub error: String,
@@ -138,6 +155,10 @@ pub struct VpnProfileSummary {
     pub subscription_id: Option<String>,
     #[serde(default)]
     pub source_host: Option<String>,
+    /// Config compatibility only, not a component/connection health verdict.
+    /// No part of the private configuration is serialized in this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_only: Option<bool>,
 }
 
 /// Deterministic 16-hex-char identifier for a subscription URL (SHA-256 of normalized URL).
@@ -171,15 +192,46 @@ pub fn display_host_for_url(url: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub struct AwgJunkConfig {
     pub jc: u8,
     pub jmin: u16,
     pub jmax: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i2: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i5: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub struct WarpGeneratorOptions {
+    #[serde(default)]
+    pub variant: Option<String>,
+    #[serde(default)]
+    pub server: Option<String>,
+    #[serde(default)]
+    pub dns: Option<String>,
+    #[serde(default)]
+    pub mtu: Option<u16>,
+    #[serde(default)]
+    pub ipv6: Option<bool>,
+    #[serde(default)]
+    pub keepalive: Option<u16>,
+    #[serde(default)]
+    pub custom_sni: Option<String>,
+    #[serde(default)]
+    pub custom_i1: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "snake_case")]
 pub struct VpnProfileSecret {
     pub id: String,
@@ -303,6 +355,16 @@ impl VpnProfileSecret {
             source_group: self.source_group.clone(),
             subscription_id,
             source_host,
+            native_only: match self.kind.as_str() {
+                "openvpn" => Some(true),
+                "amneziawg" => Some(
+                    crate::vpn::validate_saved_native_profile(self).is_err()
+                    || self.awg_config.as_deref()
+                        .and_then(crate::warp_relay::parse_awg_for_singbox)
+                        .is_none()
+                ),
+                _ => None,
+            },
         }
     }
 }
@@ -392,6 +454,9 @@ pub struct UpdateStatus {
     pub zhub_current: String,
     pub zhub_latest: Option<String>,
     pub zhub_update_available: bool,
+    /// A newer tag is installable only when this host's release asset was verified.
+    #[serde(default)]
+    pub zhub_installable_tag: Option<String>,
     pub zhub_release_url: String,
     pub zhub_release_notes: String,
     pub zapret_installed: Option<String>,
@@ -421,6 +486,7 @@ impl Default for UpdateStatus {
             zhub_current: ZHUB_VERSION.to_string(),
             zhub_latest: None,
             zhub_update_available: false,
+            zhub_installable_tag: None,
             zhub_release_url: "https://github.com/othoryel/zhub/releases".to_string(),
             zhub_release_notes: String::new(),
             zapret_installed: None,
@@ -835,6 +901,18 @@ impl Default for AutostartReport {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub struct ConflictTarget {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub process: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub struct DiagnosticItem {
@@ -843,6 +921,8 @@ pub struct DiagnosticItem {
     pub ok: bool,
     pub detail: String,
     pub severity: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<ConflictTarget>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1073,6 +1153,14 @@ fn default_tg_proxy_fallback_cf() -> bool {
     true
 }
 
+fn default_tg_proxy_cf_mode() -> String {
+    "fallback".to_string()
+}
+
+fn default_tg_proxy_media_via_cf() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub struct TgProxySettings {
@@ -1088,6 +1176,16 @@ pub struct TgProxySettings {
     pub fallback_cfproxy: bool,
     #[serde(default)]
     pub custom_cf_domains: Vec<String>,
+    #[serde(default = "default_tg_proxy_cf_mode")]
+    pub cf_mode: String,
+    #[serde(default = "default_tg_proxy_media_via_cf")]
+    pub media_via_cf: bool,
+    #[serde(default)]
+    pub cf_no_secure: bool,
+    #[serde(default)]
+    pub cf_worker_domains: Vec<String>,
+    #[serde(default)]
+    pub disable_tcp_fallback: bool,
     #[serde(default = "default_true")]
     pub tele2drive_bridge: bool,
 }
@@ -1101,6 +1199,11 @@ impl Default for TgProxySettings {
             secret: String::new(),
             fallback_cfproxy: default_tg_proxy_fallback_cf(),
             custom_cf_domains: Vec::new(),
+            cf_mode: default_tg_proxy_cf_mode(),
+            media_via_cf: default_tg_proxy_media_via_cf(),
+            cf_no_secure: false,
+            cf_worker_domains: Vec::new(),
+            disable_tcp_fallback: false,
             tele2drive_bridge: true,
         }
     }
@@ -1115,6 +1218,11 @@ pub struct TgProxySettingsPatch {
     pub secret: Option<String>,
     pub fallback_cfproxy: Option<bool>,
     pub custom_cf_domains: Option<Vec<String>>,
+    pub cf_mode: Option<String>,
+    pub media_via_cf: Option<bool>,
+    pub cf_no_secure: Option<bool>,
+    pub cf_worker_domains: Option<Vec<String>>,
+    pub disable_tcp_fallback: Option<bool>,
     pub tele2drive_bridge: Option<bool>,
 }
 
@@ -1286,6 +1394,8 @@ pub struct AppState {
     pub ratings: HashMap<String, StrategyRating>,
     pub scan: ScanProgress,
     pub profiles: Vec<VpnProfileSummary>,
+    #[serde(default)]
+    pub masque_status: Option<String>,
     pub active_profile: Option<String>,
     pub rules: Vec<AppRouteRule>,
     pub default_route: String,
@@ -1379,6 +1489,7 @@ impl Default for AppState {
             ratings: HashMap::new(),
             scan: ScanProgress::default(),
             profiles: Vec::new(),
+            masque_status: None,
             active_profile: None,
             rules: Vec::new(),
             default_route: "vpn".to_string(),

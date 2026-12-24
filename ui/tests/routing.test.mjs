@@ -3,8 +3,24 @@ import assert from 'node:assert/strict';
 import { missingSingbox, acceptsCombined, processKey, splitRules, validProcess, acceptState, normalizeDomainRule, validDomain } from '../src/utils/routing.ts';
 
 test('combined mode requires a built-in sing-box profile', () => {
-  for (const kind of ['openvpn', 'AmneziaWG']) assert.equal(acceptsCombined(kind), false);
+  assert.equal(acceptsCombined('openvpn'), false);
   for (const kind of ['vless', 'trojan', 'wireguard']) assert.equal(acceptsCombined(kind), true);
+  assert.equal(acceptsCombined('amneziawg', false), true);
+  assert.equal(acceptsCombined('amneziawg', true), false);
+  assert.equal(acceptsCombined('amneziawg'), false);
+});
+
+test('VPN can use native AmneziaWG while combined mode still needs sing-box', () => {
+  const state = {
+    capabilities: { singbox_found: false, amneziawg_found: true },
+    profiles: ['amneziawg', 'wireguard', 'masque'].map(kind => ({ id: kind, kind })),
+  };
+  assert.equal(missingSingbox(state, 'vpn', 'amneziawg'), false);
+  assert.equal(missingSingbox(state, 'combined', 'amneziawg'), true);
+  assert.equal(missingSingbox(state, 'vpn', 'wireguard'), true);
+  assert.equal(missingSingbox(state, 'vpn', 'masque'), true);
+  state.capabilities.amneziawg_found = false;
+  assert.equal(missingSingbox(state, 'vpn', 'amneziawg'), true);
 });
 
 test('both defaults send only exceptions to the other route', () => {
@@ -48,8 +64,8 @@ test('a missing sing-box blocks only the modes that need it', () => {
     profiles: ['openvpn', 'amneziawg', 'wireguard'].map(kind => ({ id: kind, kind })),
     combined_rules: [], combined_default_route: 'zapret',
   };
-  for (const id of ['openvpn', 'amneziawg']) assert.equal(missingSingbox(state, 'vpn', id), false);
-  assert.equal(missingSingbox(state, 'vpn', 'wireguard'), true);
+  assert.equal(missingSingbox(state, 'vpn', 'openvpn'), false);
+  for (const id of ['amneziawg', 'wireguard']) assert.equal(missingSingbox(state, 'vpn', id), true);
   assert.equal(missingSingbox(state, 'combined'), true);
   assert.equal(missingSingbox(state, 'zapret'), false);
   state.domain_rules = [{domain_suffix: 'example.org', route: 'direct'}];

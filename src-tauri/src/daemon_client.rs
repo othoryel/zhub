@@ -20,6 +20,8 @@ pub fn overlay_local_gui_state(
 ) {
     if daemon_connected {
         let local = local_manager.get_state();
+        // Installation ownership follows the GUI executable, never the privileged daemon.
+        state.capabilities.app_update_method = local.capabilities.app_update_method;
         state.detected_theme = local.detected_theme;
         state.ui_prefs = local.ui_prefs;
         state.autostart = local.autostart;
@@ -69,9 +71,23 @@ mod platform_impl {
     }
 }
 
+#[cfg(any(unix, test))]
+#[path = "daemon_links.rs"]
+mod links;
+
+#[cfg(any(unix, test))]
+#[path = "daemon_rpc_retry.rs"]
+mod retry;
+
+#[cfg(any(unix, test))]
+#[path = "daemon_exchange.rs"]
+mod exchange;
+
 #[cfg(unix)]
 mod platform_impl {
     use super::*;
+    use super::links::{DaemonLinks, EventAnnouncements};
+    use super::retry::Failure;
     use serde::de::DeserializeOwned;
     use serde::Deserialize;
     use serde_json::{json, Value};
@@ -106,13 +122,13 @@ mod platform_impl {
     }
 
     struct RpcConnection {
-        writer: AsyncMutex<OwnedWriteHalf>,
+        writer: AsyncMutex<Option<OwnedWriteHalf>>,
         pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<RpcResponse>>>>,
         closed: Arc<AtomicBool>,
     }
 
     pub struct LinuxDaemonClient {
-        connected: Arc<AtomicBool>,
+        links: DaemonLinks,
         conn: AsyncMutex<Option<Arc<RpcConnection>>>,
         active_path: RwLock<Option<PathBuf>>,
         next_id: AtomicU64,
@@ -135,6 +151,8 @@ mod platform_impl {
 
     fn timeout_for_method(method: &str) -> Duration {
         match method {
+            // Three bounded MASQUE attempts plus local VPN startup.
+            "connect_vpn" | "connect_combined" | "set_mode" => Duration::from_secs(75),
             "run_failover"
             | "apply_strategy"
             | "install_official_zapret"
@@ -198,10 +216,7 @@ mod platform_impl {
         })
     }
 
-    fn spawn_connection(
-        stream: UnixStream,
-        connected_flag: Arc<AtomicBool>,
-    ) -> Arc<RpcConnection> {
+    fn spawn_connection(stream: UnixStream) -> Arc<RpcConnection> {
         let (read_half, write_half) = stream.into_split();
         let pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<RpcResponse>>>> =
             Arc::new(StdMutex::new(HashMap::new()));
@@ -235,29 +250,25 @@ mod platform_impl {
             }
 
             closed_reader.store(true, Ordering::SeqCst);
-            connected_flag.store(false, Ordering::SeqCst);
             if let Ok(mut map) = pending_reader.lock() {
                 map.clear();
             }
         });
 
         Arc::new(RpcConnection {
-            writer: AsyncMutex::new(write_half),
+            writer: AsyncMutex::new(Some(write_half)),
             pending,
             closed,
         })
     }
 
-    async fn connect_and_ping_path(
-        path: &Path,
-        connected_flag: Arc<AtomicBool>,
-    ) -> Result<Arc<RpcConnection>, String> {
+    async fn connect_and_ping_path(path: &Path) -> Result<Arc<RpcConnection>, String> {
         let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(path))
             .await
             .map_err(|_| format!("connect timeout on {}", path.display()))?
             .map_err(|e| format!("connect failed on {}: {e}", path.display()))?;
 
-        let conn = spawn_connection(stream, connected_flag);
+        let conn = spawn_connection(stream);
         let (tx, rx) = oneshot::channel();
         {
             let mut map = conn.pending.lock().expect("pending lock");
@@ -266,7 +277,8 @@ mod platform_impl {
 
         let ping_req = b"{\"id\":0,\"method\":\"ping\",\"params\":{}}\n";
         {
-            let mut writer = conn.writer.lock().await;
+            let mut slot = conn.writer.lock().await;
+            let writer = slot.as_mut().ok_or("ping connection closed")?;
             writer
                 .write_all(ping_req)
                 .await
@@ -294,7 +306,7 @@ mod platform_impl {
     impl LinuxDaemonClient {
         pub fn new() -> Arc<Self> {
             Arc::new(Self {
-                connected: Arc::new(AtomicBool::new(false)),
+                links: DaemonLinks::default(),
                 conn: AsyncMutex::new(None),
                 active_path: RwLock::new(None),
                 next_id: AtomicU64::new(1),
@@ -303,7 +315,7 @@ mod platform_impl {
         }
 
         pub fn is_connected(&self) -> bool {
-            self.connected.load(Ordering::SeqCst)
+            self.links.connected()
         }
 
         async fn establish_connection(&self) -> Result<Arc<RpcConnection>, String> {
@@ -322,10 +334,9 @@ mod platform_impl {
                 if !path.exists() {
                     continue;
                 }
-                match connect_and_ping_path(&path, Arc::clone(&self.connected)).await {
+                match connect_and_ping_path(&path).await {
                     Ok(conn) => {
                         *self.active_path.write().await = Some(path.clone());
-                        self.connected.store(true, Ordering::SeqCst);
                         tracing::info!("connected to zhub-daemon at {}", path.display());
                         return Ok(conn);
                     }
@@ -336,7 +347,6 @@ mod platform_impl {
                 }
             }
 
-            self.connected.store(false, Ordering::SeqCst);
             Err(last_err)
         }
 
@@ -348,6 +358,7 @@ mod platform_impl {
                 }
             }
             let fresh = self.establish_connection().await?;
+            self.links.set_rpc(Some(Arc::clone(&fresh.closed)));
             *slot = Some(Arc::clone(&fresh));
             Ok(fresh)
         }
@@ -355,7 +366,16 @@ mod platform_impl {
         async fn invalidate_connection(&self) {
             let mut slot = self.conn.lock().await;
             *slot = None;
-            self.connected.store(false, Ordering::SeqCst);
+            self.links.set_rpc(None);
+        }
+
+        async fn invalidate_if_current(&self, failed: &Arc<RpcConnection>) {
+            let mut slot = self.conn.lock().await;
+            // Another RPC may already have installed a fresh connection.
+            if slot.as_ref().is_some_and(|active| Arc::ptr_eq(active, failed)) {
+                *slot = None;
+                self.links.set_rpc(None);
+            }
         }
 
         pub async fn reconnect(&self) -> bool {
@@ -372,49 +392,21 @@ mod platform_impl {
             conn: &Arc<RpcConnection>,
             method: &str,
             params: &Value,
-        ) -> Result<RpcResponse, (bool, String)> {
+        ) -> Result<RpcResponse, Failure> {
+            let deadline = tokio::time::Instant::now() + timeout_for_method(method);
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let req_line = serde_json::to_string(&json!({
                 "id": id,
                 "method": method,
                 "params": params,
             }))
-            .map_err(|e| (false, format!("failed to serialize RPC request: {e}")))?;
+            .map_err(|e| Failure::NotSent(format!("failed to serialize RPC request: {e}")))?;
 
-            let (tx, rx) = oneshot::channel();
-            {
-                let mut map = conn.pending.lock().expect("pending lock");
-                map.insert(id, tx);
-            }
-
-            let write_res = {
-                let mut writer = conn.writer.lock().await;
-                let mut bytes = req_line.into_bytes();
-                bytes.push(b'\n');
-                match writer.write_all(&bytes).await {
-                    Ok(()) => writer.flush().await,
-                    Err(e) => Err(e),
-                }
-            };
-
-            if let Err(err) = write_res {
-                if let Ok(mut map) = conn.pending.lock() {
-                    map.remove(&id);
-                }
-                return Err((true, format!("daemon write failed: {err}")));
-            }
-
-            let timeout = timeout_for_method(method);
-            match tokio::time::timeout(timeout, rx).await {
-                Ok(Ok(resp)) => Ok(resp),
-                Ok(Err(_)) => Err((true, "daemon disconnected while awaiting response".to_string())),
-                Err(_) => {
-                    if let Ok(mut map) = conn.pending.lock() {
-                        map.remove(&id);
-                    }
-                    Err((false, format!("daemon RPC '{method}' timed out")))
-                }
-            }
+            let mut bytes = req_line.into_bytes();
+            bytes.push(b'\n');
+            super::exchange::send(
+                &conn.writer, &conn.pending, &conn.closed, id, method, &bytes, deadline,
+            ).await
         }
 
         pub async fn call<T: DeserializeOwned>(
@@ -422,25 +414,15 @@ mod platform_impl {
             method: &str,
             params: Value,
         ) -> Result<T, String> {
-            let conn = self.get_or_connect().await?;
-            let resp = match self.send_once(&conn, method, &params).await {
-                Ok(r) => r,
-                Err((retryable, first_err)) => {
-                    if !retryable {
-                        return Err(first_err);
-                    }
-                    // Connection broke (e.g. daemon restarted); reconnect once and retry.
-                    self.invalidate_connection().await;
-                    let fresh = self.get_or_connect().await?;
-                    match self.send_once(&fresh, method, &params).await {
-                        Ok(r) => r,
-                        Err((_, err)) => {
-                            self.invalidate_connection().await;
-                            return Err(err);
-                        }
-                    }
+            let resp = retry::dispatch(method, || async {
+                let conn = self.get_or_connect().await.map_err(Failure::NotSent)?;
+                let result = self.send_once(&conn, method, &params).await;
+                if matches!(&result, Err(Failure::Disconnected(_))) {
+                    self.invalidate_if_current(&conn).await;
                 }
-            };
+                result
+            })
+            .await?;
 
             if !resp.ok {
                 return Err(resp
@@ -460,6 +442,7 @@ mod platform_impl {
         ) {
             let client = Arc::clone(self);
             tauri::async_runtime::spawn(async move {
+                let mut announcements = EventAnnouncements::default();
                 loop {
                     let mut candidates = Vec::new();
                     if let Some(prev) = client.active_path.read().await.clone() {
@@ -507,22 +490,39 @@ mod platform_impl {
                     }
 
                     if let Some((path, mut reader, _write_half)) = subscribed_stream {
-                        let was_connected = client.connected.swap(true, Ordering::SeqCst);
+                        let events_closed = Arc::new(AtomicBool::new(false));
+                        let (was_connected, generation) = client.links.set_events(Arc::clone(&events_closed));
+                        if announcements.subscribed(generation) && !app_handle.webview_windows().is_empty() {
+                            let mut local = local_manager.get_state();
+                            overlay_local_gui_state(&mut local, &local_manager, false);
+                            let _ = app_handle.emit(EVENT_STATE_CHANGED, &local);
+                        }
                         *client.active_path.write().await = Some(path.clone());
                         if !was_connected {
                             tracing::info!(
                                 "subscribed to zhub-daemon events at {}",
                                 path.display()
                             );
-                            // Overlay even with no visible window: it publishes
-                            // the Tele2Drive config from the minimized GUI.
-                            if let Ok(mut st) =
-                                client.call::<AppState>("get_state", json!({})).await
-                            {
-                                overlay_local_gui_state(&mut st, &local_manager, true);
-                                if !app_handle.webview_windows().is_empty() {
-                                    let _ = app_handle.emit(EVENT_STATE_CHANGED, &st);
-                                }
+                        }
+                        // The daemon acknowledges a subscription but does not replay
+                        // events missed while the event channel was down. Refresh
+                        // once per subscription, even if the RPC channel stayed up.
+                        // Ignore snapshots queued before this refresh, including
+                        // their local side effects when the GUI is minimized.
+                        let mut last_revision = None;
+                        if let Ok(mut st) = client.call::<AppState>("get_state", json!({})).await {
+                            // If an old event stream outlived its daemon's RPC, the new daemon's
+                            // RPC can become live before the old EOF is observed. In that case
+                            // only this fresh snapshot (not a queued event) establishes the reset.
+                            if announcements.authoritative_snapshot(st.revision) && !app_handle.webview_windows().is_empty() {
+                                let mut local = local_manager.get_state();
+                                overlay_local_gui_state(&mut local, &local_manager, false);
+                                let _ = app_handle.emit(EVENT_STATE_CHANGED, &local);
+                            }
+                            last_revision = Some(st.revision);
+                            overlay_local_gui_state(&mut st, &local_manager, true);
+                            if !app_handle.webview_windows().is_empty() {
+                                let _ = app_handle.emit(EVENT_STATE_CHANGED, &st);
                             }
                         }
 
@@ -535,6 +535,11 @@ mod platform_impl {
                                     }
                                     match serde_json::from_str::<AppEvent>(trimmed) {
                                         Ok(AppEvent::StateChanged(mut state)) => {
+                                            if last_revision.is_some_and(|seen| state.revision < seen) {
+                                                continue;
+                                            }
+                                            last_revision = Some(state.revision);
+                                            announcements.saw_event_revision(state.revision);
                                             // Overlay first: the minimized GUI still
                                             // owns Tele2Drive config publishing.
                                             overlay_local_gui_state(
@@ -542,6 +547,7 @@ mod platform_impl {
                                                 &local_manager,
                                                 true,
                                             );
+                                            crate::refresh_tray(&app_handle, Some(&state));
                                             if app_handle.webview_windows().is_empty() {
                                                 continue;
                                             }
@@ -589,7 +595,12 @@ mod platform_impl {
                         }
 
                         tracing::warn!("zhub-daemon event stream disconnected");
-                        client.invalidate_connection().await;
+                        events_closed.store(true, Ordering::Release);
+                    }
+                    // Losing event delivery does not invalidate a separate healthy
+                    // RPC stream. If RPC subsequently closes too, publish offline
+                    // on this or the next reconnect pass.
+                    if announcements.should_publish_offline(client.is_connected()) {
                         if !app_handle.webview_windows().is_empty() {
                             let mut local = local_manager.get_state();
                             overlay_local_gui_state(&mut local, &local_manager, false);

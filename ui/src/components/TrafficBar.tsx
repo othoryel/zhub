@@ -10,8 +10,9 @@ export function TrafficBar({ start, ru, combined }: { start: number; ru: boolean
   useEffect(() => {
     let closed = false, busy = false;
     async function tick() {
+      if (document.hidden) return;
       setSeconds(Date.now() / 1000 - start);
-      if (busy || document.hidden) return;
+      if (busy) return;
       busy = true;
       const totals = await api.tunnelOctets().catch(() => null);
       busy = false;
@@ -20,7 +21,12 @@ export function TrafficBar({ start, ru, combined }: { start: number; ru: boolean
     }
     void tick();
     const timer = window.setInterval(tick, 1000);
-    return () => { closed = true; window.clearInterval(timer); };
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      closed = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, [start]);
   const [cur, prev] = samples;
   const title = combined ? (ru ? 'Общий трафик' : 'Total traffic') : (ru ? 'Сеанс' : 'Session');

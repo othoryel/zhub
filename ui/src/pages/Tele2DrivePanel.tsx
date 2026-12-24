@@ -180,6 +180,10 @@ export function Tele2DrivePanel({
       'Не удалось записать файл. Проверьте права и свободное место.',
       'Cannot write the file. Check permissions and free space.',
     ),
+    desktop: tr(
+      'TeleDrive скачан, но не удалось добавить его в меню приложений. Проверьте права на домашний каталог.',
+      'TeleDrive was downloaded, but could not be added to the app menu. Check home directory permissions.',
+    ),
     integrity: tr(
       'Файл не прошёл проверку SHA-256. Установка остановлена.',
       'SHA-256 verification failed. Installation stopped.',
@@ -413,7 +417,7 @@ export function Tele2DrivePanel({
             {current
               ? tr('Установлена актуальная версия TeleDrive.', 'TeleDrive is up to date.')
               : linux
-                ? tr('AppImage готов. Нажмите «Открыть».', 'AppImage ready. Select Open.')
+                ? tr('TeleDrive добавлен в меню приложений. Нажмите «Открыть».', 'TeleDrive was added to the app menu. Select Open.')
                 : tr(
                     'Мастер закрыт. После установки запустите TeleDrive из меню «Пуск».',
                     'Setup closed. After installation, run TeleDrive from Start.',

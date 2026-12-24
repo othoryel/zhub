@@ -72,6 +72,7 @@ pub(crate) fn arguments(template: &str, paths: &platform::AppPaths, settings: &G
             } else if let Some(name) = value.strip_prefix("%LISTS%") {
                 let lists = &paths.lists_dir;
                 Some(match name {
+                    "list-exclude.txt" if lists.join("list-exclude-classic.txt").is_file() => lists.join("list-exclude-classic.txt"),
                     "list-general-user.txt" => lists.join("zapret-hosts-user.txt"),
                     "list-exclude-user.txt" => lists.join("zapret-hosts-user-exclude.txt"),
                     "ipset-all.txt" | "ipset-exclude-user.txt" => lists.join(name),

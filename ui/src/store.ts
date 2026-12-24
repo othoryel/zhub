@@ -1,5 +1,7 @@
 import { create } from 'zustand';
-import { acceptState, missingSingbox } from './utils/routing';
+import { isGeneratedWarp, warpStatus } from './utils/warpStatus';
+import { acceptState, missingComponent, missingSingbox } from './utils/routing';
+import { summarizeServiceProbes } from './utils/probeHealth';
 import { api, subscribeEvents } from './api';
 import { formatHistoryDetail, resolveLang, t, type ResolvedLang } from './i18n';
 import type {
@@ -163,7 +165,7 @@ interface ZhubStore {
   scanSummaryDismissed: boolean;
 
   applyState: (next: AppState, sourceEvent?: boolean) => void;
-  init: () => Promise<() => void>;
+  init: () => () => void;
   setPage: (page: PageId) => void;
   syncPageFromHistory: (page: PageId, idx?: number) => void;
   setWindowPaused: (paused: boolean) => void;
@@ -177,7 +179,10 @@ interface ZhubStore {
   applyGameFix: (fixId: string, enabled: boolean, applyRecommended: boolean) => Promise<void>;
   setTwitch1080pMode: (mode: 'off' | 'vpn' | 'sni_proxy', customIp?: string, services?: string[]) => Promise<boolean>;
   checkTwitchSni: (customIp?: string) => Promise<import('./types').TwitchSniProbeResult | null>;
-  generateWarpProfile: (format?: 'wireguard' | 'amneziawg') => Promise<boolean>;
+  generateWarpProfile: (
+    format?: 'wireguard' | 'amneziawg' | 'masque-accepted',
+    options?: import('./types').WarpGeneratorOptions,
+  ) => Promise<boolean>;
   runTargetedScan: (favoritesOnly: boolean, targetDomain?: string) => Promise<void>;
   reinstallZapret: () => Promise<boolean>;
   updateFlowsealIpset: () => Promise<void>;
@@ -259,6 +264,29 @@ function applyThemeToDom(state: AppState): void {
 }
 
 export const useZhubStore = create<ZhubStore>((set, get) => {
+  // Backends can answer commands out of order. Always reconcile the
+  // authoritative state, but only the latest request may claim success or
+  // replace the user's current notification.
+  let networkRequest = 0;
+  const confirmNetworkReply = (request: number, next: AppState, mode: string, id?: string): boolean => {
+    const accepted = acceptState(get().state, next);
+    get().applyState(next);
+    if (!accepted || request !== networkRequest) return false;
+    const current = get();
+    if (current.state?.mode === mode && (id === undefined || current.state.active_profile === id)) return true;
+    current.showToast(current.lang === 'ru'
+      ? 'Запрошенный сетевой режим не подтверждён. Проверьте текущее состояние.'
+      : 'Requested network state was not confirmed. Check the current status.', 'error');
+    return false;
+  };
+  const reportNetworkError = (err: unknown, request: number) => {
+    const current = get();
+    if (request === networkRequest)
+      current.showToast(t(current.lang, 'toast.errorPrefix', { msg: extractErrorMessage(err) }), 'error');
+    // A lost reply or failed save does not prove that the runtime operation failed.
+    // Read once, without replaying it or blocking the UI on an unresponsive backend.
+    void api.getState().then((next) => get().applyState(next)).catch(() => { /* preserve original error and state */ });
+  };
   const initialPage = getPageFromHash() ?? loadInitialActivePage();
   const initialZapretTab =
     initialPage === 'games' ? 'fixes' : initialPage === 'zapret' ? 'config' : 'strategies';
@@ -312,8 +340,15 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
       get().showToast(t(lang, 'combined.daemonLost'), 'error');
     } else if (current?.mode === 'combined' && mode === 'off' &&
         next.history[0]?.detail.startsWith('Combined mode stopped:')) {
-      get().showToast(t(lang, 'combined.stopped'), 'error');
-    } else if (current && next.history[0]?.detail.startsWith('VPN exited,') &&
+      // A history entry may also be imported. Only recognized process names
+      // belong in notifications, never raw log or user-controlled text.
+      const detail = next.history[0].detail;
+      const known = detail === 'Combined mode stopped: sing-box exited'
+        || detail === 'Combined mode stopped: Zapret exited';
+      get().showToast(known ? formatHistoryDetail(lang, 'mode', detail) : t(lang, 'combined.stopped'), 'error');
+    } else if (current &&
+               (next.history[0]?.detail === 'VPN exited, Zapret restored without VPN' ||
+                next.history[0]?.detail === 'VPN exited, failed to restore Zapret') &&
                next.history[0].detail !== current.history[0]?.detail) {
       get().showToast(formatHistoryDetail(lang, 'mode', next.history[0].detail), 'error');
     } else if (current && resolveLang(current.ui_prefs.language) !== lang) {
@@ -327,11 +362,13 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
     });
   },
 
-  async init() {
+  init() {
     set({ loading: true, error: null });
+    let disposed = false;
     let unsubEvents: () => void = () => {};
     let nativePaused = false;
     const recomputePaused = () => {
+      if (disposed) return;
       const hidden = typeof document !== 'undefined' && document.hidden;
       get().setWindowPaused(nativePaused || hidden);
     };
@@ -341,57 +378,67 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
       recomputePaused();
     }
 
-    try {
-      unsubEvents = await subscribeEvents({
-        onState: (s) => get().applyState(s, true),
-        onWindowPaused: (paused) => {
-          nativePaused = paused;
-          recomputePaused();
-        },
-        onScan: (scan) => {
-          const cur = get().state;
-          if (!cur) return;
-          const nextRatings = { ...cur.ratings };
-          const nowTs = Math.floor(Date.now() / 1000);
-          for (const entry of scan.entries) {
-            if (
-              (entry.status === 'passed' || entry.status === 'best' || entry.status === 'pruned') &&
-              entry.total > 0
-            ) {
-              nextRatings[entry.strategy_id] = {
-                ok: entry.ok,
-                total: entry.total,
-                score: entry.score,
-                avg_ms: entry.avg_ms,
-                tested_at: nowTs,
-              };
+    // Return a cleanup immediately: get_state may never answer when a daemon exits.
+    void subscribeEvents({
+      onState: (s) => { if (!disposed) get().applyState(s, true); },
+      onWindowPaused: (paused) => {
+        nativePaused = paused;
+        recomputePaused();
+      },
+      onScan: (scan) => {
+        if (disposed) return;
+        const cur = get().state;
+        if (!cur) return;
+        // Buffered progress may arrive after an authoritative snapshot for a later run.
+        // Timestamps have second precision: equality is not evidence that an event is stale.
+        const seenStart = cur.scan.started_at;
+        if (seenStart != null && scan.started_at != null && scan.started_at < seenStart) return;
+        const nextRatings = { ...cur.ratings };
+        const nowTs = Math.floor(Date.now() / 1000);
+        for (const entry of scan.entries) {
+          if (
+            (entry.status === 'passed' || entry.status === 'best' || entry.status === 'pruned') &&
+            entry.total > 0
+          ) {
+            nextRatings[entry.strategy_id] = {
+              ok: entry.ok,
+              total: entry.total,
+              score: entry.score,
+              avg_ms: entry.avg_ms,
+              tested_at: nowTs,
+            };
+          }
+        }
+        set({
+          state: { ...cur, scan, ratings: nextRatings },
+          ...(scan.running ? { scanSummaryDismissed: false } : {}),
+        });
+      },
+      onDownload: (progress) => {
+        if (disposed) return;
+        set({ downloadProgress: progress });
+        if (progress.stage === 'done' || progress.stage === 'error') {
+          window.setTimeout(() => {
+            const dp = get().downloadProgress;
+            if (!disposed && dp === progress) {
+              set({ downloadProgress: null });
             }
-          }
-          set({
-            state: { ...cur, scan, ratings: nextRatings },
-            ...(scan.running ? { scanSummaryDismissed: false } : {}),
-          });
-        },
-        onDownload: (progress) => {
-          set({ downloadProgress: progress });
-          if (progress.stage === 'done' || progress.stage === 'error') {
-            window.setTimeout(() => {
-              const dp = get().downloadProgress;
-              if (dp && dp.stage === progress.stage) {
-                set({ downloadProgress: null });
-              }
-            }, 2200);
-          }
-        },
-      });
+          }, 2200);
+        }
+      },
+    }).then(async (release) => {
+      if (disposed) { release(); return; }
+      unsubEvents = release;
       const initial = await api.getState();
-      get().applyState(initial);
-    } catch (err) {
-      set({ error: extractErrorMessage(err) });
-    } finally {
-      set({ loading: false });
-    }
+      if (!disposed) get().applyState(initial);
+    }).catch((err) => {
+      if (!disposed) set({ error: extractErrorMessage(err) });
+    }).finally(() => {
+      if (!disposed) set({ loading: false });
+    });
     return () => {
+      if (disposed) return;
+      disposed = true;
       unsubEvents();
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibilityChange);
@@ -480,14 +527,14 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
   },
 
   async setMode(mode: string) {
+    const request = ++networkRequest;
     if (needsInstall(get(), mode)) return;
     try {
       const next = await api.setMode(mode);
-      get().applyState(next);
+      if (!confirmNetworkReply(request, next, mode)) return;
       get().showToast(t(get().lang, 'toast.modeChanged', { mode: t(get().lang, 'mode.' + mode) }), 'ok');
     } catch (err) {
-      const msg = extractErrorMessage(err);
-      get().showToast(t(get().lang, 'toast.errorPrefix', { msg }), 'error');
+      reportNetworkError(err, request);
     }
   },
 
@@ -547,16 +594,16 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
     }
   },
 
-  async generateWarpProfile(format: 'wireguard' | 'amneziawg' = 'amneziawg') {
+  async generateWarpProfile(
+    format: 'wireguard' | 'amneziawg' | 'masque-accepted' = 'amneziawg',
+    options?: import('./types').WarpGeneratorOptions,
+  ) {
     try {
-      const next = await api.generateWarpProfile(format);
+      const next = await api.generateWarpProfile(format, options);
       get().applyState(next);
-      get().showToast(
-        get().lang === 'ru'
-          ? 'Профиль Cloudflare WARP (AmneziaWG) создан'
-          : 'Cloudflare WARP (AmneziaWG) profile created',
-        'ok',
-      );
+      const copy = warpStatus(get().lang);
+      const missing = missingComponent('wireguard', next.capabilities); // Exposed WARP formats use managed runtime.
+      get().showToast(missing ? copy.created + ' ' + copy.missing : copy.created, 'ok');
       return true;
     } catch (err) {
       const msg = extractErrorMessage(err);
@@ -837,9 +884,32 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
 
   async runCheck(services = null, failedOnly = false) {
     try {
-      get().showToast(t(get().lang, 'toast.checkStarted'), 'info');
+      const lang = get().lang;
+      const ru = lang === 'ru';
+      get().showToast(t(lang, 'toast.checkStarted'), 'info');
       const next = await api.runCheck(services, failedOnly);
       get().applyState(next);
+      const checkedIds =
+        services && services.length > 0
+          ? services
+          : next.monitored_services.length
+            ? next.monitored_services
+            : next.catalog.map((c) => c.id);
+      const total = checkedIds.length;
+      let ok = 0;
+      for (const id of checkedIds) {
+        if (summarizeServiceProbes(next.results[id] ?? []).health === 'ok') ok += 1;
+      }
+      if (total === 0) {
+        get().showToast(ru ? 'Нет сервисов для проверки' : 'No services to check', 'info');
+      } else {
+        get().showToast(
+          ru
+            ? `Проверка завершена: ${ok}/${total} доступно`
+            : `Check complete: ${ok}/${total} reachable`,
+          ok === total ? 'ok' : 'info',
+        );
+      }
     } catch (err) {
       const msg = extractErrorMessage(err);
       get().showToast(t(get().lang, 'toast.errorPrefix', { msg }), 'error');
@@ -1046,28 +1116,29 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
   },
 
   async connectCombined(id: string) {
+    const request = ++networkRequest;
     if (needsInstall(get(), 'combined', id)) return false;
     try {
-      get().applyState(await api.connectCombined(id));
+      const next = await api.connectCombined(id);
+      if (!confirmNetworkReply(request, next, 'combined', id)) return false;
       get().showToast(t(get().lang, 'combined.on'), 'ok');
       return true;
     } catch (err) {
-      // The daemon may have rolled back after starting the first component.
-      try { get().applyState(await api.getState()); } catch { /* show the original error */ }
-      get().showToast(t(get().lang, 'toast.errorPrefix', { msg: extractErrorMessage(err) }), 'error');
+      reportNetworkError(err, request);
       return false;
     }
   },
 
   async connectVpn(id: string) {
+    const request = ++networkRequest;
     if (needsInstall(get(), 'vpn', id)) return;
     try {
       const next = await api.connectVpn(id);
-      get().applyState(next);
-      get().showToast(t(get().lang, 'toast.vpnConnected'), 'ok');
+      if (!confirmNetworkReply(request, next, 'vpn', id)) return;
+      const current = get().state!;
+      get().showToast(isGeneratedWarp(current.active_profile) ? warpStatus(get().lang, current.masque_status).active : t(get().lang, 'toast.vpnConnected'), 'ok');
     } catch (err) {
-      const msg = extractErrorMessage(err);
-      get().showToast(t(get().lang, 'toast.errorPrefix', { msg }), 'error');
+      reportNetworkError(err, request);
     }
   },
 

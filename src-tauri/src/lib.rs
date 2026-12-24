@@ -133,7 +133,7 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 const EVENT_WINDOW_PAUSED: &str = "window-paused";
 
-const TRAY_ID_TOGGLE_WINDOW: &str = "toggle_window";
+const TRAY_ID_OPEN_WINDOW: &str = "open_window";
 const TRAY_ID_TOGGLE_ZAPRET: &str = "toggle_zapret";
 const TRAY_ID_CHECK_SERVICES: &str = "check_services";
 const TRAY_ID_QUIT: &str = "quit";
@@ -179,6 +179,7 @@ struct WindowLifecycleState {
     phase: MainWindowPhase,
     minimized: bool,
     bounds: Option<SavedWindowBounds>,
+    #[allow(dead_code)]
     last_toggle_at: Option<Instant>,
     #[cfg(any(windows, test))]
     fallback: bool,
@@ -407,7 +408,35 @@ fn reveal_main_window(window: &tauri::WebviewWindow) {
 
 #[cfg(test)]
 mod restore_tests {
-    use super::{title_bar_reachable, MainWindowPhase, WindowLifecycleState};
+    use super::{title_bar_reachable, tray_dynamic_labels, MainWindowPhase, WindowLifecycleState};
+
+    #[test]
+    fn tray_labels_show_the_next_action_instead_of_show_hide() {
+        assert_eq!(
+            tray_dynamic_labels("ru", true, "off", false, false, false, false),
+            ("Перейти к ZHub".into(), "Включить Zapret".into(), true, "Включить прокси Telegram".into())
+        );
+        assert_eq!(
+            tray_dynamic_labels("ru", false, "zapret", true, false, false, true),
+            ("Открыть ZHub".into(), "Выключить Zapret".into(), true, "Выключить прокси Telegram".into())
+        );
+        assert_eq!(
+            tray_dynamic_labels("ru", false, "off", false, true, false, false),
+            ("Открыть ZHub".into(), "Zapret уже включён вне ZHub".into(), false, "Включить прокси Telegram".into())
+        );
+        assert_eq!(
+            tray_dynamic_labels("en", false, "zapret", false, false, true, false),
+            ("Open ZHub".into(), "Zapret: working…".into(), false, "Enable Telegram proxy".into())
+        );
+        assert_eq!(
+            tray_dynamic_labels("ru", false, "combined", true, false, false, false).1,
+            "Выключить Zapret + VPN"
+        );
+        assert_eq!(
+            tray_dynamic_labels("en", false, "vpn", false, false, false, false).1,
+            "Disable VPN"
+        );
+    }
 
     #[test]
     fn only_unexpected_window_loss_recovers_once() {
@@ -566,6 +595,7 @@ fn request_destroy_main_window(app: AppHandle) {
     });
 }
 
+#[allow(dead_code)]
 fn request_toggle_main_window(app: AppHandle) {
     let lifecycle = app.state::<WindowLifecycle>().0.clone();
     {
@@ -609,26 +639,165 @@ fn open_tray_page(app: AppHandle, page: &'static str) {
 }
 
 const TRAY_ITEMS: [(&str, &str, &str); 10] = [
-    (TRAY_ID_TOGGLE_WINDOW, "Показать / скрыть ZHub", "Show / hide ZHub"),
-    (TRAY_ID_TOGGLE_ZAPRET, "Включить / выключить защиту", "Toggle protection"),
-    ("toggle_proxy", "Вкл. / выкл. прокси Telegram", "Toggle Telegram proxy"),
+    (TRAY_ID_OPEN_WINDOW, "Открыть ZHub", "Open ZHub"),
+    (TRAY_ID_TOGGLE_ZAPRET, "Включить Zapret", "Enable Zapret"),
+    ("toggle_proxy", "Включить прокси Telegram", "Enable Telegram proxy"),
     (TRAY_ID_CHECK_SERVICES, "Проверить сервисы", "Check services"),
     ("vpn", "Серверы VPN", "VPN servers"),
-    ("apps", "Правила приложений", "App routing"),
+    ("apps", "Маршрутизация", "Routing"),
     ("telegram", "Telegram", "Telegram"),
     ("history", "История", "History"),
     ("settings", "Настройки", "Settings"),
     (TRAY_ID_QUIT, "Выход", "Quit"),
 ];
 
-struct TrayLabels(Vec<MenuItem<tauri::Wry>>);
+struct TrayLabels {
+    items: Vec<MenuItem<tauri::Wry>>,
+    latest_state: Mutex<Option<AppState>>,
+}
 
-fn refresh_tray_labels(app: &AppHandle, lang: &str) {
-    if let Some(items) = app.try_state::<TrayLabels>() {
-        for (item, (_, ru, en)) in items.0.iter().zip(TRAY_ITEMS) {
-            let _ = item.set_text(if lang == "en" { en } else { ru });
+/// Labels for the three stateful tray entries: window, Zapret, TG proxy.
+fn tray_dynamic_labels(
+    lang: &str,
+    window_open: bool,
+    mode: &str,
+    zapret_active: bool,
+    foreign_active: bool,
+    busy: bool,
+    tg_proxy_running: bool,
+) -> (String, String, bool, String) {
+    let en = lang == "en";
+    let window_label = match (en, window_open) {
+        (true, true) => "Go to ZHub",
+        (true, false) => "Open ZHub",
+        (false, true) => "Перейти к ZHub",
+        (false, false) => "Открыть ZHub",
+    };
+    let (zapret_label, zapret_enabled) = if busy {
+        (if en { "Zapret: working…" } else { "Zapret: работаю…" }, false)
+    } else if zapret_active && mode == "combined" {
+        (if en { "Disable Zapret + VPN" } else { "Выключить Zapret + VPN" }, true)
+    } else if zapret_active && mode == "zapret" {
+        (if en { "Disable Zapret" } else { "Выключить Zapret" }, true)
+    } else if mode == "vpn" {
+        (if en { "Disable VPN" } else { "Выключить VPN" }, true)
+    } else if mode != "off" {
+        (if en { "Disable protection" } else { "Выключить защиту" }, true)
+    } else if foreign_active {
+        (
+            if en {
+                "Zapret already running outside ZHub"
+            } else {
+                "Zapret уже включён вне ZHub"
+            },
+            false,
+        )
+    } else {
+        (if en { "Enable Zapret" } else { "Включить Zapret" }, true)
+    };
+    let proxy_label = match (en, tg_proxy_running) {
+        (true, true) => "Disable Telegram proxy",
+        (true, false) => "Enable Telegram proxy",
+        (false, true) => "Выключить прокси Telegram",
+        (false, false) => "Включить прокси Telegram",
+    };
+    (
+        window_label.into(),
+        zapret_label.into(),
+        zapret_enabled,
+        proxy_label.into(),
+    )
+}
+
+fn refresh_tray(app: &AppHandle, state: Option<&AppState>) {
+    let Some(tray) = app.try_state::<TrayLabels>() else {
+        return;
+    };
+    if let Some(state) = state {
+        if let Ok(mut latest) = tray.latest_state.lock() {
+            *latest = Some(state.clone());
         }
     }
+    let Some(state) = tray
+        .latest_state
+        .lock()
+        .ok()
+        .and_then(|latest| latest.clone())
+    else {
+        return;
+    };
+    let visible = app.get_webview_window(MAIN_WINDOW_LABEL).is_some_and(|w| {
+        w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false)
+    });
+    let alive = app.try_state::<WindowLifecycle>().is_some_and(|lifecycle| {
+        lifecycle
+            .0
+            .lock()
+            .map(|lc| lc.phase == MainWindowPhase::Alive)
+            .unwrap_or(false)
+    });
+    #[cfg(any(target_os = "linux", windows))]
+    let foreign_active = {
+        let count = zhub_core::platform::foreign_zapret_processes(None).len();
+        if state.zapret_active { count > 1 } else { count > 0 }
+    };
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let foreign_active = state.zapret_install.service_active && !state.zapret_active;
+    let (window_label, zapret_label, zapret_enabled, proxy_label) = tray_dynamic_labels(
+        &state.ui_prefs.language,
+        visible && alive,
+        &state.mode,
+        state.zapret_active,
+        foreign_active,
+        !state.busy.is_empty() || state.scan.running,
+        state.tg_proxy.running,
+    );
+    for (item, (id, ru, en)) in tray.items.iter().zip(TRAY_ITEMS) {
+        match id {
+            TRAY_ID_OPEN_WINDOW => {
+                let _ = item.set_text(window_label.clone());
+            }
+            TRAY_ID_TOGGLE_ZAPRET => {
+                let _ = item.set_text(zapret_label.clone());
+                let _ = item.set_enabled(zapret_enabled);
+            }
+            "toggle_proxy" => {
+                let _ = item.set_text(proxy_label.clone());
+            }
+            _ => {
+                let _ = item.set_text(if state.ui_prefs.language == "en" { en } else { ru });
+            }
+        }
+    }
+}
+
+fn spawn_tray_state_poller(
+    app: AppHandle,
+    manager: Arc<AppManager>,
+    daemon: Arc<LinuxDaemonClient>,
+) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            #[cfg(unix)]
+            if daemon.is_connected() {
+                match daemon.call::<AppState>("get_state", serde_json::json!({})).await {
+                    Ok(mut state) => {
+                        daemon_client::overlay_local_gui_state(&mut state, &manager, true);
+                        refresh_tray(&app, Some(&state));
+                    }
+                    Err(_) => refresh_tray(&app, None),
+                }
+            } else {
+                refresh_tray(&app, Some(&manager.get_state()));
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = &daemon;
+                refresh_tray(&app, Some(&manager.get_state()));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
 }
 
 async fn stop_managed_services(manager: &Arc<AppManager>, daemon: &Arc<LinuxDaemonClient>) {
@@ -742,8 +911,13 @@ fn setup_tray(
         menu.append(&item)?;
         items.push(item);
     }
-    app.manage(TrayLabels(items));
+    app.manage(TrayLabels {
+        items,
+        latest_state: Mutex::new(None),
+    });
     app.manage(TrayTarget::default());
+    refresh_tray(app.handle(), Some(&manager.get_state()));
+    spawn_tray_state_poller(app.handle().clone(), manager.clone(), daemon.clone());
 
     let mut builder = TrayIconBuilder::with_id("zhub-tray")
         .menu(&menu)
@@ -757,35 +931,47 @@ fn setup_tray(
             let flag = shutdown_flag.clone();
             tauri::async_runtime::spawn(async move {
                 match id.as_str() {
-                    TRAY_ID_TOGGLE_WINDOW => {
-                        request_toggle_main_window(app_handle);
+                    TRAY_ID_OPEN_WINDOW => {
+                        request_open_main_window(app_handle);
                     }
                     TRAY_ID_TOGGLE_ZAPRET => {
                         #[cfg(unix)]
                         if daemon.is_connected() {
-                            if let Ok(state) =
-                                daemon.call::<AppState>("get_state", serde_json::json!({})).await
-                            {
-                                let target_mode =
-                                    if state.mode != "off" { "off" } else { state.last_mode.as_str() };
-                                if let Err(err) = daemon
-                                    .call::<AppState>(
-                                        "set_mode",
-                                        serde_json::json!({"mode": target_mode}),
-                                    )
-                                    .await
-                                {
-                                    tracing::warn!(
-                                        "tray daemon toggle_zapret ({target_mode}) failed: {err}"
-                                    );
+                            match daemon.call::<AppState>("get_state", serde_json::json!({})).await {
+                                Ok(state) => {
+                                    let target_mode = if state.mode == "off" { "zapret" } else { "off" };
+                                    match daemon
+                                        .call::<AppState>(
+                                            "set_mode",
+                                            serde_json::json!({"mode": target_mode}),
+                                        )
+                                        .await
+                                    {
+                                        Ok(state) => refresh_tray(&app_handle, Some(&state)),
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                "tray daemon toggle_zapret ({target_mode}) failed: {err}"
+                                            );
+                                            refresh_tray(&app_handle, None);
+                                            request_open_main_window(app_handle.clone());
+                                        }
+                                    }
+                                    return;
                                 }
-                                return;
+                                Err(err) => {
+                                    tracing::warn!("tray daemon get_state failed: {err}");
+                                }
                             }
                         }
                         let state = mgr.get_state();
-                        let target_mode = if state.mode != "off" { "off" } else { state.last_mode.as_str() };
-                        if let Err(err) = mgr.set_mode(target_mode.to_string()).await {
-                            tracing::warn!("tray toggle_zapret ({target_mode}) failed: {err}");
+                        let target_mode = if state.mode == "off" { "zapret" } else { "off" };
+                        match mgr.set_mode(target_mode.to_string()).await {
+                            Ok(state) => refresh_tray(&app_handle, Some(&state)),
+                            Err(err) => {
+                                tracing::warn!("tray toggle_zapret ({target_mode}) failed: {err}");
+                                refresh_tray(&app_handle, None);
+                                request_open_main_window(app_handle.clone());
+                            }
                         }
                     }
                     "toggle_proxy" => {
@@ -793,9 +979,12 @@ fn setup_tray(
                             let state = get_state(app_handle.state(), app_handle.state()).await?;
                             toggle_tg_proxy(app_handle.state(), app_handle.state(), !state.tg_proxy.running).await
                         }.await;
-                        if let Err(err) = result {
-                            tracing::warn!("tray Telegram proxy toggle failed: {err}");
-                            open_tray_page(app_handle, "telegram");
+                        match result {
+                            Ok(state) => refresh_tray(&app_handle, Some(&state)),
+                            Err(err) => {
+                                tracing::warn!("tray Telegram proxy toggle failed: {err}");
+                                open_tray_page(app_handle, "telegram");
+                            }
                         }
                     }
                     TRAY_ID_CHECK_SERVICES => {
@@ -927,6 +1116,11 @@ async fn refresh_vpn_components(
 }
 
 #[tauri::command]
+async fn uninstall_amneziawg(mgr: State<'_, Arc<AppManager>>) -> Result<AppState, String> {
+    mgr.uninstall_amneziawg().await
+}
+
+#[tauri::command]
 fn tunnel_octets() -> Option<(u64, u64)> {
     zhub_core::platform::tunnel_octets()
 }
@@ -1037,7 +1231,7 @@ async fn update_ui_prefs(
         .update_ui_prefs(patch.clone())
         .map_err(|e| e.to_string())?;
     if patch.language.is_some() {
-        refresh_tray_labels(&app, &local.ui_prefs.language);
+        refresh_tray(&app, Some(&local));
     }
     #[cfg(unix)]
     if daemon.is_connected() {
@@ -1378,6 +1572,7 @@ async fn diagnose_installation(
             } else {
                 "warning".to_string()
             },
+            targets: Vec::new(),
         });
         report.ok = report.ok && autostart_ok;
         return Ok(report);
@@ -1531,9 +1726,34 @@ async fn check_network_conflicts(
             .await;
     }
     let mgr = mgr.inner().clone();
-    Ok(tokio::task::spawn_blocking(move || mgr.check_network_conflicts())
+    tokio::task::spawn_blocking(move || mgr.check_network_conflicts())
         .await
-        .unwrap_or_default())
+        .map_err(|_| "Conflict check unavailable".to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn stop_conflict_target(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    pid: Option<u32>,
+    service: Option<String>,
+) -> Result<Vec<zhub_core::types::DiagnosticItem>, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon
+            .call(
+                "stop_conflict_target",
+                serde_json::json!({"pid": pid, "service": service}),
+            )
+            .await;
+    }
+    let mgr = mgr.inner().clone();
+    tokio::task::spawn_blocking(move || mgr.stop_conflict_target(pid, service))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1555,6 +1775,7 @@ async fn generate_warp_profile(
     mgr: State<'_, Arc<AppManager>>,
     daemon: State<'_, Arc<LinuxDaemonClient>>,
     format: Option<String>,
+    options: Option<zhub_core::types::WarpGeneratorOptions>,
 ) -> Result<AppState, String> {
     #[cfg(unix)]
     if daemon.is_connected() {
@@ -1562,12 +1783,12 @@ async fn generate_warp_profile(
             &daemon,
             &mgr,
             "generate_warp_profile",
-            serde_json::json!({ "format": format }),
+            serde_json::json!({ "format": format, "options": options }),
         )
         .await;
     }
     let mut st = mgr
-        .generate_warp_profile(format.as_deref())
+        .generate_warp_profile(format.as_deref(), options)
         .await
         .map_err(|e| e.to_string())?;
     st.capabilities.daemon_connected = false;
@@ -1943,13 +2164,57 @@ async fn replace_tele2drive_config(
     Ok(st)
 }
 
+const PHONE_PROXY_RULE_NAME: &str = "ZHub TG WS Proxy (private LAN)";
+
+#[cfg(windows)]
+fn phone_proxy_netsh() -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new(r"C:\Windows\System32\netsh.exe");
+    cmd.creation_flags(0x08000000).args(["advfirewall", "firewall"]);
+    cmd
+}
+
+#[cfg(windows)]
+fn netsh_output_detail(out: &std::process::Output) -> String {
+    let stdout = zhub_core::platform::decode_windows_oem(&out.stdout);
+    let stderr = zhub_core::platform::decode_windows_oem(&out.stderr);
+    [stdout, stderr]
+        .into_iter()
+        .flat_map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect::<Vec<_>>())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(windows)]
+fn phone_proxy_rule_exists() -> Result<bool, String> {
+    let rule = format!("name={PHONE_PROXY_RULE_NAME}");
+    let out = phone_proxy_netsh()
+        .args(["show", "rule", &rule])
+        .output()
+        .map_err(|e| e.to_string())?;
+    Ok(out.status.success())
+}
+
+#[tauri::command]
+async fn phone_proxy_rule_status() -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(phone_proxy_rule_exists)
+            .await
+            .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
+}
+
 /// Opt-in, scoped to the current proxy executable, private network and LAN endpoint.
 /// No command strings, addresses, ports or executable names come from the webview.
 #[tauri::command]
 async fn phone_proxy_rule(mgr: State<'_, Arc<AppManager>>, allow: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         if !zhub_core::platform::is_elevated() {
             return Err("Administrator privileges required".into());
         }
@@ -1962,21 +2227,53 @@ async fn phone_proxy_rule(mgr: State<'_, Arc<AppManager>>, allow: bool) -> Resul
         if tg.helper_running { exe.set_file_name("tg-ws-proxy.exe"); }
         let port = tg.port;
         tauri::async_runtime::spawn_blocking(move || {
-            let rule = "name=ZHub TG WS Proxy (private LAN)";
-            let netsh = || {
-                let mut cmd = std::process::Command::new(r"C:\Windows\System32\netsh.exe");
-                cmd.creation_flags(0x08000000).args(["advfirewall","firewall"]);
-                cmd
-            };
-            let removed = netsh().args(["delete","rule",rule,"dir=in"]).output().map_err(|e| e.to_string())?;
+            let rule = format!("name={PHONE_PROXY_RULE_NAME}");
             if !allow {
-                return if removed.status.success() { Ok(()) } else { Err("Rule not found or access denied".to_string()) };
+                if !phone_proxy_rule_exists()? {
+                    return Ok(());
+                }
+                let removed = phone_proxy_netsh()
+                    .args(["delete", "rule", &rule])
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if removed.status.success() || !phone_proxy_rule_exists().unwrap_or(false) {
+                    return Ok(());
+                }
+                let detail = netsh_output_detail(&removed);
+                return Err(if detail.is_empty() {
+                    "Windows Firewall failed to remove the rule".to_string()
+                } else {
+                    format!("Windows Firewall failed to remove the rule: {detail}")
+                });
             }
-            let status = netsh().args(["add","rule",rule,"dir=in","action=allow","protocol=TCP",
-                "profile=private","remoteip=LocalSubnet","enable=yes"])
-                .arg(format!("program={}",exe.display())).arg(format!("localport={port}"))
-                .arg(format!("localip={}",ip.unwrap())).output().map_err(|e| e.to_string())?;
-            if status.status.success() { Ok(()) } else { Err("Windows Firewall rejected the rule".to_string()) }
+            let _ = phone_proxy_netsh().args(["delete", "rule", &rule]).output();
+            let status = phone_proxy_netsh()
+                .args([
+                    "add",
+                    "rule",
+                    &rule,
+                    "dir=in",
+                    "action=allow",
+                    "protocol=TCP",
+                    "profile=private",
+                    "remoteip=LocalSubnet",
+                    "enable=yes",
+                ])
+                .arg(format!("program={}", exe.display()))
+                .arg(format!("localport={port}"))
+                .arg(format!("localip={}", ip.unwrap()))
+                .output()
+                .map_err(|e| e.to_string())?;
+            if status.status.success() {
+                Ok(())
+            } else {
+                let detail = netsh_output_detail(&status);
+                Err(if detail.is_empty() {
+                    "Windows Firewall rejected the rule".to_string()
+                } else {
+                    format!("Windows Firewall rejected the rule: {detail}")
+                })
+            }
         }).await.map_err(|e| e.to_string())?
     }
     #[cfg(not(windows))]
@@ -2158,6 +2455,12 @@ async fn rollback_site_fix(
     Ok(st)
 }
 
+// Pure local parser; no manager or daemon connection is required to preview.
+#[tauri::command(rename_all = "snake_case")]
+fn preview_local_vpn_profile(text: String) -> Result<zhub_core::vpn::LocalProfilePreview, String> {
+    zhub_core::vpn::preview_local_vpn_profile(&text).map_err(|error| error.to_string())
+}
+
 #[tauri::command(rename_all = "snake_case")]
 #[cfg_attr(windows, allow(unused_variables))]
 async fn import_vpn_profiles(
@@ -2181,6 +2484,207 @@ async fn import_vpn_profiles(
         .map_err(|e| e.to_string())?;
     res.state.capabilities.daemon_connected = false;
     Ok(res)
+}
+
+const MAX_VPN_IMPORT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(serde::Serialize)]
+struct PickedVpnFile {
+    name: String,
+    text: String,
+}
+
+fn decode_vpn_import_bytes(bytes: &[u8]) -> Result<String, &'static str> {
+    if bytes.is_empty() {
+        return Err("empty");
+    }
+    if bytes.len() as u64 > MAX_VPN_IMPORT_FILE_BYTES {
+        return Err("size");
+    }
+    let text = if bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe {
+        let rest = &bytes[2..];
+        if rest.len() % 2 != 0 {
+            return Err("encoding");
+        }
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16(&units).map_err(|_| "encoding")?
+    } else if bytes.len() >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff {
+        let rest = &bytes[2..];
+        if rest.len() % 2 != 0 {
+            return Err("encoding");
+        }
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16(&units).map_err(|_| "encoding")?
+    } else if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
+        std::str::from_utf8(&bytes[3..])
+            .map_err(|_| "encoding")?
+            .to_owned()
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    if text.contains('\0') {
+        return Err("encoding");
+    }
+    if text.trim().is_empty() {
+        return Err("empty");
+    }
+    Ok(text)
+}
+
+/// Opens a native Win32 file picker (`GetOpenFileNameW`) directly in-process on
+/// a dedicated STA COM thread so elevated Administrator sessions and shell
+/// extensions (OneDrive, cloud drives) never fail silently or crash WebView2.
+#[tauri::command]
+#[cfg_attr(not(windows), allow(unused_variables))]
+async fn pick_vpn_import_file(window: tauri::WebviewWindow) -> Result<Option<PickedVpnFile>, String> {
+    #[cfg(windows)]
+    {
+        let owner_hwnd = window.hwnd().ok().map(|h| h.0 as isize).unwrap_or(0);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::System::Com::{
+                CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+            };
+            use windows_sys::Win32::UI::Controls::Dialogs::{
+                CommDlgExtendedError, GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+                OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+            };
+
+            struct ComGuard(bool);
+            impl Drop for ComGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        unsafe { CoUninitialize() };
+                    }
+                }
+            }
+
+            let res: Result<Option<std::path::PathBuf>, &'static str> = (|| {
+                let hr = unsafe {
+                    CoInitializeEx(
+                        std::ptr::null(),
+                        (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                    )
+                };
+                let _com = ComGuard(hr >= 0);
+
+                let filter: Vec<u16> = "All files (*.*)\0*.*\0VPN configs (*.conf;*.ovpn;*.vpn;*.txt;*.json;*.yaml;*.yml)\0*.conf;*.ovpn;*.vpn;*.txt;*.json;*.yaml;*.yml\0\0"
+                    .encode_utf16()
+                    .collect();
+                let mut file_buf = vec![0u16; 32768];
+                let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+                ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+                ofn.hwndOwner = owner_hwnd as HWND;
+                ofn.lpstrFilter = filter.as_ptr();
+                ofn.nFilterIndex = 1;
+                ofn.lpstrFile = file_buf.as_mut_ptr();
+                ofn.nMaxFile = file_buf.len() as u32;
+                ofn.Flags = OFN_EXPLORER
+                    | OFN_FILEMUSTEXIST
+                    | OFN_PATHMUSTEXIST
+                    | OFN_NOCHANGEDIR
+                    | OFN_HIDEREADONLY;
+
+                let mut ok = unsafe { GetOpenFileNameW(&mut ofn) };
+                if ok == 0 {
+                    let ext = unsafe { CommDlgExtendedError() };
+                    if ext == 0 {
+                        return Ok(None);
+                    }
+                    // Retry once without owner HWND if parent window handle caused dialog failure.
+                    ofn.hwndOwner = std::ptr::null_mut();
+                    file_buf.fill(0);
+                    ok = unsafe { GetOpenFileNameW(&mut ofn) };
+                    if ok == 0 {
+                        return if unsafe { CommDlgExtendedError() } == 0 {
+                            Ok(None)
+                        } else {
+                            Err("read")
+                        };
+                    }
+                }
+                let nul_pos = file_buf
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(file_buf.len());
+                if nul_pos == 0 {
+                    return Ok(None);
+                }
+                use std::os::windows::ffi::OsStringExt;
+                let os = std::ffi::OsString::from_wide(&file_buf[..nul_pos]);
+                Ok(Some(std::path::PathBuf::from(os)))
+            })();
+            let _ = tx.send(res);
+        });
+        let picked = rx
+            .await
+            .map_err(|_| "read".to_string())?
+            .map_err(|code| code.to_string())?;
+
+        let Some(path) = picked else {
+            return Ok(None);
+        };
+        let meta = std::fs::metadata(&path).map_err(|_| "read".to_string())?;
+        if meta.len() > MAX_VPN_IMPORT_FILE_BYTES {
+            return Err("size".to_string());
+        }
+        if meta.len() == 0 {
+            return Err("empty".to_string());
+        }
+        let bytes = std::fs::read(&path).map_err(|_| "read".to_string())?;
+        let text = decode_vpn_import_bytes(&bytes).map_err(|c| c.to_string())?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "profile".to_string());
+        Ok(Some(PickedVpnFile { name, text }))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("unsupported".to_string())
+    }
+}
+
+#[cfg(test)]
+mod vpn_import_file_tests {
+    use super::decode_vpn_import_bytes;
+
+    #[test]
+    fn decodes_utf8_and_utf16_boms_and_rejects_bad_input() {
+        let sample = "# Профиль 🌐\r\n[Interface]\r\nAddress = 192.0.2.1/32\r\n";
+        assert_eq!(decode_vpn_import_bytes(sample.as_bytes()).unwrap(), sample);
+
+        let mut utf8_bom = vec![0xef, 0xbb, 0xbf];
+        utf8_bom.extend_from_slice(sample.as_bytes());
+        assert_eq!(decode_vpn_import_bytes(&utf8_bom).unwrap(), format!("\u{feff}{sample}").trim_start_matches('\u{feff}'));
+
+        let mut utf16le = vec![0xff, 0xfe];
+        for u in sample.encode_utf16() {
+            utf16le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_vpn_import_bytes(&utf16le).unwrap(), sample);
+
+        let mut utf16be = vec![0xfe, 0xff];
+        for u in sample.encode_utf16() {
+            utf16be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_vpn_import_bytes(&utf16be).unwrap(), sample);
+
+        assert_eq!(decode_vpn_import_bytes(b""), Err("empty"));
+        assert_eq!(decode_vpn_import_bytes(b"  \r\n\t "), Err("empty"));
+        assert_eq!(decode_vpn_import_bytes(&[0xef, 0xbb, 0xbf, 0xff]), Err("encoding"));
+        assert_eq!(decode_vpn_import_bytes(&[0xff, 0xfe, 0x61]), Err("encoding"));
+        assert_eq!(decode_vpn_import_bytes(&[0x01, 0x00, 0x7f]), Err("encoding"));
+        // Legacy non-BOM fallback matches Blob.text() lossy UTF-8 decode.
+        assert_eq!(decode_vpn_import_bytes(&[b'#', b' ', 0xff, b'\r', b'\n']).unwrap(), "# \u{fffd}\r\n");
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2257,6 +2761,238 @@ async fn refresh_vpn_subscription(
         .map_err(|e| e.to_string())?;
     res.state.capabilities.daemon_connected = false;
     Ok(res)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn sub_proxy_status(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+) -> Result<zhub_core::sub_proxy::SubProxyStatus, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon.call("sub_proxy_status", serde_json::json!({})).await;
+    }
+    Ok(mgr.sub_proxy_status().await)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn sub_proxy_create(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    url: String,
+    custom_hwid: Option<String>,
+    name: Option<String>,
+) -> Result<zhub_core::sub_proxy::SubProxyCreateResult, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon
+            .call(
+                "sub_proxy_create",
+                serde_json::json!({
+                    "url": url,
+                    "custom_hwid": custom_hwid,
+                    "name": name,
+                }),
+            )
+            .await;
+    }
+    mgr.sub_proxy_create(url, custom_hwid, name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn sub_proxy_update_hwid(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    id: String,
+    custom_hwid: Option<String>,
+) -> Result<zhub_core::sub_proxy::SubProxyStatus, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon
+            .call(
+                "sub_proxy_update_hwid",
+                serde_json::json!({
+                    "id": id,
+                    "custom_hwid": custom_hwid,
+                }),
+            )
+            .await;
+    }
+    mgr.sub_proxy_update_hwid(id, custom_hwid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn sub_proxy_delete(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    id: String,
+) -> Result<zhub_core::sub_proxy::SubProxyStatus, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon
+            .call("sub_proxy_delete", serde_json::json!({ "id": id }))
+            .await;
+    }
+    mgr.sub_proxy_delete(id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn sub_proxy_set_allow_lan(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    allow_lan: bool,
+) -> Result<zhub_core::sub_proxy::SubProxyStatus, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon
+            .call(
+                "sub_proxy_set_allow_lan",
+                serde_json::json!({ "allow_lan": allow_lan }),
+            )
+            .await;
+    }
+    mgr.sub_proxy_set_allow_lan(allow_lan)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn sub_proxy_sync_payload(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    id: String,
+) -> Result<zhub_core::sub_proxy::SubProxySyncPayload, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon
+            .call("sub_proxy_sync_payload", serde_json::json!({ "id": id }))
+            .await;
+    }
+    mgr.sub_proxy_sync_payload(id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn sub_proxy_start_capture(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+) -> Result<zhub_core::sub_proxy::CaptureSessionStatus, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon
+            .call("sub_proxy_start_capture", serde_json::json!({}))
+            .await;
+    }
+    mgr.sub_proxy_start_capture()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn sub_proxy_capture_status(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+) -> Result<zhub_core::sub_proxy::CaptureSessionStatus, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon
+            .call("sub_proxy_capture_status", serde_json::json!({}))
+            .await;
+    }
+    Ok(mgr.sub_proxy_capture_status().await)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn sub_proxy_stop_capture(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+) -> Result<zhub_core::sub_proxy::CaptureSessionStatus, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon
+            .call("sub_proxy_stop_capture", serde_json::json!({}))
+            .await;
+    }
+    Ok(mgr.sub_proxy_stop_capture().await)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn sub_proxy_set_spoof_identity(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    identity: zhub_core::sub_proxy::DeviceIdentity,
+    enabled: bool,
+) -> Result<zhub_core::sub_proxy::SubProxyStatus, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon
+            .call(
+                "sub_proxy_set_spoof_identity",
+                serde_json::json!({
+                    "identity": identity,
+                    "enabled": enabled,
+                }),
+            )
+            .await;
+    }
+    mgr.sub_proxy_set_spoof_identity(identity, enabled)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn sub_proxy_set_spoof_enabled(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+    enabled: bool,
+) -> Result<zhub_core::sub_proxy::SubProxyStatus, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon
+            .call(
+                "sub_proxy_set_spoof_enabled",
+                serde_json::json!({ "enabled": enabled }),
+            )
+            .await;
+    }
+    mgr.sub_proxy_set_spoof_enabled(enabled)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
+async fn sub_proxy_clear_spoof_identity(
+    mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
+) -> Result<zhub_core::sub_proxy::SubProxyStatus, String> {
+    #[cfg(unix)]
+    if daemon.is_connected() {
+        return daemon
+            .call("sub_proxy_clear_spoof_identity", serde_json::json!({}))
+            .await;
+    }
+    mgr.sub_proxy_clear_spoof_identity()
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2433,7 +3169,7 @@ async fn import_encrypted_backup(
     .await
     .map_err(|e| e.to_string())??;
     st.capabilities.daemon_connected = false;
-    refresh_tray_labels(&app, &st.ui_prefs.language);
+    refresh_tray(&app, Some(&st));
     Ok(st)
 }
 
@@ -2787,6 +3523,7 @@ pub fn run() {
             vpn_component_versions,
             install_vpn_component,
             refresh_vpn_components,
+            uninstall_amneziawg,
             set_mode,
             update_settings,
             update_ui_prefs,
@@ -2816,6 +3553,7 @@ pub fn run() {
             set_twitch_1080p_mode,
             check_twitch_sni,
             check_network_conflicts,
+            stop_conflict_target,
             test_youtube_cdn,
             generate_warp_profile,
             run_targeted_scan,
@@ -2830,6 +3568,7 @@ pub fn run() {
             toggle_tg_proxy,
             update_tg_proxy_settings,
             regenerate_tg_proxy_secret,
+            phone_proxy_rule_status,
             phone_proxy_rule,
             test_tg_proxy,
             replace_tele2drive_config,
@@ -2840,10 +3579,24 @@ pub fn run() {
             save_watchlist,
             fix_site_now,
             rollback_site_fix,
+            preview_local_vpn_profile,
             import_vpn_profiles,
             import_vpn_smart,
+            pick_vpn_import_file,
             fetch_vpn_subscription,
             refresh_vpn_subscription,
+            sub_proxy_status,
+            sub_proxy_create,
+            sub_proxy_update_hwid,
+            sub_proxy_delete,
+            sub_proxy_set_allow_lan,
+            sub_proxy_sync_payload,
+            sub_proxy_start_capture,
+            sub_proxy_capture_status,
+            sub_proxy_stop_capture,
+            sub_proxy_set_spoof_identity,
+            sub_proxy_set_spoof_enabled,
+            sub_proxy_clear_spoof_identity,
             delete_vpn_group,
             install_singbox,
             connect_vpn,

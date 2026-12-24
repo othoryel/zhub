@@ -103,6 +103,14 @@ fn builtin_strategies() -> &'static [EmbeddedStrategy] {
                     "Zapret 2: PadEncap + Multisplit (MD5)".to_string(),
                     "Zapret 2 (bol-van)",
                 ),
+                "z2-tspu-hardcore-multidisorder" => (
+                    "Zapret 2: TSPU Hardcore (BadSeq + MultiDisorder + TG WS)".to_string(),
+                    "ZHub (TSPU Hardcore)",
+                ),
+                "z2-tspu-autottl-hostfake" => (
+                    "Zapret 2: TSPU Universal (AutoTTL + HostFakeSplit + TG WS)".to_string(),
+                    "ZHub (TSPU Hardcore)",
+                ),
                 _ => (format!("Flowseal: {stem}"), "Flowseal 2.0 (zapret2)"),
             };
             items.push(EmbeddedStrategy {
@@ -1079,7 +1087,38 @@ pub fn list_strategies(custom_dir: Option<&Path>) -> Vec<StrategyItem> {
     let mut items = Vec::with_capacity(builtins.len());
     let mut seen_ids = HashSet::with_capacity(builtins.len());
 
+    let mut synced_flowseal_slugs = HashSet::new();
+    if let Some(dir) = custom_dir {
+        if dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let is_z2 = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("z2"));
+                    if !is_z2 {
+                        continue;
+                    }
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        if stem.starts_with("flowseal-") {
+                            synced_flowseal_slugs.insert(stem.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for entry in builtins {
+        if let Some(stem) = entry.name.strip_prefix("Flowseal: ") {
+            if let Ok(base) = crate::zapret_config::slugify_strategy_name(stem) {
+                let slug = format!("flowseal-{base}");
+                if synced_flowseal_slugs.contains(&slug) {
+                    continue;
+                }
+            }
+        }
         seen_ids.insert(entry.id.clone());
         items.push(StrategyItem {
             id: entry.id.clone(),
@@ -1506,13 +1545,13 @@ mod tests {
         let strats = list_strategies(None);
         assert_eq!(
             strats.len(),
-            27 + if cfg!(windows) { 24 } else { 18 },
+            29 + if cfg!(windows) { 24 } else { 18 },
             "unexpected preset count"
         );
 
         let z2_strats: Vec<_> = strats.iter().filter(|s| s.engine == "zapret2").collect();
         let v1_strats: Vec<_> = strats.iter().filter(|s| s.engine == "zapret1").collect();
-        assert_eq!(z2_strats.len(), 27);
+        assert_eq!(z2_strats.len(), 29);
         assert_eq!(v1_strats.len(), if cfg!(windows) { 24 } else { 18 });
 
         // Verify obsolete/broken/redundant presets were pruned
@@ -1534,11 +1573,14 @@ mod tests {
         let lin_lists = Path::new("/var/lib/zhub/lists");
         let lin_fake = Path::new("/var/lib/zhub/fake");
 
-        // First 27 must be Zapret 2 presets (24 Flowseal 2.0 + 3 bol-van) and pass compile_zapret2_args on Windows + Linux
-        for s in &strats[..27] {
+        // First 29 must be Zapret 2 presets (24 Flowseal 2.0 + 3 bol-van + 2 ZHub TSPU Hardcore) and pass compile_zapret2_args on Windows + Linux
+        for s in &strats[..29] {
             assert_eq!(s.engine, "zapret2");
             assert!(
-                matches!(s.source.as_str(), "Flowseal 2.0 (zapret2)" | "Zapret 2 (bol-van)"),
+                matches!(
+                    s.source.as_str(),
+                    "Flowseal 2.0 (zapret2)" | "Zapret 2 (bol-van)" | "ZHub (TSPU Hardcore)"
+                ),
                 "unexpected z2 source for {}: {}",
                 s.name,
                 s.source
@@ -1600,8 +1642,8 @@ mod tests {
             .iter()
             .any(|s| s.name == "Zapret 2: PadEncap + Multisplit (MD5)" && s.engine == "zapret2"));
 
-        // Classic Zapret v1 original config is at index 27
-        let orig = &strats[27];
+        // Classic Zapret v1 original config is at index 29
+        let orig = &strats[29];
         assert!(orig.original);
         assert_eq!(orig.engine, "zapret1");
         assert_eq!(orig.source, "Zapret v1");
@@ -1615,7 +1657,7 @@ mod tests {
         assert!(text.contains("NFQWS_OPT="));
 
         // Every single remaining Zapret v1 preset must pass parse_config + validate_config
-        for s in &strats[27..] {
+        for s in &strats[29..] {
             assert_eq!(s.engine, "zapret1");
             assert_eq!(s.source, "Zapret v1");
             let raw = read_strategy_text(&s.id, None)
@@ -1780,6 +1822,22 @@ mod tests {
         assert!(read_strategy_text("custom-my_preset", Some(tmp.path())).is_ok());
         assert!(read_strategy_text("custom-my_v2", Some(tmp.path())).is_ok());
         assert!(read_strategy_text("custom-../secret", Some(tmp.path())).is_err());
+    }
+
+    #[test]
+    fn synced_flowseal_preset_replaces_builtin_duplicate_in_listing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("flowseal-general-alt10.z2"), "--wf-tcp-out=443\n")
+            .expect("write synced");
+        let strats = list_strategies(Some(tmp.path()));
+        assert!(
+            strats.iter().any(|s| s.id == "custom-flowseal-general-alt10"),
+            "synced preset should appear"
+        );
+        assert!(
+            !strats.iter().any(|s| s.name == "Flowseal: general (ALT10)"),
+            "superseded builtin duplicate should be omitted"
+        );
     }
 
     #[test]

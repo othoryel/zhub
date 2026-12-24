@@ -86,12 +86,12 @@ export function VpnServerMenu({ profiles, selected, choose }: {
             className="w-full flex items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-[var(--bg-hover)] aria-pressed:bg-[var(--accent-soft)]">
             <span className="min-w-0 flex-1">
               <span className="block truncate text-[13px] font-medium">{p.name}</span>
-              <span className="block truncate text-[12px] text-[var(--text-tertiary)]">{p.kind}{p.server && <> · {p.server}<IpFlag ip={p.server}/></>}</span>
+              <span className="block truncate text-[12px] text-[var(--text-tertiary)]">{p.kind}{p.native_only === true ? (ru ? ' · только нативный VPN' : ' · Native VPN only') : ''}{p.server && <> · {p.server}<IpFlag ip={p.server}/></>}</span>
             </span>
             {p.ping && (
               <Tooltip content={p.ping.error || ''}>
                 <span className={'text-xs tabular-nums shrink-0 ' + (p.ping.ok ? 'text-[var(--status-ok)]' : 'text-[var(--status-err)]')}>
-                  {p.ping.ok && p.ping.ms != null ? p.ping.ms + unit : ru ? 'Нет ответа' : 'No reply'}
+                  {p.ping.ok && p.ping.ms != null ? (p.ping.method ?? 'ICMP') + ' ' + p.ping.ms + unit : ru ? 'Нет ответа' : 'No reply'}
                 </span>
               </Tooltip>
             )}

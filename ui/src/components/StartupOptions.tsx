@@ -14,10 +14,12 @@ export function StartupOptions() {
 
   const vpn = state.startup_vpn_profile || '';
   const zapret = state.zapret_on_boot ?? true;
-  const profiles = state.profiles.filter((p) => !zapret || acceptsCombined(p.kind));
-  const selected = profiles.find((p) => p.id === vpn);
-  const canCombine = !vpn || state.profiles.some((p) => p.id === vpn && acceptsCombined(p.kind));
-  const preferred = profiles.find((p) => p.id === state.active_profile) ?? profiles[0];
+  const preferredProfiles = state.profiles.filter((p) => !zapret || acceptsCombined(p.kind, p.native_only));
+  // Retain an existing incompatible selection in the UI for explicit review.
+  const selected = state.profiles.find((p) => p.id === vpn);
+  const profiles = state.profiles.filter((p) => !zapret || acceptsCombined(p.kind, p.native_only) || p.id === vpn);
+  const canCombine = !vpn || state.profiles.some((p) => p.id === vpn && acceptsCombined(p.kind, p.native_only));
+  const preferred = preferredProfiles.find((p) => p.id === state.active_profile) ?? preferredProfiles[0];
   const mode = zapret ? (vpn ? 'Zapret + VPN' : 'Zapret') : vpn ? 'VPN' : ru ? 'Выключен' : 'Off';
 
   return (

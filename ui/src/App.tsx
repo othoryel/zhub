@@ -4,6 +4,7 @@ import { Component, useCallback, useEffect, useLayoutEffect, useRef, useState, t
 import { AlertTriangle, CheckCircle2, Info, RefreshCw, X, XCircle } from 'lucide-react';
 import { EffectsCanvas } from './components/EffectsCanvas';
 import { Sidebar } from './components/Sidebar';
+import { StartupConflictsBanner } from './components/StartupConflictsBanner';
 import { UpdateBubble } from './components/UpdateBubble';
 import { ZapretBanner } from './components/ZapretBanner';
 import { t } from './i18n';
@@ -106,6 +107,7 @@ export function App() {
   const init = useZhubStore((s) => s.init);
   const clearToast = useZhubStore((s) => s.clearToast);
 
+  const [initAttempt, setInitAttempt] = useState(0);
   const [configStrategyId, setConfigStrategyId] = useState<string | null>(null);
 
   const handleOpenStrategyConfig = useCallback(
@@ -120,23 +122,7 @@ export function App() {
     setConfigStrategyId(null);
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    let unsub: (() => void) | null = null;
-
-    void init().then((fn) => {
-      if (active) {
-        unsub = fn;
-      } else {
-        fn();
-      }
-    });
-
-    return () => {
-      active = false;
-      if (unsub) unsub();
-    };
-  }, [init]);
+  useEffect(() => init(), [init, initAttempt]);
 
   useEffect(() => {
     document.documentElement.lang = lang;
@@ -309,7 +295,7 @@ export function App() {
                 </p>
                 <button
                   type="button"
-                  onClick={() => void init()}
+                  onClick={() => setInitAttempt((attempt) => attempt + 1)}
                   className="btn-primary mx-auto focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)]"
                 >
                   <RefreshCw className="w-4 h-4" strokeWidth={1.6} aria-hidden="true" />
@@ -321,6 +307,7 @@ export function App() {
             )
           ) : (
             <>
+              <StartupConflictsBanner />
               {showTopBanner && <ZapretBanner />}
               {renderActivePage(activePage)}
             </>

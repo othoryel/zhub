@@ -4,21 +4,27 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import type {
   AppRouteRule, DomainRouteRule,
   AppState,
+  CaptureSessionStatus,
   CustomEndpointProbeResult,
   CustomServerProbeResult,
   DetectedTheme,
+  DeviceIdentity,
   DiagnosticItem,
   DiagnosticReport,
   DownloadProgress,
   GameSettingsPatch,
   GameTestReport,
   ImportVpnResult,
+  LocalProfilePreview,
   InstalledApp,
   NetworkReport,
   SaveZapretConfigRequest,
   ScanProgress,
   SettingsPatch,
   SiteDoctorReport,
+  SubProxyCreateResult,
+  SubProxyStatus,
+  SubProxySyncPayload,
   TgProxySettingsPatch,
   TgProxyStatus,
   TgProxyTestReport,
@@ -29,7 +35,7 @@ import type {
   ZapretConfig,
   ZapretConfigPayload,
 } from './types';
-import { normalizeDomainRule } from './utils/routing';
+import { acceptsCombined, normalizeDomainRule } from './utils/routing';
 
 export interface EventHandlers {
   onState: (s: AppState) => void;
@@ -103,6 +109,7 @@ function computeMockTheme(mode: string, accentSource: string, customAccent: stri
 
 let mockListeners: EventHandlers[] = [];
 let mockState: AppState = createInitialMockState();
+let mockPhoneProxyRule = false;
 function syncMockSites() {
   const s = mockState;
   s.catalog = s.catalog.filter(item => item.source !== 'user-site');
@@ -213,7 +220,7 @@ function createDefaultZapretConfig(): ZapretConfig {
 function createInitialMockState(): AppState {
   const ts = nowSec();
   return {
-    version: '1.2.2',
+    version: '1.3.0',
     platform: MOCK_IS_LINUX ? 'linux' : 'windows',
     distro: MOCK_IS_LINUX ? 'arch' : null,
     distro_pretty: MOCK_IS_LINUX ? 'Arch Linux' : null,
@@ -509,9 +516,10 @@ function createInitialMockState(): AppState {
       lua_ready: true,
     },
     updates: {
-      zhub_current: '1.2.2',
-      zhub_latest: '1.2.2',
+      zhub_current: '1.3.0',
+      zhub_latest: '1.3.0',
       zhub_update_available: false,
+      zhub_installable_tag: null,
       zhub_release_url: 'https://github.com/othoryel/zhub/releases',
       zhub_release_notes: '',
       zapret_installed: 'v72.13',
@@ -847,6 +855,11 @@ function createInitialMockTgProxy(): TgProxyStatus {
       secret,
       fallback_cfproxy: true,
       custom_cf_domains: [],
+      cf_mode: 'fallback',
+      media_via_cf: true,
+      cf_no_secure: false,
+      cf_worker_domains: [],
+      disable_tcp_fallback: false,
       tele2drive_bridge: true,
     },
   };
@@ -1505,10 +1518,11 @@ export const api = {
     if (isTauri()) return invoke<AppState>('check_updates');
     mockState.updates = {
       ...mockState.updates,
-      zhub_current: '1.2.2',
-      zhub_latest: '1.2.2',
+      zhub_current: '1.3.0',
+      zhub_latest: '1.3.0',
       zhub_update_available: false,
-      zhub_release_url: 'https://github.com/othoryel/zhub/releases/tag/v1.2.2',
+      zhub_installable_tag: null,
+      zhub_release_url: 'https://github.com/othoryel/zhub/releases/tag/v1.3.0',
       zhub_release_notes: 'Improved DPI diagnostics, faster strategy scanner, UI polish.',
       zapret_installed: mockState.zapret_install.v1_version,
       zapret_latest: 'v72.14',
@@ -1784,7 +1798,7 @@ export const api = {
   async connectCombined(id: string): Promise<AppState> {
     if (isTauri()) return invoke<AppState>('connect_combined', { id });
     const profile = mockState.profiles.find((p) => p.id === id);
-    if (!profile || ['openvpn', 'amneziawg'].includes(profile.kind)) throw new Error('Select a sing-box profile');
+    if (!profile || !acceptsCombined(profile.kind, profile.native_only)) throw new Error('Select a sing-box profile');
     mockState.mode = 'combined';
     mockState.tunnel_started_at = nowSec();
     mockState.zapret_active = true;
@@ -1802,12 +1816,21 @@ export const api = {
     return bumpAndEmit({ name: 'apps', detail: `Saved ${rules.length} routing rules (default: ${default_route})`, ok: true });
   },
 
+  async previewLocalVpnProfile(text: string): Promise<LocalProfilePreview> {
+    if (isTauri()) return invoke<LocalProfilePreview>('preview_local_vpn_profile', { text });
+    // Browser preview cannot run the actual native parser. Do not certify a
+    // configuration using a looser synthetic parser.
+    throw new Error('Desktop profile validation required');
+  },
+
   async importVpnProfiles(text: string, name: string | null): Promise<ImportVpnResult> {
     if (isTauri()) return invoke<ImportVpnResult>('import_vpn_profiles', { text, name });
-    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const lines = text.split(/\r?\n/);
     const added: string[] = [];
     const rejected: string[] = [];
-    for (const line of lines) {
+    for (const [index, rawLine] of lines.entries()) {
+      const line = rawLine.trim();
+      if (!line) continue;
       if (/^(vless|vmess|trojan|ss):\/\//i.test(line)) {
         const kind = line.split('://')[0].toLowerCase();
         mockState.profiles.push({
@@ -1820,7 +1843,7 @@ export const api = {
         });
         added.push(line);
       } else {
-        rejected.push(line);
+        rejected.push(`Line ${index + 1}: unrecognized profile`);
       }
     }
     const state = bumpAndEmit({ name: 'vpn', detail: `Imported ${added.length} VPN profiles`, ok: added.length > 0 });
@@ -1852,6 +1875,11 @@ export const api = {
     return { added: 1, rejected: [], state };
   },
 
+  async pickVpnImportFile(): Promise<{ name: string; text: string } | null> {
+    if (isTauri()) return invoke<{ name: string; text: string } | null>('pick_vpn_import_file');
+    return null;
+  },
+
   async importVpnSmart(text: string, name?: string | null): Promise<ImportVpnResult> {
     if (isTauri()) return invoke<ImportVpnResult>('import_vpn_smart', { text, name: name ?? null });
     await sleep(220);
@@ -1865,15 +1893,22 @@ export const api = {
     let added = 0;
 
     // Detect multi-line config files (WireGuard/AWG, OpenVPN, JSON, Clash YAML)
-    if (/^\[Interface\]/m.test(trimmed) && /^\[Peer\]/m.test(trimmed)) {
-      const isAwg = /\b(Jc|Jmin|Jmax|S1|S2|H1|H2|H3|H4)\s*=/i.test(trimmed);
-      const endpointMatch = trimmed.match(/Endpoint\s*=\s*([^\s:]+)(?::(\d+))?/i);
+    if (/^[ \t]*\[Interface\][ \t]*(?:#.*)?$/im.test(trimmed) && /^[ \t]*\[Peer\][ \t]*(?:#.*)?$/im.test(trimmed)) {
+      const isAwg = /^[ \t]*(?:Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5])[ \t]*=/im.test(trimmed);
+      const endpoint = trimmed.match(/^[ \t]*Endpoint[ \t]*=[ \t]*([^\s#@/?\\]+)[ \t]*(?:#.*)?$/im)?.[1];
+      let peer: URL;
+      try {
+        peer = new URL('udp://' + (endpoint ?? ''));
+        if (!peer.hostname || !Number(peer.port)) throw new Error();
+      } catch {
+        return { added: 0, rejected: ['Invalid or missing Peer Endpoint'], state: cloneState() };
+      }
       mockState.profiles.push({
         id: `vpn-cfg-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
         name: customGroup || (isAwg ? 'AmneziaWG Config' : 'WireGuard Config'),
-        kind: isAwg ? 'awg' : 'wireguard',
-        server: endpointMatch?.[1] || 'wg.imported.net',
-        port: endpointMatch?.[2] ? parseInt(endpointMatch[2], 10) : 51820,
+        kind: isAwg ? 'amneziawg' : 'wireguard',
+        server: peer.hostname.replace(/^\[|\]$/g, ''),
+        port: Number(peer.port),
         ping: null,
         source_group: customGroup,
         subscription_id: null,
@@ -1921,15 +1956,17 @@ export const api = {
       });
       added += 1;
     } else {
-      const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const lines = text.split(/\r?\n/);
       const subPattern =
         /^(https:\/\/(?!.*@)|happ:\/\/add\/|v2raytun:\/\/|hiddify:\/\/|clash:\/\/|sub:\/\/|streisand:\/\/|v2rayng:\/\/)/i;
       const uriPattern =
         /^(vless|vmess|trojan|ss|hy2|hysteria2|hysteria|tuic|anytls|wg|wireguard|awg|vpn|socks5|socks|http|https|ssh):\/\//i;
 
-      for (const line of lines) {
+      for (const [index, rawLine] of lines.entries()) {
+        const line = rawLine.trim();
+        if (!line) continue;
         if (/^happ:\/\/crypt/i.test(line)) {
-          rejected.push(`${line.slice(0, 40)}… (encrypted happ://crypt link)`);
+          rejected.push(`Line ${index + 1}: unsupported encrypted profile link`);
           continue;
         }
         if (subPattern.test(line)) {
@@ -1971,7 +2008,11 @@ export const api = {
           const rawScheme = line.split('://')[0].toLowerCase();
           const kind = rawScheme === 'hysteria2' ? 'hy2' : rawScheme === 'wg' ? 'wireguard' : rawScheme;
           const hashIdx = line.indexOf('#');
-          const remark = hashIdx >= 0 ? decodeURIComponent(line.slice(hashIdx + 1)).trim() : '';
+          // URLSearchParams decodes malformed UTF-8 lossily, like the native label parser.
+          // Preserve literal + and &; a display fragment is not a form query.
+          const remark = hashIdx < 0 ? '' : (new URLSearchParams(
+            'label=' + line.slice(hashIdx + 1).replace(/\+/g, '%2B').replace(/&/g, '%26'),
+          ).get('label') ?? '').trim();
           mockState.profiles.push({
             id: `vpn-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
             name: remark || `${kind.toUpperCase()} · Node ${mockState.profiles.length + 1}`,
@@ -1985,7 +2026,7 @@ export const api = {
           });
           added += 1;
         } else {
-          rejected.push(line);
+          rejected.push(`Line ${index + 1}: unrecognized profile`);
         }
       }
     }
@@ -2023,6 +2064,175 @@ export const api = {
       ok: true,
     });
     return { added: matching.length, rejected: [], state };
+  },
+
+  async subProxyStatus(): Promise<SubProxyStatus> {
+    if (isTauri()) {
+      return invoke<SubProxyStatus>('sub_proxy_status');
+    }
+    return { running: false, port: 17890, allow_lan: false, lan_ip: null, entries: [], spoof_enabled: false, spoof_identity: null };
+  },
+
+  async subProxyCreate(
+    url: string,
+    customHwid?: string | null,
+    name?: string | null,
+  ): Promise<SubProxyCreateResult> {
+    if (isTauri()) {
+      return invoke<SubProxyCreateResult>('sub_proxy_create', {
+        url,
+        custom_hwid: customHwid || null,
+        name: name || null,
+      });
+    }
+    const id = Math.random().toString(16).slice(2, 18);
+    const hwid = customHwid?.trim() || crypto.randomUUID();
+    const entry = {
+      id,
+      name: name?.trim() || 'Demo Sub',
+      source_host: 'example.com',
+      hwid,
+      local_url: `http://127.0.0.1:17890/sub/${id}`,
+      lan_url: null,
+      created_at: nowSec(),
+      request_count: 0,
+    };
+    return {
+      entry,
+      status: { running: true, port: 17890, allow_lan: false, lan_ip: null, entries: [entry], spoof_enabled: false, spoof_identity: null },
+    };
+  },
+
+  async subProxyUpdateHwid(id: string, customHwid?: string | null): Promise<SubProxyStatus> {
+    if (isTauri()) {
+      return invoke<SubProxyStatus>('sub_proxy_update_hwid', {
+        id,
+        custom_hwid: customHwid || null,
+      });
+    }
+    return { running: false, port: 17890, allow_lan: false, lan_ip: null, entries: [], spoof_enabled: false, spoof_identity: null };
+  },
+
+  async subProxyDelete(id: string): Promise<SubProxyStatus> {
+    if (isTauri()) {
+      return invoke<SubProxyStatus>('sub_proxy_delete', { id });
+    }
+    return { running: false, port: 17890, allow_lan: false, lan_ip: null, entries: [], spoof_enabled: false, spoof_identity: null };
+  },
+
+  async subProxySetAllowLan(allowLan: boolean): Promise<SubProxyStatus> {
+    if (isTauri()) {
+      return invoke<SubProxyStatus>('sub_proxy_set_allow_lan', { allow_lan: allowLan });
+    }
+    return {
+      running: false,
+      port: 17890,
+      allow_lan: allowLan,
+      lan_ip: null,
+      entries: [],
+      spoof_enabled: false,
+      spoof_identity: null,
+    };
+  },
+
+  async subProxySyncPayload(id: string): Promise<SubProxySyncPayload> {
+    if (isTauri()) {
+      return invoke<SubProxySyncPayload>('sub_proxy_sync_payload', { id });
+    }
+    return { sync_uri: `zhub-sync://v1?data=demo`, name: 'Demo', hwid: 'demo' };
+  },
+
+  async subProxyStartCapture(): Promise<CaptureSessionStatus> {
+    if (isTauri()) {
+      return invoke<CaptureSessionStatus>('sub_proxy_start_capture');
+    }
+    return {
+      active: false,
+      capture_url: null,
+      lan_ip: null,
+      port: null,
+      expires_at: null,
+      captured: null,
+      last_browser_hit: null,
+    };
+  },
+
+  async subProxyCaptureStatus(): Promise<CaptureSessionStatus> {
+    if (isTauri()) {
+      return invoke<CaptureSessionStatus>('sub_proxy_capture_status');
+    }
+    return {
+      active: false,
+      capture_url: null,
+      lan_ip: null,
+      port: null,
+      expires_at: null,
+      captured: null,
+      last_browser_hit: null,
+    };
+  },
+
+  async subProxyStopCapture(): Promise<CaptureSessionStatus> {
+    if (isTauri()) {
+      return invoke<CaptureSessionStatus>('sub_proxy_stop_capture');
+    }
+    return {
+      active: false,
+      capture_url: null,
+      lan_ip: null,
+      port: null,
+      expires_at: null,
+      captured: null,
+      last_browser_hit: null,
+    };
+  },
+
+  async subProxySetSpoofIdentity(
+    identity: DeviceIdentity,
+    enabled: boolean,
+  ): Promise<SubProxyStatus> {
+    if (isTauri()) {
+      return invoke<SubProxyStatus>('sub_proxy_set_spoof_identity', { identity, enabled });
+    }
+    return {
+      running: false,
+      port: 17890,
+      allow_lan: false,
+      lan_ip: null,
+      entries: [],
+      spoof_enabled: enabled,
+      spoof_identity: identity,
+    };
+  },
+
+  async subProxySetSpoofEnabled(enabled: boolean): Promise<SubProxyStatus> {
+    if (isTauri()) {
+      return invoke<SubProxyStatus>('sub_proxy_set_spoof_enabled', { enabled });
+    }
+    return {
+      running: false,
+      port: 17890,
+      allow_lan: false,
+      lan_ip: null,
+      entries: [],
+      spoof_enabled: enabled,
+      spoof_identity: null,
+    };
+  },
+
+  async subProxyClearSpoofIdentity(): Promise<SubProxyStatus> {
+    if (isTauri()) {
+      return invoke<SubProxyStatus>('sub_proxy_clear_spoof_identity');
+    }
+    return {
+      running: false,
+      port: 17890,
+      allow_lan: false,
+      lan_ip: null,
+      entries: [],
+      spoof_enabled: false,
+      spoof_identity: null,
+    };
   },
 
   async deleteVpnGroup(groupKey: string): Promise<AppState> {
@@ -2081,20 +2291,12 @@ export const api = {
 
   async pingVpnBatch(ids: string[]): Promise<AppState> {
     if (isTauri()) return invoke<AppState>('ping_vpn_batch', { ids });
-    const wanted = new Set(ids);
-    for (const p of mockState.profiles) if (wanted.has(p.id)) {
-      p.ping = {ok:true, ms: Math.round(35+Math.random()*90), error:'', tested_at:nowSec()};
-    }
-    return bumpAndEmit();
+    throw new Error('ICMP is available only in the desktop app.');
   },
 
   async pingVpn(id: string): Promise<AppState> {
     if (isTauri()) return invoke<AppState>('ping_vpn', { id });
-    const prof = mockState.profiles.find((p) => p.id === id);
-    if (prof) {
-      prof.ping = { ok: true, ms: Math.round(35 + Math.random() * 90), error: '', tested_at: nowSec() };
-    }
-    return bumpAndEmit();
+    throw new Error('ICMP is available only in the desktop app.');
   },
 
   async deleteVpn(id: string): Promise<AppState> {
@@ -2112,21 +2314,12 @@ export const api = {
 
   async exportEncryptedBackup(passphrase: string): Promise<string> {
     if (isTauri()) return invoke<string>('export_encrypted_backup', { passphrase });
-    const payload = JSON.stringify({ v: 3, exported_at: nowSec(), rules: mockState.rules, custom_domains: mockState.custom_domains });
-    return btoa(payload);
+    throw new Error('Backups are available in the ZHub desktop app.');
   },
 
   async importEncryptedBackup(base64_blob: string, passphrase: string): Promise<AppState> {
     if (isTauri()) return invoke<AppState>('import_encrypted_backup', { base64_blob, passphrase });
-    void passphrase;
-    try {
-      const parsed = JSON.parse(atob(base64_blob.trim())) as { rules?: AppRouteRule[]; custom_domains?: string[] };
-      if (parsed.rules) mockState.rules = parsed.rules;
-      if (parsed.custom_domains) mockState.custom_domains = parsed.custom_domains;
-      return bumpAndEmit({ name: 'backup', detail: 'Restored settings from encrypted backup', ok: true });
-    } catch {
-      throw new Error('Invalid backup blob');
-    }
+    throw new Error('Backups are available in the ZHub desktop app.');
   },
 
   async updateGameSettings(patch: GameSettingsPatch): Promise<AppState> {
@@ -2204,6 +2397,14 @@ export const api = {
     return [];
   },
 
+  async stopConflictTarget(
+    pid: number | null,
+    service: string | null,
+  ): Promise<DiagnosticItem[]> {
+    if (isTauri()) return invoke<DiagnosticItem[]>('stop_conflict_target', { pid, service });
+    return [];
+  },
+
   async testYoutubeCdn(): Promise<GameTestReport> {
     if (isTauri()) return invoke<GameTestReport>('test_youtube_cdn');
     await sleep(250);
@@ -2230,15 +2431,27 @@ export const api = {
     };
   },
 
-  async generateWarpProfile(format: 'wireguard' | 'amneziawg' = 'amneziawg'): Promise<AppState> {
-    if (isTauri()) return invoke<AppState>('generate_warp_profile', { format });
+  async generateWarpProfile(
+    format: 'wireguard' | 'amneziawg' | 'masque-accepted' = 'amneziawg',
+    options?: import('./types').WarpGeneratorOptions,
+  ): Promise<AppState> {
+    if (isTauri()) return invoke<AppState>('generate_warp_profile', { format, options: options ?? null });
     await sleep(300);
-    const legacy = new Set(['Cloudflare WARP', 'Cloudflare WARP (Free)', 'Cloudflare WARP (AmneziaWG)']);
+    if (format === 'masque-accepted') throw new Error('MASQUE requires the desktop app');
+    const baseName = format === 'wireguard' ? 'Cloudflare WARP' : 'Cloudflare WARP (AmneziaWG)';
+    const names = new Set(mockState.profiles.map((p) => p.name));
+    let name = baseName;
+    for (let n = 2; names.has(name); n++) name = `${baseName} (${n})`;
+    let n = mockState.profiles.length + 1;
+    while (mockState.profiles.some((p) => p.id === `warp-mock-${n}`)) n++;
     mockState.profiles = [
-      ...mockState.profiles.filter((p) => !legacy.has(p.name)),
+      ...mockState.profiles,
       {
-        id: 'warp-awg-mock',
-        name: 'Cloudflare WARP (AmneziaWG)',
+        id: `warp-mock-${n}`,
+        name,
+        // The exposed built-in WireGuard and AmneziaWG formats both produce
+        // a managed WireGuard endpoint in the desktop backend. Native .conf
+        // imports are a separate format, not a matching profile by name.
         kind: 'wireguard',
         server: '188.114.96.1',
         port: 2408,
@@ -2248,7 +2461,7 @@ export const api = {
     ];
     return bumpAndEmit({
       name: 'vpn',
-      detail: 'Generated Cloudflare WARP (AmneziaWG) profile',
+      detail: `Generated ${name} profile`,
       ok: true,
     });
   },
@@ -2660,6 +2873,19 @@ export const api = {
       patch.custom_cf_domains !== undefined
         ? patch.custom_cf_domains.map((d) => d.trim()).filter(Boolean)
         : tg.settings.custom_cf_domains;
+    const nextCfMode = patch.cf_mode !== undefined ? patch.cf_mode : tg.settings.cf_mode;
+    const nextMediaViaCf =
+      patch.media_via_cf !== undefined ? patch.media_via_cf : tg.settings.media_via_cf;
+    const nextCfNoSecure =
+      patch.cf_no_secure !== undefined ? patch.cf_no_secure : tg.settings.cf_no_secure;
+    const nextCfWorkers =
+      patch.cf_worker_domains !== undefined
+        ? patch.cf_worker_domains.map((d) => d.trim()).filter(Boolean)
+        : tg.settings.cf_worker_domains;
+    const nextDisableTcp =
+      patch.disable_tcp_fallback !== undefined
+        ? patch.disable_tcp_fallback
+        : tg.settings.disable_tcp_fallback;
     const nextTele2DriveBridge =
       patch.tele2drive_bridge !== undefined
         ? patch.tele2drive_bridge
@@ -2672,6 +2898,11 @@ export const api = {
       secret: nextSecret,
       fallback_cfproxy: nextCfFallback,
       custom_cf_domains: nextCfDomains,
+      cf_mode: nextCfMode,
+      media_via_cf: nextMediaViaCf,
+      cf_no_secure: nextCfNoSecure,
+      cf_worker_domains: nextCfWorkers,
+      disable_tcp_fallback: nextDisableTcp,
       tele2drive_bridge: nextTele2DriveBridge,
     };
     tg.host = nextHost;
@@ -2757,10 +2988,19 @@ export const api = {
     };
   },
 
+  async phoneProxyRuleStatus(): Promise<boolean> {
+    if (isTauri()) {
+      return invoke<boolean>('phone_proxy_rule_status');
+    }
+    return mockPhoneProxyRule;
+  },
+
   async phoneProxyRule(allow: boolean): Promise<void> {
     if (isTauri()) {
       await invoke<void>('phone_proxy_rule', { allow });
+      return;
     }
+    mockPhoneProxyRule = allow;
   },
 };
 
@@ -2775,18 +3015,21 @@ export async function openExternalUrl(url: string): Promise<void> {
 
 export async function subscribeEvents(handlers: EventHandlers): Promise<() => void> {
   if (isTauri()) {
-    const unState = await listen<AppState>('state-changed', (e) => handlers.onState(e.payload));
-    const unScan = await listen<ScanProgress>('scan-progress', (e) => handlers.onScan(e.payload));
-    const unDl = await listen<DownloadProgress>('download-progress', (e) => handlers.onDownload(e.payload));
-    const unPaused = await listen<boolean>('window-paused', (e) =>
-      handlers.onWindowPaused?.(Boolean(e.payload)),
-    );
-    return () => {
-      unState();
-      unScan();
-      unDl();
-      unPaused();
-    };
+    const listeners: (() => void)[] = [];
+    // Tauri unlisten is asynchronous at runtime. Release every handle even if one fails.
+    const release = () => Promise.allSettled(listeners.splice(0).map(async (unlisten) => unlisten()));
+    try {
+      listeners.push(await listen<AppState>('state-changed', (e) => handlers.onState(e.payload)));
+      listeners.push(await listen<ScanProgress>('scan-progress', (e) => handlers.onScan(e.payload)));
+      listeners.push(await listen<DownloadProgress>('download-progress', (e) => handlers.onDownload(e.payload)));
+      listeners.push(await listen<boolean>('window-paused', (e) =>
+        handlers.onWindowPaused?.(Boolean(e.payload)),
+      ));
+    } catch (error) {
+      await release();
+      throw error;
+    }
+    return () => { void release(); };
   }
   mockListeners.push(handlers);
   return () => {

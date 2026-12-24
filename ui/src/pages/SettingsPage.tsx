@@ -1,4 +1,5 @@
-import { showUpdate } from '../components/UpdateBubble';
+import { isTauri } from '@tauri-apps/api/core';
+import { installableTag, localUpdateMethod, officialReleasePage, showUpdate } from '../components/UpdateBubble';
 import { StartupOptions } from '../components/StartupOptions';
 import { HistoryPage } from './HistoryPage';
 import { Button, PageHeader, SectionCard, Switch, Tabs, type TabItem } from '../components/ui';
@@ -116,6 +117,15 @@ function DiagnosticList({
   );
 }
 
+export function BackupRestoreNotice({ru, error}: {ru: boolean; error: string}) {
+  return <>
+    <p id="backup-restore-warning" className="text-xs text-[var(--status-warn)]" role="note">
+      {ru ? 'Восстановление заменит текущие настройки и правила. Если в копии есть список VPN-профилей, он полностью заменит текущий. Пустой список удалит все текущие профили.' : 'Restoring replaces your current settings and rules. If the backup includes a VPN profile list, it replaces your current list rather than merging with it. An empty list clears your existing profiles.'}
+    </p>
+    {error && <p className="text-xs text-[var(--status-err)]" role="alert">{error}</p>}
+  </>;
+}
+
 export function SettingsPage() {
   const state = useZhubStore((s) => s.state);
   const lang = useZhubStore((s) => s.lang);
@@ -177,6 +187,19 @@ export function SettingsPage() {
   );
 
   if (!state) return null;
+  const canInstallZHub = !!installableTag(state);
+  const localMethod = localUpdateMethod(state);
+  const updateMethodNote = localMethod === 'package_manager'
+    ? (ru ? 'Обновите ZHub через пакетный менеджер.' : 'Use your package manager to update this installation.')
+    : localMethod === 'manual' ? (ru ? 'Обновите эту копию вручную.' : 'Update this copy manually.')
+    : localMethod === 'missing_pkexec' ? (ru ? 'Для обновлений из приложения установите pkexec и перезапустите ZHub.' : 'Install pkexec to enable in-app updates. Restart ZHub afterwards.')
+    : null;
+  const onZHubRelease = async () => {
+    if (canInstallZHub) { showUpdate(); return; }
+    try { await openExternalUrl(officialReleasePage(state.updates)); }
+    catch (e) { showToast(t(lang, 'toast.errorPrefix', { msg: String(e) }), 'error'); }
+  };
+  const zhubActionLabel = canInstallZHub ? (ru ? 'Обновить ZHub' : 'Update ZHub') : (ru ? 'Открыть выпуск' : 'Open release');
 
   const isLinux = state.platform === 'linux';
   const daemonCmd = 'sudo systemctl enable --now zhub-daemon.socket';
@@ -377,9 +400,10 @@ export function SettingsPage() {
             {ru
               ? `Доступно обновление ZHub ${state.updates.zhub_latest ?? ''}`.trim()
               : `ZHub update ${state.updates.zhub_latest ?? ''} is available`.trim()}
+            {updateMethodNote && <div className="text-[12px] text-[var(--text-secondary)]">{updateMethodNote}</div>}
           </div>
-          <Button variant="primary" size="sm" onClick={showUpdate}>
-            {ru ? 'Обновить ZHub' : 'Update ZHub'}
+          <Button variant="primary" size="sm" onClick={onZHubRelease}>
+            {zhubActionLabel}
           </Button>
         </div>
       ) : null}
@@ -1267,8 +1291,8 @@ export function SettingsPage() {
           </div>
 
           {state.updates.zhub_update_available && (
-            <button type="button" className="btn-primary shrink-0" onClick={showUpdate}>
-              {lang==='ru'?'Обновить ZHub':'Update ZHub'}
+            <button type="button" className="btn-primary shrink-0" onClick={onZHubRelease}>
+              {zhubActionLabel}
             </button>
           )}
         </div>
@@ -1396,6 +1420,14 @@ export function SettingsPage() {
 
       {/* Tab: Backup & Updates */}
       <div hidden={settingsTab !== 'backup'} className="space-y-4">
+      {!isTauri() ? (
+        <section className="surface-card px-5 py-4">
+          <h2 className="font-semibold text-sm">{ru ? 'Резервная копия' : 'Backup'}</h2>
+          <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
+            {ru ? 'Создавать и восстанавливать резервные копии можно в приложении ZHub.' : 'Create and restore backups in the ZHub desktop app.'}
+          </p>
+        </section>
+      ) : (
       <section data-snow-surface="true" className="surface-card overflow-hidden">
         <div className="flex items-center flex-wrap gap-3 px-5 py-4 border-b border-[var(--border-subtle)]">
           <div className="grid place-items-center w-9 h-9 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
@@ -1428,7 +1460,7 @@ export function SettingsPage() {
           {restore && <>
             <div className="flex items-center gap-3">
               {paste ? (
-                <input type="password" autoComplete="off" maxLength={2097152} className="input-field flex-1 min-w-0"
+                <input type="password" autoComplete="off" disabled={importing} maxLength={2097152} className="input-field flex-1 min-w-0"
                   aria-label={ru ? 'Код копии' : 'Backup code'}
                   placeholder={ru ? 'Вставьте код копии' : 'Paste backup code'}
                   value={importBlob} onChange={e => setImportBlob(e.target.value.trim())} />
@@ -1442,7 +1474,7 @@ export function SettingsPage() {
                 setPaste(!paste); setFileName(''); setImportBlob(''); setBackupError('');
               }}>{paste ? (ru ? 'Из файла' : 'Use file') : (ru ? 'Вставить код' : 'Paste code')}</button>
             </div>
-            <p className="text-xs text-[var(--status-warn)]" role="status">{backupError || (ru ? 'Восстановление заменит текущие настройки и правила.' : 'Restoring replaces your current settings and rules.')}</p>
+            <BackupRestoreNotice ru={ru} error={backupError}/>
           </>}
           <div className="flex items-end gap-3">
             <div className="flex-1 min-w-0">
@@ -1461,6 +1493,7 @@ export function SettingsPage() {
               </div>
             </div>
             <button className="btn-primary !min-h-[38px]" disabled={exporting || importing || (restore ? !passphrase || !importBlob.trim() : !passphraseValid)}
+              aria-describedby={restore ? 'backup-restore-warning' : undefined}
               onClick={restore ? handleImportBackup : handleExportBackup}>
               {exporting || importing ? <Loader2 className="animate-spin" size={15}/> : restore ? <Upload size={15}/> : <Download size={15}/>}
               {restore ? (ru ? 'Восстановить копию' : 'Restore backup') : (ru ? 'Скачать .zhub' : 'Download .zhub')}
@@ -1485,6 +1518,7 @@ export function SettingsPage() {
           )}
         </div>
       </section>
+      )}
       </div>
     </div>
   );

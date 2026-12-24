@@ -14,7 +14,7 @@ use rand::RngCore;
 use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
 use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf,
     ReadHalf, WriteHalf,
 };
 use tokio::net::{TcpListener, TcpStream};
@@ -39,7 +39,6 @@ const MAX_WS_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MTPROTO_PACKET_BYTES: usize = 16 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
-const CF_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const IO_BUF_SIZE: usize = 64 * 1024;
 
 /// Encoded built-in CF proxy domains from `Flowseal/tg-ws-proxy` v1.12.0.
@@ -498,6 +497,14 @@ pub fn replace_foreign_tele2drive_config(
     Ok(status)
 }
 
+pub fn normalize_cf_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "priority" => "priority",
+        "only" => "only",
+        _ => "fallback",
+    }
+}
+
 pub fn validate_custom_cf_domains(domains: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -671,6 +678,57 @@ pub struct HandshakeInfo {
     pub dec_prekey_and_iv: [u8; 48],
 }
 
+vstd::prelude::verus! {
+
+pub(crate) fn decode_mtproto_dc_fields(dc_idx: i16) -> (r: Option<(u16, bool, bool)>)
+    ensures
+        (dc_idx == 0i16 || dc_idx == 10000i16 || dc_idx == -10000i16) ==> r is None,
+        !(dc_idx == 0i16 || dc_idx == 10000i16 || dc_idx == -10000i16) ==> (
+            r is Some && {
+                let (dc_id, is_media, is_test_dc) = r.unwrap();
+                let abs_val: int = if dc_idx < 0i16 { -(dc_idx as int) } else { dc_idx as int };
+                dc_id >= 1u16
+                    && is_media == (dc_idx < 0i16)
+                    && is_test_dc == (abs_val >= 10000)
+                    && (dc_id as int) == (if abs_val >= 10000 { abs_val - 10000 } else { abs_val })
+            }
+        ),
+{
+    let is_media = dc_idx < 0;
+    let abs_id: u16 = if is_media {
+        (-(dc_idx as i32)) as u16
+    } else {
+        dc_idx as u16
+    };
+    let (dc_id, is_test_dc) = if abs_id >= 10000 {
+        (abs_id - 10000, true)
+    } else {
+        (abs_id, false)
+    };
+    if dc_id == 0 {
+        return None;
+    }
+    Some((dc_id, is_media, is_test_dc))
+}
+
+pub(crate) fn ws_frame_header_bytes(payload_len: usize, mask: bool) -> (r: usize)
+    ensures
+        r == 2usize + (if payload_len < 126usize { 0usize } else if payload_len <= 65535usize { 2usize } else { 8usize }) + (if mask { 4usize } else { 0usize }),
+        2usize <= r && r <= 14usize,
+{
+    let header_extra: usize = if payload_len < 126 {
+        0
+    } else if payload_len <= 65535 {
+        2
+    } else {
+        8
+    };
+    let mask_bytes: usize = if mask { 4 } else { 0 };
+    2 + header_extra + mask_bytes
+}
+
+} // verus!
+
 /// Validates and decodes an incoming 64-byte MTProto obfuscated2 client handshake.
 pub fn try_handshake(handshake: &[u8; 64], secret: &[u8; 16]) -> Option<HandshakeInfo> {
     let mut dec_prekey_and_iv = [0u8; 48];
@@ -698,17 +756,7 @@ pub fn try_handshake(handshake: &[u8; 64], secret: &[u8; 16]) -> Option<Handshak
     }
 
     let dc_idx = i16::from_le_bytes([decrypted[60], decrypted[61]]);
-    let is_media = dc_idx < 0;
-    let mut dc_id = dc_idx.unsigned_abs();
-    let is_test_dc = if dc_id >= 10000 {
-        dc_id -= 10000;
-        true
-    } else {
-        false
-    };
-    if dc_id == 0 {
-        return None;
-    }
+    let (dc_id, is_media, is_test_dc) = decode_mtproto_dc_fields(dc_idx)?;
 
     Some(HandshakeInfo {
         dc_idx,
@@ -893,6 +941,7 @@ impl MsgSplitter {
 
 enum WsTransport {
     Tls(Box<TlsStream<TcpStream>>),
+    TlsSplit(Box<TlsStream<crate::warp::SplitHelloStream<TcpStream>>>),
     Plain(TcpStream),
 }
 
@@ -904,6 +953,7 @@ impl AsyncRead for WsTransport {
     ) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             WsTransport::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            WsTransport::TlsSplit(s) => Pin::new(s).poll_read(cx, buf),
             WsTransport::Plain(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
@@ -917,6 +967,7 @@ impl AsyncWrite for WsTransport {
     ) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
             WsTransport::Tls(s) => Pin::new(s).poll_write(cx, buf),
+            WsTransport::TlsSplit(s) => Pin::new(s).poll_write(cx, buf),
             WsTransport::Plain(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
@@ -924,6 +975,7 @@ impl AsyncWrite for WsTransport {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             WsTransport::Tls(s) => Pin::new(s).poll_flush(cx),
+            WsTransport::TlsSplit(s) => Pin::new(s).poll_flush(cx),
             WsTransport::Plain(s) => Pin::new(s).poll_flush(cx),
         }
     }
@@ -931,6 +983,7 @@ impl AsyncWrite for WsTransport {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             WsTransport::Tls(s) => Pin::new(s).poll_shutdown(cx),
+            WsTransport::TlsSplit(s) => Pin::new(s).poll_shutdown(cx),
             WsTransport::Plain(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
@@ -939,15 +992,8 @@ impl AsyncWrite for WsTransport {
 /// Encodes an RFC 6455 WebSocket frame (optionally masked for client->server frames).
 pub fn encode_ws_frame(opcode: u8, payload: &[u8], mask: bool) -> Vec<u8> {
     let len = payload.len();
-    let header_extra = if len < 126 {
-        0
-    } else if len <= 65535 {
-        2
-    } else {
-        8
-    };
-    let mask_bytes = if mask { 4 } else { 0 };
-    let mut frame = Vec::with_capacity(2 + header_extra + mask_bytes + len);
+    let header_len = ws_frame_header_bytes(len, mask);
+    let mut frame = Vec::with_capacity(header_len + len);
     frame.push(0x80 | (opcode & 0x0F)); // FIN = 1
 
     let mask_bit = if mask { 0x80 } else { 0x00 };
@@ -1171,6 +1217,19 @@ impl RawWebSocket {
         use_tls: bool,
         timeout: Duration,
     ) -> ZhubResult<Self> {
+        Self::connect_with_dpi_split(connect_host, sni_and_host, path, use_tls, false, timeout).await
+    }
+
+    /// Connects like [`Self::connect`], optionally fragmenting the TLS ClientHello
+    /// into two TLSPlaintext records to evade DPI boxes matching SNI in a single record.
+    pub async fn connect_with_dpi_split(
+        connect_host: &str,
+        sni_and_host: &str,
+        path: &str,
+        use_tls: bool,
+        dpi_split: bool,
+        timeout: Duration,
+    ) -> ZhubResult<Self> {
         // Fault injection is compiled only into the Rust test harness.
         #[cfg(test)]
         if std::env::var_os("ZHUB_TEST_STALL_WS").is_some() {
@@ -1189,13 +1248,24 @@ impl RawWebSocket {
             let server_name = ServerName::try_from(sni_and_host.to_string()).map_err(|_| {
                 ZhubError::validation("sni", format!("Invalid TLS SNI domain: {sni_and_host:?}"))
             })?;
-            let tls = tokio::time::timeout(timeout, tg_tls_connector().connect(server_name, tcp))
-                .await
-                .map_err(|_| ZhubError::Network(format!("TLS handshake timeout ({sni_and_host})")))?
-                .map_err(|e| {
-                    ZhubError::Network(format!("TLS handshake failed ({sni_and_host}): {e}"))
-                })?;
-            WsTransport::Tls(Box::new(tls))
+            if dpi_split {
+                let split_tcp = crate::warp::SplitHelloStream::new(tcp);
+                let tls = tokio::time::timeout(timeout, tg_tls_connector().connect(server_name, split_tcp))
+                    .await
+                    .map_err(|_| ZhubError::Network(format!("TLS handshake timeout ({sni_and_host})")))?
+                    .map_err(|e| {
+                        ZhubError::Network(format!("TLS handshake failed ({sni_and_host}): {e}"))
+                    })?;
+                WsTransport::TlsSplit(Box::new(tls))
+            } else {
+                let tls = tokio::time::timeout(timeout, tg_tls_connector().connect(server_name, tcp))
+                    .await
+                    .map_err(|_| ZhubError::Network(format!("TLS handshake timeout ({sni_and_host})")))?
+                    .map_err(|e| {
+                        ZhubError::Network(format!("TLS handshake failed ({sni_and_host}): {e}"))
+                    })?;
+                WsTransport::Tls(Box::new(tls))
+            }
         } else {
             WsTransport::Plain(tcp)
         };
@@ -1312,6 +1382,9 @@ fn helper_candidates(exe_path: &Path, helper_name: &str) -> Vec<PathBuf> {
     candidates
 }
 
+#[path = "tg_helper_start.rs"]
+mod helper_start;
+
 fn helper_binary_path() -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(path) = std::env::var_os("ZHUB_TG_WS_PROXY_BIN").map(PathBuf::from) {
@@ -1393,6 +1466,8 @@ struct TgProxyStats {
     // Temporarily prefer direct TCP on the next connection to a silent WS DC.
     failed_tcp: std::sync::Mutex<std::collections::HashMap<i16, (u16, Instant)>>,
     bypass_ws: std::sync::Mutex<std::collections::HashMap<i16, Instant>>,
+    last_good_cf: StdRwLock<Option<String>>,
+    cf_cursor: AtomicU64,
     running: AtomicBool,
     active_connections: AtomicU64,
     total_connections: AtomicU64,
@@ -1405,6 +1480,36 @@ struct TgProxyStats {
 }
 
 impl TgProxyStats {
+    fn remember_good_cf(&self, domain: &str) {
+        if let Ok(mut slot) = self.last_good_cf.write() {
+            *slot = Some(domain.to_string());
+        }
+    }
+
+    fn pick_cf_domains(&self, all: &[String], max: usize) -> Vec<String> {
+        if all.is_empty() || max == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(all.len().min(max));
+        if let Ok(guard) = self.last_good_cf.read() {
+            if let Some(ref good) = *guard {
+                if all.iter().any(|d| d == good) {
+                    out.push(good.clone());
+                }
+            }
+        }
+        let start = (self.cf_cursor.fetch_add(1, Ordering::Relaxed) as usize) % all.len();
+        for offset in 0..all.len() {
+            if out.len() >= max {
+                break;
+            }
+            let cand = &all[(start + offset) % all.len()];
+            if !out.iter().any(|existing| existing == cand) {
+                out.push(cand.clone());
+            }
+        }
+        out
+    }
     fn tcp_ports(&self, dc: i16) -> [u16; 2] {
         let avoid_443 = self.failed_tcp.lock().is_ok_and(|map| {
             map.get(&dc).is_some_and(|(port, at)| *port == 443 && at.elapsed() < Duration::from_secs(60))
@@ -1416,6 +1521,9 @@ impl TgProxyStats {
         if dc_default_tcp_ip(dc.unsigned_abs()).is_some() {
             if let Ok(mut map) = self.failed_tcp.lock() {
                 map.insert(dc, (port, Instant::now()));
+            }
+            if let Ok(mut map) = self.bypass_ws.lock() {
+                map.remove(&dc);
             }
         }
     }
@@ -1616,12 +1724,22 @@ impl TgProxyRuntime {
         let cancel = CancellationToken::new();
         let loop_cancel = cancel.clone();
         let stats = Arc::clone(&self.stats);
-        let fallback_cfproxy = settings.fallback_cfproxy;
         let probes = settings.tele2drive_bridge.then(|| Arc::new(tokio::sync::Semaphore::new(4)));
-        let cf_domains: Arc<Vec<String>> = Arc::new(if !settings.custom_cf_domains.is_empty() {
-            validate_custom_cf_domains(settings.custom_cf_domains.clone())
+        let cf_domains = if !settings.custom_cf_domains.is_empty() {
+            let valid = validate_custom_cf_domains(settings.custom_cf_domains.clone());
+            if valid.is_empty() { default_cf_domains() } else { valid }
         } else {
             default_cf_domains()
+        };
+        let cf_worker_domains = validate_custom_cf_domains(settings.cf_worker_domains.clone());
+        let route_cfg = Arc::new(CfRouteConfig {
+            fallback_cfproxy: settings.fallback_cfproxy,
+            cf_mode: normalize_cf_mode(&settings.cf_mode).to_string(),
+            media_via_cf: settings.media_via_cf,
+            cf_no_secure: settings.cf_no_secure,
+            disable_tcp_fallback: settings.disable_tcp_fallback,
+            cf_domains,
+            cf_worker_domains,
         });
 
         let accept_task = tokio::spawn(async move {
@@ -1638,13 +1756,12 @@ impl TgProxyRuntime {
                                 let _ = stream.set_nodelay(true);
                                 let conn_stats = Arc::clone(&stats);
                                 let conn_cancel = loop_cancel.child_token();
-                                let conn_cf = Arc::clone(&cf_domains);
+                                let conn_route = Arc::clone(&route_cfg);
                                 tokio::spawn(async move {
                                     handle_client_connection(
                                         stream,
                                         secret,
-                                        fallback_cfproxy,
-                                        conn_cf,
+                                        conn_route,
                                         conn_stats,
                                         conn_cancel,
                                         local_probes,
@@ -1704,6 +1821,7 @@ impl TgProxyRuntime {
         helper_settings.host = host.to_string();
         helper_settings.secret = secret_hex.to_string();
 
+        let payload = serde_json::to_string(&helper_settings)?;
         let mut command = Command::new(&helper_path);
         command
             .stdin(Stdio::piped())
@@ -1751,92 +1869,17 @@ impl TgProxyRuntime {
                 return Err(ZhubError::Network(msg));
             }
         };
-        let mut stdin = match child.stdin.take() {
-            Some(stdin) => stdin,
-            None => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                let msg = "tg-ws-proxy helper stdin is unavailable".to_string();
-                self.stats.set_error(Some(msg.clone()));
-                return Err(ZhubError::Network(msg));
-            }
-        };
-        let payload = match serde_json::to_string(&helper_settings) {
-            Ok(payload) => payload,
-            Err(err) => {
-                drop(stdin);
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(err.into());
-            }
-        };
-        if let Err(err) = stdin.write_all(payload.as_bytes()).await {
-            drop(stdin);
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            let msg = format!("Failed to configure tg-ws-proxy helper: {err}");
-            self.stats.set_error(Some(msg.clone()));
-            return Err(ZhubError::Network(msg));
-        }
-        if let Err(err) = stdin.write_all(b"\n").await {
-            drop(stdin);
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            let msg = format!("Failed to configure tg-ws-proxy helper: {err}");
-            self.stats.set_error(Some(msg.clone()));
-            return Err(ZhubError::Network(msg));
-        }
-        if let Err(err) = stdin.flush().await {
-            drop(stdin);
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            let msg = format!("Failed to configure tg-ws-proxy helper: {err}");
-            self.stats.set_error(Some(msg.clone()));
-            return Err(ZhubError::Network(msg));
-        }
-
-        let stdout = match child.stdout.take() {
-            Some(stdout) => stdout,
-            None => {
-                drop(stdin);
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                let msg = "tg-ws-proxy helper stdout is unavailable".to_string();
-                self.stats.set_error(Some(msg.clone()));
-                return Err(ZhubError::Network(msg));
-            }
-        };
-        let mut lines = BufReader::new(stdout).lines();
-        let ready = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await;
-        let ready_line = match ready {
-            Ok(Ok(Some(line))) => line,
-            _ => {
-                drop(stdin);
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                let msg = "tg-ws-proxy helper did not report readiness".to_string();
-                self.stats.set_error(Some(msg.clone()));
+        let (stdin, lines, ready_value) = match helper_start::initialize(
+            &mut child, payload.as_bytes(), Duration::from_secs(5),
+        ).await {
+            Ok(ready) => ready,
+            Err(detail) => {
+                self.stats.set_error(Some(detail.clone()));
                 self.stats.running.store(false, Ordering::Relaxed);
                 self.helper_running.store(false, Ordering::Relaxed);
-                return Err(ZhubError::Network(msg));
+                return Err(ZhubError::Network(detail));
             }
         };
-        let ready_value: serde_json::Value =
-            serde_json::from_str(&ready_line).unwrap_or(serde_json::Value::Null);
-        if ready_value.get("event").and_then(|value| value.as_str()) != Some("ready") {
-            let detail = ready_value
-                .get("detail")
-                .and_then(|value| value.as_str())
-                .unwrap_or("tg-ws-proxy helper failed to start")
-                .to_string();
-            drop(stdin);
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            self.stats.set_error(Some(detail.clone()));
-            self.stats.running.store(false, Ordering::Relaxed);
-            self.helper_running.store(false, Ordering::Relaxed);
-            return Err(ZhubError::Network(detail));
-        }
         let bound_addr = ready_value
             .get("bound_addr")
             .and_then(|value| value.as_str())
@@ -1923,6 +1966,16 @@ impl Drop for ActiveConnGuard {
     }
 }
 
+struct CfRouteConfig {
+    fallback_cfproxy: bool,
+    cf_mode: String,
+    media_via_cf: bool,
+    cf_no_secure: bool,
+    disable_tcp_fallback: bool,
+    cf_domains: Vec<String>,
+    cf_worker_domains: Vec<String>,
+}
+
 enum UpstreamRoute {
     DirectWs(RawWebSocket),
     CfWs(RawWebSocket),
@@ -1943,65 +1996,191 @@ async fn first_available<T, F: std::future::Future<Output = Option<T>>>(routes: 
 }
 
 async fn direct_ws(domain: &str, pinned: Option<&str>, path: &str) -> Option<RawWebSocket> {
-    let dial = |host, delay| async move {
+    let dial = |host, dpi_split, delay| async move {
         tokio::time::sleep(delay).await;
-        RawWebSocket::connect(host, domain, path, true, UPSTREAM_CONNECT_TIMEOUT).await.ok()
+        RawWebSocket::connect_with_dpi_split(
+            host,
+            domain,
+            path,
+            true,
+            dpi_split,
+            UPSTREAM_CONNECT_TIMEOUT,
+        )
+        .await
+        .ok()
     };
     if let Some(ip) = pinned {
         first_available(vec![
-            dial(ip, Duration::ZERO),
-            dial(domain, Duration::from_millis(250)),
-        ]).await
+            dial(ip, true, Duration::ZERO),
+            dial(ip, false, Duration::from_millis(120)),
+            dial(domain, true, Duration::from_millis(250)),
+            dial(domain, false, Duration::from_millis(400)),
+        ])
+        .await
     } else {
-        dial(domain, Duration::ZERO).await
+        first_available(vec![
+            dial(domain, true, Duration::ZERO),
+            dial(domain, false, Duration::from_millis(150)),
+        ])
+        .await
+    }
+}
+
+async fn cf_connect_ws(
+    host: &str,
+    path: &str,
+    no_secure: bool,
+    timeout: Duration,
+) -> Option<RawWebSocket> {
+    let dial = |tls: bool, dpi_split: bool, delay: Duration| async move {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        tokio::time::timeout(
+            timeout,
+            RawWebSocket::connect_with_dpi_split(host, host, path, tls, dpi_split, timeout),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+    };
+    if no_secure {
+        first_available(vec![
+            dial(false, false, Duration::ZERO),
+            dial(true, true, Duration::from_millis(450)),
+            dial(true, false, Duration::from_millis(800)),
+        ])
+        .await
+    } else {
+        first_available(vec![
+            dial(true, true, Duration::ZERO),
+            dial(true, false, Duration::from_millis(250)),
+            dial(false, false, Duration::from_millis(650)),
+        ])
+        .await
     }
 }
 
 async fn connect_upstream_route(
     info: &HandshakeInfo,
-    fallback_cfproxy: bool,
-    cf_domains: &[String],
+    route_cfg: &CfRouteConfig,
     stats: &TgProxyStats,
 ) -> Option<UpstreamRoute> {
     use futures_util::{future::BoxFuture, FutureExt};
     let path = if info.is_test_dc { "/apiws_test" } else { "/apiws" };
     let pinned = if info.is_test_dc { None } else { dc_ws_redirect_ip(info.dc_id) };
+    let prefer_tcp = stats.prefer_tcp(info.dc_idx);
+    let cf_mode = normalize_cf_mode(&route_cfg.cf_mode);
+    let cf_enabled = route_cfg.fallback_cfproxy
+        || cf_mode != "fallback"
+        || !route_cfg.cf_worker_domains.is_empty();
+    let cf_only = cf_mode == "only" && cf_enabled;
+    let cf_first = cf_enabled
+        && (cf_mode == "priority" || cf_mode == "only" || (route_cfg.media_via_cf && info.is_media));
+
     let mut routes: Vec<BoxFuture<'_, Option<UpstreamRoute>>> = Vec::new();
-    let ws_delay = if stats.prefer_tcp(info.dc_idx) { 1200 } else { 0 };
-    for (i, domain) in ws_domains(info.dc_id, info.is_media).into_iter().enumerate() {
-        routes.push(async move {
-            tokio::time::sleep(Duration::from_millis(ws_delay + 150 * i as u64)).await;
-            direct_ws(&domain, pinned, path).await.map(UpstreamRoute::DirectWs)
-        }.boxed());
-    }
-    if fallback_cfproxy {
-        let dc = if info.dc_id == 203 { 2 } else { info.dc_id };
-        let suffix = if info.is_media { "-1" } else { "" };
-        for (i, base) in cf_domains.iter().take(4).enumerate() {
-            let host = format!("kws{dc}{suffix}.{base}");
+
+    if !cf_only {
+        let ws_delay = if cf_first {
+            1400
+        } else if prefer_tcp {
+            1200
+        } else {
+            0
+        };
+        for (i, domain) in ws_domains(info.dc_id, info.is_media).into_iter().enumerate() {
             routes.push(async move {
-                tokio::time::sleep(Duration::from_millis(ws_delay + 650 + i as u64 * 450)).await;
-                for tls in [true, false] {
-                    let attempt = RawWebSocket::connect(&host, &host, path, tls, CF_CONNECT_TIMEOUT);
-                    if let Ok(Ok(ws)) = tokio::time::timeout(CF_CONNECT_TIMEOUT, attempt).await {
-                        return Some(UpstreamRoute::CfWs(ws));
-                    }
+                let d = ws_delay + 150 * i as u64;
+                if d > 0 {
+                    tokio::time::sleep(Duration::from_millis(d)).await;
+                }
+                direct_ws(&domain, pinned, path).await.map(UpstreamRoute::DirectWs)
+            }.boxed());
+        }
+    }
+
+    if cf_enabled {
+        let cf_attempt_timeout = Duration::from_millis(3200);
+        let no_secure = route_cfg.cf_no_secure;
+
+        // 1. Cloudflare Workers (Flowseal /apiws?dst=<dc_tcp_ip>&dc=<dc_id>)
+        if !info.is_test_dc && !route_cfg.cf_worker_domains.is_empty() {
+            if let Some(tcp_ip) = dc_default_tcp_ip(info.dc_id) {
+                let worker_path = format!("/apiws?dst={tcp_ip}&dc={}", info.dc_id);
+                let worker_base = if cf_first || prefer_tcp { 0 } else { 250 };
+                for (i, worker) in route_cfg.cf_worker_domains.iter().take(4).enumerate() {
+                    let worker = worker.clone();
+                    let wpath = worker_path.clone();
+                    routes.push(async move {
+                        let d = worker_base + 200 * i as u64;
+                        if d > 0 {
+                            tokio::time::sleep(Duration::from_millis(d)).await;
+                        }
+                        cf_connect_ws(&worker, &wpath, no_secure, cf_attempt_timeout)
+                            .await
+                            .map(UpstreamRoute::CfWs)
+                    }.boxed());
+                }
+            }
+        }
+
+        // 2. Cloudflare Proxy domains (built-in pool or user custom domains)
+        let dc = if info.dc_id == 203 { 2 } else { info.dc_id };
+        let cf_base = if cf_first || prefer_tcp {
+            if route_cfg.cf_worker_domains.is_empty() { 0 } else { 300 }
+        } else {
+            350
+        };
+        let picked = stats.pick_cf_domains(&route_cfg.cf_domains, 6);
+        for (i, base) in picked.into_iter().enumerate() {
+            let is_media = info.is_media;
+            routes.push(async move {
+                let d = cf_base + 220 * i as u64;
+                if d > 0 {
+                    tokio::time::sleep(Duration::from_millis(d)).await;
+                }
+                let ws = if is_media {
+                    let media_host = format!("kws{dc}-1.{base}");
+                    let main_host = format!("kws{dc}.{base}");
+                    let f1 = cf_connect_ws(&media_host, path, no_secure, cf_attempt_timeout);
+                    let f2 = async {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        cf_connect_ws(&main_host, path, no_secure, cf_attempt_timeout).await
+                    };
+                    first_available(vec![f1.boxed(), f2.boxed()]).await
+                } else {
+                    let host = format!("kws{dc}.{base}");
+                    cf_connect_ws(&host, path, no_secure, cf_attempt_timeout).await
+                };
+                if let Some(ws) = ws {
+                    stats.remember_good_cf(&base);
+                    return Some(UpstreamRoute::CfWs(ws));
                 }
                 None
             }.boxed());
         }
     }
+
     // A test DC must never be redirected to a production TCP endpoint.
-    if !info.is_test_dc {
+    if !info.is_test_dc && !cf_only && !route_cfg.disable_tcp_fallback {
         if let Some(ip) = dc_default_tcp_ip(info.dc_id) {
+            let tcp_base = if cf_first {
+                3400
+            } else if prefer_tcp {
+                if cf_enabled { 900 } else { 0 }
+            } else {
+                2800
+            };
             for (i, port) in stats.tcp_ports(info.dc_idx).into_iter().enumerate() {
                 routes.push(async move {
                     #[cfg(test)]
                     if port == 443 && std::env::var_os("ZHUB_TEST_ALT_PORT").is_some() {
                         return None;
                     }
-                    let delay = 1200 - ws_delay + 600 * i as u64;
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let delay = tcp_base + 600 * i as u64;
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
                     let tcp = TcpStream::connect((ip, port)).await.ok()?;
                     let _ = tcp.set_nodelay(true);
                     Some(UpstreamRoute::DirectTcp(tcp))
@@ -2009,14 +2188,13 @@ async fn connect_upstream_route(
             }
         }
     }
-    tokio::time::timeout(Duration::from_secs(8), first_available(routes)).await.ok().flatten()
+    tokio::time::timeout(Duration::from_secs(10), first_available(routes)).await.ok().flatten()
 }
 
 async fn handle_client_connection(
     mut client: TcpStream,
     secret: [u8; 16],
-    fallback_cfproxy: bool,
-    cf_domains: Arc<Vec<String>>,
+    route_cfg: Arc<CfRouteConfig>,
     stats: Arc<TgProxyStats>,
     cancel: CancellationToken,
     local_probes: Option<Arc<tokio::sync::Semaphore>>,
@@ -2055,7 +2233,7 @@ async fn handle_client_connection(
 
     let route = tokio::select! {
         _ = cancel.cancelled() => return,
-        r = connect_upstream_route(&info, fallback_cfproxy, &cf_domains, &stats) => r,
+        r = connect_upstream_route(&info, &route_cfg, &stats) => r,
     };
 
     let Some(route) = route else {
@@ -2281,27 +2459,53 @@ async fn probe_dc_ws(connect_ip: &str, domain: &str) -> (bool, Option<u32>, Stri
 }
 
 async fn probe_cf_fallback(settings: &TgProxySettings) -> (bool, Option<u32>, Option<String>) {
-    if !settings.fallback_cfproxy {
+    let cf_mode = normalize_cf_mode(&settings.cf_mode);
+    let workers = validate_custom_cf_domains(settings.cf_worker_domains.clone());
+    let cf_enabled = settings.fallback_cfproxy || cf_mode != "fallback" || !workers.is_empty();
+    if !cf_enabled {
         return (false, None, None);
     }
+
+    for worker in workers.iter().take(3) {
+        let start = Instant::now();
+        if let Some(ws) = cf_connect_ws(
+            worker,
+            "/apiws?dst=149.154.167.51&dc=2",
+            settings.cf_no_secure,
+            Duration::from_secs(4),
+        )
+        .await
+        {
+            let ms = elapsed_ms(start);
+            ws.close().await;
+            return (true, Some(ms), Some(format!("worker:{worker}")));
+        }
+    }
+
     let domains = if !settings.custom_cf_domains.is_empty() {
-        validate_custom_cf_domains(settings.custom_cf_domains.clone())
+        let valid = validate_custom_cf_domains(settings.custom_cf_domains.clone());
+        if valid.is_empty() { default_cf_domains() } else { valid }
     } else {
         default_cf_domains()
     };
 
-    for base_domain in domains.iter().take(3) {
+    for base_domain in domains.iter().take(5) {
         let cf_host = format!("kws2.{base_domain}");
         let start = Instant::now();
-        if let Ok(ws) =
-            RawWebSocket::connect(&cf_host, &cf_host, "/apiws", true, Duration::from_secs(4)).await
+        if let Some(ws) = cf_connect_ws(
+            &cf_host,
+            "/apiws",
+            settings.cf_no_secure,
+            Duration::from_secs(4),
+        )
+        .await
         {
             let ms = elapsed_ms(start);
             ws.close().await;
             return (true, Some(ms), Some(base_domain.clone()));
         }
     }
-    (false, None, domains.first().cloned())
+    (false, None, workers.first().or_else(|| domains.first()).cloned())
 }
 
 async fn probe_local_listener(host: &str, port: u16) -> bool {
@@ -2310,8 +2514,15 @@ async fn probe_local_listener(host: &str, port: u16) -> bool {
     } else if host == "::" {
         "::1"
     } else {
-        host
+        host.trim_matches(|c| c == '[' || c == ']')
     };
+    if let Ok(ip) = connect_host.parse::<std::net::IpAddr>() {
+        let addr = std::net::SocketAddr::new(ip, port);
+        return matches!(
+            tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(addr)).await,
+            Ok(Ok(_))
+        );
+    }
     let addr = (connect_host, port);
     matches!(
         tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(addr)).await,
@@ -2398,6 +2609,16 @@ mod tests {
         assert_eq!(stats.tcp_ports(-2), [443, 80]);
     }
 
+    #[test]
+    fn tcp_failed_clears_ws_bypass_for_same_dc() {
+        let stats = TgProxyStats::default();
+        stats.ws_silent(2);
+        assert!(stats.prefer_tcp(2));
+        stats.tcp_failed(2, 443);
+        assert!(!stats.prefer_tcp(2), "TCP failure must re-enable WebSocket attempts");
+        assert_eq!(stats.tcp_ports(2), [80, 443]);
+    }
+
     #[tokio::test]
     #[ignore = "requires live Telegram endpoints"]
     async fn live_telegram_roundtrip() {
@@ -2409,7 +2630,7 @@ mod tests {
         let secret = [0x33; 16];
         let settings = TgProxySettings {
             enabled: true, host: "127.0.0.1".into(), port,
-            secret: hex::encode(secret), fallback_cfproxy: false, custom_cf_domains: vec![], tele2drive_bridge: false,
+            secret: hex::encode(secret), fallback_cfproxy: false, custom_cf_domains: vec![], tele2drive_bridge: false, ..Default::default()
         };
         let addr = rt.start(&settings).await.unwrap();
         let mut failures = vec![];
@@ -2537,7 +2758,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let settings = TgProxySettings {
             enabled: true, host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(),
-            secret: generate_secret_hex(), fallback_cfproxy: false, custom_cf_domains: vec![], tele2drive_bridge: false,
+            secret: generate_secret_hex(), fallback_cfproxy: false, custom_cf_domains: vec![], tele2drive_bridge: false, ..Default::default()
         };
         let rt = TgProxyRuntime::default();
         assert!(rt.start(&settings).await.is_err());
@@ -2561,13 +2782,19 @@ mod tests {
     #[tokio::test]
     async fn ipv6_listener_and_local_probe_match() {
         let Ok(socket) = TcpListener::bind("[::1]:0").await else { return };
-        let port = socket.local_addr().unwrap().port();
+        let addr = socket.local_addr().unwrap();
+        let port = addr.port();
+        if let Err(err) = TcpStream::connect(addr).await {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                return;
+            }
+        }
         assert!(probe_local_listener("::1", port).await);
         drop(socket);
         let rt = TgProxyRuntime::new();
         let settings = TgProxySettings {
             enabled: true, host: "::1".into(), port, secret: generate_secret_hex(),
-            fallback_cfproxy: false, custom_cf_domains: vec![], tele2drive_bridge: false,
+            fallback_cfproxy: false, custom_cf_domains: vec![], tele2drive_bridge: false, ..Default::default()
         };
         let addr = rt.start(&settings).await.unwrap();
         assert!(addr.is_ipv6());
@@ -3108,6 +3335,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_reconfiguration_before_rebind_preserves_existing_proxy_owner() {
+        let runtime = TgProxyRuntime::new();
+        let address: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let token = CancellationToken::new();
+        let accept = token.clone();
+        let accept_task = tokio::spawn(async move { accept.cancelled().await });
+        *runtime.running.lock().await = Some(RunningProxy::InProcess {
+            cancel: token.clone(), accept_task, bound_addr: address,
+        });
+        runtime.stats.running.store(true, Ordering::Relaxed);
+        let invalid = TgProxySettings { port: 0, ..Default::default() };
+        assert!(runtime.start(&invalid).await.is_err());
+        assert!(!token.is_cancelled());
+        assert!(runtime.is_running());
+        assert_eq!(runtime.bound_addr().await, Some(address));
+        runtime.stop().await;
+        assert!(token.is_cancelled() && !runtime.is_running());
+    }
+
+    #[tokio::test]
     #[ignore = "requires a built tg-ws-proxy helper"]
     async fn packaged_helper_rebinds_and_preserves_a_busy_port() {
         let rt = TgProxyRuntime::new();
@@ -3171,6 +3418,7 @@ mod tests {
             fallback_cfproxy: true,
             custom_cf_domains: Vec::new(),
             tele2drive_bridge: true,
+            ..Default::default()
         };
 
         let bound = rt.start(&settings).await.expect("start local proxy");
@@ -3187,4 +3435,62 @@ mod tests {
         assert!(!rt.is_running());
         assert!(rt.bound_addr().await.is_none());
     }
+
+    #[test]
+    fn cf_mode_normalization_and_domain_rotation() {
+        assert_eq!(normalize_cf_mode("priority"), "priority");
+        assert_eq!(normalize_cf_mode("ONLY"), "only");
+        assert_eq!(normalize_cf_mode("unknown"), "fallback");
+
+        let stats = TgProxyStats::default();
+        let pool: Vec<String> = (0..10).map(|i| format!("d{i}.co.uk")).collect();
+        let first = stats.pick_cf_domains(&pool, 4);
+        assert_eq!(first, vec!["d0.co.uk", "d1.co.uk", "d2.co.uk", "d3.co.uk"]);
+
+        stats.remember_good_cf("d7.co.uk");
+        let second = stats.pick_cf_domains(&pool, 4);
+        assert_eq!(second[0], "d7.co.uk");
+        assert_eq!(second.len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod verus_spots {
+    use super::*;
+    use vstd::pervasive::runtime_assert;
+    use vstd::prelude::*;
+    verus! {
+    /// pdd_spot: i16::MIN decodes without overflow as media test DC 22768.
+    #[test]
+    fn spot_dc_min_does_not_overflow() {
+        let r = decode_mtproto_dc_fields(i16::MIN);
+        match r {
+            Some((dc_id, is_media, is_test_dc)) => {
+                runtime_assert(dc_id == 22768u16 && is_media && is_test_dc);
+            }
+            None => runtime_assert(false),
+        }
+    }
+    /// pdd_spot: test DC 0 (-10000 and 10000) is rejected.
+    #[test]
+    fn spot_dc_test_zero_rejected() {
+        let r1 = decode_mtproto_dc_fields(10000i16);
+        let r2 = decode_mtproto_dc_fields(-10000i16);
+        runtime_assert(r1.is_none() && r2.is_none());
+    }
+    /// pdd_spot: RFC 6455 header lengths match spec for small, medium, and large payloads.
+    #[test]
+    fn spot_ws_header_lengths() {
+        runtime_assert(ws_frame_header_bytes(0, false) == 2);
+        runtime_assert(ws_frame_header_bytes(125, true) == 6);
+        runtime_assert(ws_frame_header_bytes(126, true) == 8);
+        runtime_assert(ws_frame_header_bytes(70000, true) == 14);
+    }
+    /// pdd_refute: masked small frame header cannot be 2 bytes.
+    #[cfg(pdd_refute = "ws_header_wrong_masked_size")]
+    #[test]
+    fn refute_ws_header_wrong_masked_size() {
+        runtime_assert(ws_frame_header_bytes(10, true) == 2);
+    }
+    } // verus!
 }

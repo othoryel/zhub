@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { ScanMonitor } from '../components/ScanMonitor';
+import { formatConflictItem } from '../components/StartupConflictsBanner';
 import { Select } from '../components/Select';
 import { Button, Disclosure, StatusBadge, Switch, Tooltip } from '../components/ui';
 import { formatCountdown, formatInterval, formatRelativeTime, t, type ResolvedLang } from '../i18n';
@@ -472,38 +473,8 @@ export function StrategiesPage({ embedded = false, onOpenConfig }: StrategiesPag
     void updateSettings({ check_interval_minutes: parsed });
   };
 
-  const formatConflict = (item: DiagnosticItem): { label: string; detail: string } => {
-    if (lang !== 'ru') return { label: item.label, detail: item.detail };
-    switch (item.id) {
-      case 'dpi_conflict':
-        return {
-          label: 'Конфликтующий DPI-инструмент',
-          detail: 'Закройте другие программы обхода DPI (GoodbyeDPI, ByeDPI, дубли winws/nfqws).',
-        };
-      case 'ipv6_active':
-        return {
-          label: 'Активен глобальный IPv6',
-          detail: 'IPv6 может идти мимо части правил Zapret. При проблемах отключите IPv6 в адаптере или проверьте обход.',
-        };
-      case 'tcp_timestamps_disabled':
-        return {
-          label: 'Отключены TCP timestamps',
-          detail: 'Некоторые стратегии badseq/ts требуют включённых RFC 1323 TCP timestamps в Windows.',
-        };
-      case 'doh_hosts_conflict':
-        return {
-          label: 'Включён зашифрованный DNS (DoH/DoT)',
-          detail: 'Системный или браузерный DoH/DoT может игнорировать записи hosts для SNI-прокси.',
-        };
-      case 'dual_nftables':
-        return {
-          label: 'Конфликт таблиц nftables',
-          detail: 'Найдены лишние таблицы zapret/zapret2. Используйте «Переустановить начисто» в Настройках.',
-        };
-      default:
-        return { label: item.label, detail: item.detail };
-    }
-  };
+  const formatConflict = (item: DiagnosticItem): { label: string; detail: string } =>
+    formatConflictItem(item, lang);
 
   const filterTabs: Array<{ id: StrategyFilter; label: string }> = [
     { id: 'all', label: t(lang, 'history.filterAll') },
@@ -1122,9 +1093,9 @@ export function StrategiesPage({ embedded = false, onOpenConfig }: StrategiesPag
       <ScanMonitor />
 
       {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[240px]">
-          <div className="relative flex-1 min-w-[200px] max-w-[320px]">
+      <div className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="relative flex-1 min-w-[200px] max-w-[340px]">
             <Search
               className="w-4 h-4 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
               strokeWidth={1.6}
@@ -1141,6 +1112,33 @@ export function StrategiesPage({ embedded = false, onOpenConfig }: StrategiesPag
             />
           </div>
 
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {state.mode !== 'vpn' && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setTargetedOpen((v) => !v)}
+                aria-expanded={targetedOpen}
+              >
+                <Activity className="w-3.5 h-3.5" strokeWidth={1.6} />
+                <span>{lang === 'ru' ? 'Точечный тест' : 'Targeted scan'}</span>
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => void handleCopyScanReport()}
+            >
+              <Copy className="w-3.5 h-3.5" strokeWidth={1.6} />
+              <span>{lang === 'ru' ? 'Копировать отчёт' : 'Copy report'}</span>
+            </Button>
+            <div className="text-[12.5px] font-mono tabular-nums text-[var(--text-tertiary)] pl-1">
+              {filteredStrategies.length} / {state.strategies.length}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center">
           <div
             role="tablist"
             aria-label={t(lang, 'strategies.title')}
@@ -1165,31 +1163,6 @@ export function StrategiesPage({ embedded = false, onOpenConfig }: StrategiesPag
                 </button>
               );
             })}
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {state.mode !== 'vpn' && (
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => setTargetedOpen((v) => !v)}
-              aria-expanded={targetedOpen}
-            >
-              <Activity className="w-3.5 h-3.5" strokeWidth={1.6} />
-              <span>{lang === 'ru' ? 'Точечный тест' : 'Targeted scan'}</span>
-            </Button>
-          )}
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => void handleCopyScanReport()}
-          >
-            <Copy className="w-3.5 h-3.5" strokeWidth={1.6} />
-            <span>{lang === 'ru' ? 'Копировать отчёт' : 'Copy report'}</span>
-          </Button>
-          <div className="text-[12.5px] font-mono tabular-nums text-[var(--text-tertiary)] pl-1">
-            {filteredStrategies.length} / {state.strategies.length}
           </div>
         </div>
       </div>

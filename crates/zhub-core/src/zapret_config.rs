@@ -1673,8 +1673,7 @@ pub fn parse_import_strategy(
 
     // Format A: zhub://strategy/<base64url>
     const LINK_PREFIX: &str = "zhub://strategy/";
-    if trimmed.len() >= LINK_PREFIX.len()
-        && trimmed[..LINK_PREFIX.len()].eq_ignore_ascii_case(LINK_PREFIX)
+    if trimmed.get(..LINK_PREFIX.len()).is_some_and(|s| s.eq_ignore_ascii_case(LINK_PREFIX))
     {
         let encoded = trimmed[LINK_PREFIX.len()..].trim();
         if encoded.is_empty() {
@@ -1758,7 +1757,43 @@ pub fn parse_import_strategy(
     Ok((pick_strategy_name(fallback_name, None), cfg))
 }
 
-const ZAPRET2_FORBIDDEN_CHARS: &[char] = &['`', '$', ';', '|', '&', '<', '>', '\0', '\r', '\n'];
+vstd::prelude::verus! {
+
+pub(crate) fn is_forbidden_zapret2_char(ch: char) -> (r: bool)
+    ensures
+        r <==> (
+            ch == '`'
+            || ch == '$'
+            || ch == ';'
+            || ch == '|'
+            || ch == '&'
+            || ch == '<'
+            || ch == '>'
+            || ch == '\0'
+            || ch == '\r'
+            || ch == '\n'
+        ),
+{
+    ch == '`'
+        || ch == '$'
+        || ch == ';'
+        || ch == '|'
+        || ch == '&'
+        || ch == '<'
+        || ch == '>'
+        || ch == '\0'
+        || ch == '\r'
+        || ch == '\n'
+}
+
+pub(crate) fn is_valid_port_range(start: u32, end: u32) -> (r: bool)
+    ensures
+        r <==> (1u32 <= start && start <= end && end <= 65535u32),
+{
+    start >= 1 && start <= end && end <= 65535
+}
+
+} // verus!
 
 const ZAPRET2_ALLOWED_FLAGS: &[&str] = &[
     "--wf-tcp-out",
@@ -2134,7 +2169,7 @@ fn collect_valid_port_items(csv: &str, out: &mut Vec<String>) {
             },
             None => start,
         };
-        if (1..=65535).contains(&start) && (1..=65535).contains(&end) && start <= end {
+        if is_valid_port_range(start, end) {
             let normalized = if start == end {
                 start.to_string()
             } else {
@@ -2230,7 +2265,7 @@ pub fn compile_zapret2_plan(
     let fake_prefix = dir_with_trailing_sep(fake_dir, for_windows);
     let (gf_tcp, gf_udp, gf_any) = crate::game_fixes::resolve_game_filter_ports(game_settings);
     let (yt_ws_opts, yt_ws_profile) =
-        crate::game_fixes::resolve_youtube_ws_vars(&game_settings.youtube_ws_mode, &lua_prefix);
+        crate::game_fixes::resolve_youtube_ws_vars(&game_settings.youtube_ws_mode, "%LUA%");
 
     let mut chunks: Vec<String> = Vec::new();
     let mut started_command = false;
@@ -2288,15 +2323,6 @@ pub fn compile_zapret2_plan(
         ("%GameFilter%", gf_any.as_str()),
         ("%YoutubeWSOptions%", yt_ws_opts.as_str()),
         ("%YoutubeWSProfile%", yt_ws_profile.as_str()),
-        ("%~dp0lua\\", lua_prefix.as_str()),
-        ("%~dp0lua/", lua_prefix.as_str()),
-        ("%~dp0lists\\", lists_prefix.as_str()),
-        ("%~dp0lists/", lists_prefix.as_str()),
-        ("%~dp0bin\\", fake_prefix.as_str()),
-        ("%~dp0bin/", fake_prefix.as_str()),
-        ("%LUA%", lua_prefix.as_str()),
-        ("%LISTS%", lists_prefix.as_str()),
-        ("%BIN%", fake_prefix.as_str()),
     ] {
         combined = replace_case_insensitive_var(&combined, var, val);
     }
@@ -2316,11 +2342,28 @@ pub fn compile_zapret2_plan(
             continue;
         }
 
-        if token.chars().any(|ch| ZAPRET2_FORBIDDEN_CHARS.contains(&ch)) {
+        // Check forbidden shell metacharacters on the preset text BEFORE expanding
+        // local filesystem paths, so Windows usernames containing '&', '$', ';', or
+        // spaces never break compilation while preset injection stays blocked.
+        if token.chars().any(is_forbidden_zapret2_char) {
             return Err(ZhubError::validation(
                 "preset",
                 format!("zapret2 argument contains forbidden shell metacharacter: {token:?}"),
             ));
+        }
+
+        for (var, val) in [
+            ("%~dp0lua\\", lua_prefix.as_str()),
+            ("%~dp0lua/", lua_prefix.as_str()),
+            ("%~dp0lists\\", lists_prefix.as_str()),
+            ("%~dp0lists/", lists_prefix.as_str()),
+            ("%~dp0bin\\", fake_prefix.as_str()),
+            ("%~dp0bin/", fake_prefix.as_str()),
+            ("%LUA%", lua_prefix.as_str()),
+            ("%LISTS%", lists_prefix.as_str()),
+            ("%BIN%", fake_prefix.as_str()),
+        ] {
+            token = replace_case_insensitive_var(&token, var, val);
         }
 
         if !token.starts_with("--") {
@@ -2453,10 +2496,18 @@ pub fn compile_zapret2_plan(
         for arg in &mut compiled {
             if arg == "--new" {
                 in_game_profile = false;
+            } else if arg.contains("Discord Voice")
+                || arg.contains("Discord Stream")
+                || arg.contains("ACTIVE_DISCORD")
+                || arg.starts_with("--filter-udp=19294-")
+            {
+                in_game_profile = false;
             } else if arg.contains("GameFilter UDP")
                 || arg.contains("ACTIVE_GAME")
                 || arg.contains("ipset-game.txt")
-                || (arg.starts_with("--filter-udp=") && !arg.contains("443"))
+                || (arg.starts_with("--filter-udp=")
+                    && !arg.contains("443")
+                    && !arg.contains("19294"))
             {
                 in_game_profile = true;
             } else if in_game_profile
@@ -3400,8 +3451,7 @@ pub fn parse_import_strategy_any(
 
     // Check zhub://strategy/ link first (supports both v1 ZapretConfig and v2 Zapret2 preset)
     const LINK_PREFIX: &str = "zhub://strategy/";
-    if trimmed.len() >= LINK_PREFIX.len()
-        && trimmed[..LINK_PREFIX.len()].eq_ignore_ascii_case(LINK_PREFIX)
+    if trimmed.get(..LINK_PREFIX.len()).is_some_and(|s| s.eq_ignore_ascii_case(LINK_PREFIX))
     {
         let encoded = trimmed[LINK_PREFIX.len()..].trim();
         if encoded.is_empty() {
@@ -3714,6 +3764,14 @@ NFQWS_OPT='
     }
 
     #[test]
+    fn unicode_import_does_not_slice_through_a_character() {
+        let raw = format!("{}я", "a".repeat("zhub://strategy/".len()-1));
+        let p = Path::new(".");
+        assert!(parse_import_strategy(&raw, "test").is_err());
+        assert!(parse_import_strategy_any(&raw, "test", p, p, p).is_err());
+    }
+
+    #[test]
     fn import_rejects_shell_injection_and_path_traversal() {
         let malicious_bat = r#"
 start "evil" winws.exe --wf-tcp=443 --filter-tcp=443 --dpi-desync=fake --dpi-desync-fake-tls="$(id).bin"
@@ -3764,7 +3822,7 @@ NFQWS_OPT='
             .into_iter()
             .filter(|s| s.engine == "zapret2")
             .collect();
-        assert_eq!(strategies.len(), 27, "expected 27 Zapret 2 presets");
+        assert_eq!(strategies.len(), 29, "expected 29 Zapret 2 presets");
 
         let win_lua = Path::new(r"C:\Users\Test\AppData\Local\zhub\zapret2\lua");
         let win_lists = Path::new(r"C:\Users\Test\AppData\Local\zhub\lists");
@@ -3924,9 +3982,9 @@ NFQWS_OPT='
             "expected >= 8 structured rules from ALT6, got {}",
             cfg.rules.len()
         );
-        assert_eq!(cfg.rules.len(), 9, "ALT6 has 9 non-template profiles");
+        assert_eq!(cfg.rules.len(), 10, "ALT6 has 10 non-template profiles");
         assert!(cfg.nfqws_ports_tcp.contains("80,443"));
-        assert!(cfg.nfqws_ports_udp.contains("443,19294-19344,50000-50100"));
+        assert!(cfg.nfqws_ports_udp.contains("443,19294-19344,50000-65535"));
 
         // Domain Quic
         assert_eq!(cfg.rules[0].protocol, "udp");
@@ -3939,43 +3997,51 @@ NFQWS_OPT='
 
         // Discord Voice
         assert_eq!(cfg.rules[1].protocol, "udp");
-        assert_eq!(cfg.rules[1].ports, "19294-19344,50000-50100");
+        assert_eq!(cfg.rules[1].ports, "19294-19344,50000-65535");
         assert_eq!(cfg.rules[1].filter_l7, "discord,stun");
         assert_eq!(cfg.rules[1].dpi_desync, "fake");
         assert_eq!(cfg.rules[1].fake_discord, "ACTIVE_DISCORD_UDP.bin");
         assert_eq!(cfg.rules[1].repeats, Some(6));
 
+        // Discord Stream (DTLS/SRTP unknown on 19294-19344,50000-50100)
+        assert_eq!(cfg.rules[2].protocol, "udp");
+        assert_eq!(cfg.rules[2].ports, "19294-19344,50000-50100");
+        assert_eq!(cfg.rules[2].filter_l7, "unknown");
+        assert_eq!(cfg.rules[2].cutoff, "n4");
+        assert_eq!(cfg.rules[2].dpi_desync, "fake");
+        assert_eq!(cfg.rules[2].repeats, Some(6));
+
         // Discord Media
-        assert_eq!(cfg.rules[2].protocol, "tcp");
-        assert_eq!(cfg.rules[2].ports, "2053,2083,2087,2096,8443");
-        assert_eq!(cfg.rules[2].hostlist_mode, "custom_domains");
-        assert_eq!(cfg.rules[2].hostlist_domains, "discord.media");
-        assert_eq!(cfg.rules[2].dpi_desync, "multisplit");
-        assert_eq!(cfg.rules[2].split_pos, "1");
-        assert_eq!(cfg.rules[2].split_seqovl, Some(681));
+        assert_eq!(cfg.rules[3].protocol, "tcp");
+        assert_eq!(cfg.rules[3].ports, "2053,2083,2087,2096,8443");
+        assert_eq!(cfg.rules[3].hostlist_mode, "custom_domains");
+        assert_eq!(cfg.rules[3].hostlist_domains, "discord.media");
+        assert_eq!(cfg.rules[3].dpi_desync, "multisplit");
+        assert_eq!(cfg.rules[3].split_pos, "1");
+        assert_eq!(cfg.rules[3].split_seqovl, Some(681));
         assert_eq!(
-            cfg.rules[2].split_seqovl_pattern,
+            cfg.rules[3].split_seqovl_pattern,
             "tls_clienthello_www_google_com.bin"
         );
 
         // Youtube
-        assert_eq!(cfg.rules[3].protocol, "tcp");
-        assert_eq!(cfg.rules[3].ports, "443");
-        assert_eq!(cfg.rules[3].hostlist_file, "list-google.txt");
-        assert_eq!(cfg.rules[3].ip_id, "zero");
-        assert_eq!(cfg.rules[3].split_seqovl, Some(681));
+        assert_eq!(cfg.rules[4].protocol, "tcp");
+        assert_eq!(cfg.rules[4].ports, "443");
+        assert_eq!(cfg.rules[4].hostlist_file, "list-google.txt");
+        assert_eq!(cfg.rules[4].ip_id, "zero");
+        assert_eq!(cfg.rules[4].split_seqovl, Some(681));
 
         // GameFilter TCP (cutoff -n3 -> "n3")
-        assert_eq!(cfg.rules[7].protocol, "tcp");
-        assert_eq!(cfg.rules[7].cutoff, "n3");
-        assert_eq!(cfg.rules[7].dpi_desync, "multisplit");
+        assert_eq!(cfg.rules[8].protocol, "tcp");
+        assert_eq!(cfg.rules[8].cutoff, "n3");
+        assert_eq!(cfg.rules[8].dpi_desync, "multisplit");
 
         // GameFilter UDP (cutoff -n2 -> "n2", repeats 12)
-        assert_eq!(cfg.rules[8].protocol, "udp");
-        assert_eq!(cfg.rules[8].cutoff, "n2");
-        assert_eq!(cfg.rules[8].dpi_desync, "fake");
-        assert_eq!(cfg.rules[8].repeats, Some(12));
-        assert_eq!(cfg.rules[8].fake_unknown_udp, "ACTIVE_GAME_UDP.bin");
+        assert_eq!(cfg.rules[9].protocol, "udp");
+        assert_eq!(cfg.rules[9].cutoff, "n2");
+        assert_eq!(cfg.rules[9].dpi_desync, "fake");
+        assert_eq!(cfg.rules[9].repeats, Some(12));
+        assert_eq!(cfg.rules[9].fake_unknown_udp, "ACTIVE_GAME_UDP.bin");
     }
 
     #[test]
@@ -4333,4 +4399,92 @@ NFQWS_OPT='
         );
         assert_eq!(shell_quote_opt_arg(""), "\"\"");
     }
+
+    #[test]
+    fn compile_zapret2_plan_allows_special_chars_and_spaces_in_windows_user_path() {
+        let root = Path::new(r"C:\Users\Ivan & Co $1\AppData\Local\Programs\ZHub\data");
+        let lua_dir = root.join("zapret2").join("lua");
+        let lists_dir = root.join("lists");
+        let fake_dir = root.join("fake");
+        let preset = r#"
+--wf-tcp-out=443
+--lua-init=@%LUA%blobs.lua
+--hostlist=%LISTS%list-general.txt
+--hostlist-exclude="%LISTS%list-exclude.txt"
+--lua-desync=fake:blob=tls_google
+"#;
+        let plan = compile_zapret2_plan(
+            preset,
+            &lua_dir,
+            &lists_dir,
+            &fake_dir,
+            true,
+            &crate::types::GameSettings::default(),
+        )
+        .expect("special chars & spaces in local user path must compile");
+        assert!(plan.args.iter().any(|a| a.contains("Ivan & Co $1") && a.starts_with("--lua-init=@")));
+        assert!(plan.args.iter().any(|a| a.contains("Ivan & Co $1") && a.starts_with("--hostlist=")));
+    }
+
+    #[test]
+    fn compile_zapret2_plan_rejects_shell_metachars_in_preset_text() {
+        let lua_dir = Path::new(r"C:\zhub\lua");
+        let lists_dir = Path::new(r"C:\zhub\lists");
+        let fake_dir = Path::new(r"C:\zhub\fake");
+        for bad in [
+            "--wf-tcp-out=443;whoami",
+            "--name=foo&bar",
+            "--lua-desync=fake:blob=$evil",
+        ] {
+            assert!(
+                compile_zapret2_plan(
+                    bad,
+                    lua_dir,
+                    lists_dir,
+                    fake_dir,
+                    true,
+                    &crate::types::GameSettings::default(),
+                )
+                .is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod verus_spots {
+    use super::*;
+    use vstd::pervasive::runtime_assert;
+    use vstd::prelude::*;
+    verus! {
+    /// pdd_spot: shell metacharacters are forbidden and plain alphanumerics are allowed.
+    #[test]
+    fn spot_shell_metachars_forbidden() {
+        runtime_assert(is_forbidden_zapret2_char(';'));
+        runtime_assert(is_forbidden_zapret2_char('&'));
+        runtime_assert(is_forbidden_zapret2_char('$'));
+        runtime_assert(!is_forbidden_zapret2_char('a'));
+    }
+    /// pdd_spot: valid port ranges lie in 1..=65535 with start <= end.
+    #[test]
+    fn spot_valid_port_range_bounds() {
+        runtime_assert(is_valid_port_range(80, 443));
+        runtime_assert(!is_valid_port_range(0, 443));
+        runtime_assert(!is_valid_port_range(443, 80));
+        runtime_assert(!is_valid_port_range(1, 65536));
+    }
+    /// pdd_refute: semicolon cannot be allowed in preset arguments.
+    #[cfg(pdd_refute = "semicolon_allowed")]
+    #[test]
+    fn refute_semicolon_allowed() {
+        runtime_assert(!is_forbidden_zapret2_char(';'));
+    }
+    /// pdd_refute: port 0 cannot be a valid range start.
+    #[cfg(pdd_refute = "port_zero_valid")]
+    #[test]
+    fn refute_port_zero_valid() {
+        runtime_assert(is_valid_port_range(0, 80));
+    }
+    } // verus!
 }

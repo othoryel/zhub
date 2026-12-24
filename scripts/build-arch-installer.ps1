@@ -161,13 +161,17 @@ $stageParent = Join-Path $workTemp 'stage'
 $stageDir = Join-Path $stageParent 'zhub'
 $tarPath = Join-Path $workTemp 'zhub-linux.tar.gz'
 $verifyTarPath = Join-Path $workTemp 'verify-extracted.tar.gz'
+# Keep the last published wrapper intact until verification of its successor succeeds.
+$outParent = [System.IO.Path]::GetDirectoryName($OutFile)
+$candidate = Join-Path $outParent ('.zhub-arch-wrapper-' + $guid + '.tmp')
+$ownsCandidate = $false
 
 try {
     [void](New-Item -ItemType Directory -Path $stageDir -Force)
 
     Write-Host "[build-arch-installer] Staging source tree from $RepoRoot ..."
 
-    $includeFiles = @('Cargo.toml', 'Cargo.lock', 'README.md', 'LICENSE', 'CHANGELOG.md')
+    $includeFiles = @('Cargo.toml', 'Cargo.lock', 'README.md', 'LICENSE', 'CHANGELOG.md', 'THIRD_PARTY_NOTICES.md')
     foreach ($file in $includeFiles) {
         $srcFile = Join-Path $RepoRoot $file
         if (Test-Path -LiteralPath $srcFile -PathType Leaf) {
@@ -182,6 +186,13 @@ try {
             throw "Required directory missing: $srcDir"
         }
         Copy-FilteredTree -SourceDir $srcDir -DestDir (Join-Path $stageDir $dir)
+    }
+
+    foreach ($notice in 'THIRD_PARTY_NOTICES.md','assets/zapret2/licenses/Flowseal-LICENSE.txt','assets/zapret2/licenses/Zapret2-LICENSE.txt') {
+        $path = Join-Path $stageDir $notice
+        if (!(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -le 0) {
+            throw "Missing or empty release notice: $notice"
+        }
     }
 
     # Normalize all Linux scripts and unit/packaging metadata files to Unix LF (no BOM).
@@ -284,12 +295,12 @@ __ZHUB_ARCHIVE_BELOW__
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     $headerBytes = $utf8NoBom.GetBytes($wrapperLf)
 
-    $outParent = Split-Path -Parent $OutFile
     if (-not (Test-Path -LiteralPath $outParent -PathType Container)) {
         [void](New-Item -ItemType Directory -Path $outParent -Force)
     }
 
-    $outFs = [System.IO.File]::Open($OutFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    $outFs = [System.IO.File]::Open($candidate, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    $ownsCandidate = $true
     try {
         $outFs.Write($headerBytes, 0, $headerBytes.Length)
         $inTar = [System.IO.File]::OpenRead($tarPath)
@@ -303,12 +314,12 @@ __ZHUB_ARCHIVE_BELOW__
     }
 
     # --- Self-verification ---
-    Write-Host "[build-arch-installer] Self-verifying $OutFile ..."
+    Write-Host "[build-arch-installer] Verifying candidate for $OutFile ..."
 
-    $outInfo = Get-Item -LiteralPath $OutFile
+    $outInfo = Get-Item -LiteralPath $candidate
     $probeLen = [Math]::Min([long]65536, $outInfo.Length)
     $probeBytes = New-Object byte[] $probeLen
-    $verifyFs = [System.IO.File]::OpenRead($OutFile)
+    $verifyFs = [System.IO.File]::OpenRead($candidate)
     try {
         [void]$verifyFs.Read($probeBytes, 0, $probeBytes.Length)
 
@@ -376,6 +387,9 @@ __ZHUB_ARCHIVE_BELOW__
     $requiredEntries = @(
         'zhub/Cargo.toml',
         'zhub/Cargo.lock',
+        'zhub/THIRD_PARTY_NOTICES.md',
+        'zhub/assets/zapret2/licenses/Flowseal-LICENSE.txt',
+        'zhub/assets/zapret2/licenses/Zapret2-LICENSE.txt',
         'zhub/crates/zhub-core/src/combined.rs',
         'zhub/ui/src/utils/routing.ts',
         'zhub/scripts/install-linux.sh',
@@ -408,14 +422,31 @@ __ZHUB_ARCHIVE_BELOW__
         }
     }
 
-    $sizeMb = [Math]::Round($outInfo.Length / 1MB, 2)
+    $wrapperHash = Get-LowerSha256 -Path $candidate
+    $fileSize = $outInfo.Length
+    $sizeMb = [Math]::Round($fileSize / 1MB, 2)
+    if ([System.IO.File]::Exists($OutFile)) {
+        # Replace an existing output only on success, without a non-atomic delete/copy gap.
+        [System.IO.File]::Replace($candidate, $OutFile, [System.Management.Automation.Language.NullString]::Value)
+    } else {
+        [System.IO.File]::Move($candidate, $OutFile)
+    }
+    $ownsCandidate = $false
     Write-Host "[build-arch-installer] OK! Built and verified:"
     Write-Host "  File:    $OutFile"
-    Write-Host "  Size:    $sizeMb MB ($($outInfo.Length) bytes)"
+    Write-Host "  Size:    $sizeMb MB ($fileSize bytes)"
     Write-Host "  Entries: $($entrySet.Count)"
-    Write-Host "  SHA-256: $roundTripHash"
+    Write-Host "  Installer SHA-256: $wrapperHash"
+    Write-Host "  Embedded tar.gz SHA-256: $roundTripHash"
 } finally {
-    if (Test-Path -LiteralPath $workTemp) {
-        Remove-Item -LiteralPath $workTemp -Recurse -Force -ErrorAction SilentlyContinue
+    if ($ownsCandidate) { [System.IO.File]::Delete($candidate) }
+    $base = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\', '/')
+    $owned = [System.IO.Path]::GetFullPath($workTemp)
+    if ([System.IO.Path]::GetDirectoryName($owned).TrimEnd('\', '/') -ine $base -or
+        [System.IO.Path]::GetFileName($owned) -cne ('zhub-pkg-' + $guid)) {
+        throw 'Refused unexpected wrapper staging cleanup path.'
+    }
+    if (Test-Path -LiteralPath $owned) {
+        Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

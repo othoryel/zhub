@@ -1,0 +1,1786 @@
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use rand::RngCore;
+use reqwest::redirect::Policy;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex as AsyncMutex, RwLock, watch};
+use url::Url;
+use uuid::Uuid;
+
+use crate::{ZhubError, ZhubResult};
+
+pub const DEFAULT_SUB_PROXY_PORT: u16 = 17890;
+pub const DEFAULT_CAPTURE_PORT: u16 = 18080;
+const CAPTURE_SESSION_TTL_SECS: u64 = 180;
+const MAX_EXTRA_HEADERS: usize = 16;
+const MAX_HEADER_VALUE_LEN: usize = 256;
+const MAX_REDIRECTS: usize = 5;
+const UPSTREAM_TIMEOUT_SECS: u64 = 15;
+const RESPONSE_CACHE_TTL_SECS: u64 = 15;
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const FORWARDED_HEADERS: &[&str] = &[
+    "content-type",
+    "subscription-userinfo",
+    "profile-title",
+    "profile-update-interval",
+    "support-url",
+    "profile-web-page-url",
+    "content-disposition",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct SubProxyEntry {
+    pub id: String,
+    pub name: String,
+    pub source_url: String,
+    pub source_host: String,
+    pub hwid: String,
+    pub user_agent: String,
+    pub device_os: String,
+    pub ver_os: String,
+    pub device_model: String,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+    pub created_at: u64,
+    #[serde(skip)]
+    pub request_count: u64,
+}
+
+impl Default for SubProxyEntry {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            source_url: String::new(),
+            source_host: String::new(),
+            hwid: String::new(),
+            user_agent: default_user_agent().to_string(),
+            device_os: default_device_os().to_string(),
+            ver_os: "11".to_string(),
+            device_model: "PC".to_string(),
+            extra_headers: BTreeMap::new(),
+            created_at: 0,
+            request_count: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "snake_case")]
+pub struct DeviceIdentity {
+    pub label: String,
+    pub hwid: String,
+    pub user_agent: String,
+    pub device_os: String,
+    pub ver_os: String,
+    pub device_model: String,
+    pub extra_headers: BTreeMap<String, String>,
+    pub captured_at: u64,
+    pub source_ip: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct SubProxyConfig {
+    pub port: u16,
+    pub allow_lan: bool,
+    pub entries: Vec<SubProxyEntry>,
+    pub spoof_enabled: bool,
+    pub spoof_identity: Option<DeviceIdentity>,
+}
+
+impl Default for SubProxyConfig {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_SUB_PROXY_PORT,
+            allow_lan: false,
+            entries: Vec::new(),
+            spoof_enabled: false,
+            spoof_identity: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SubProxyEntryView {
+    pub id: String,
+    pub name: String,
+    pub source_host: String,
+    pub hwid: String,
+    pub local_url: String,
+    pub lan_url: Option<String>,
+    pub created_at: u64,
+    pub request_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SubProxyStatus {
+    pub running: bool,
+    pub port: u16,
+    pub allow_lan: bool,
+    pub lan_ip: Option<String>,
+    pub entries: Vec<SubProxyEntryView>,
+    pub spoof_enabled: bool,
+    pub spoof_identity: Option<DeviceIdentity>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CaptureSessionStatus {
+    pub active: bool,
+    pub capture_url: Option<String>,
+    pub lan_ip: Option<String>,
+    pub port: Option<u16>,
+    pub expires_at: Option<u64>,
+    pub captured: Option<DeviceIdentity>,
+    pub last_browser_hit: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SubProxyCreateResult {
+    pub entry: SubProxyEntryView,
+    pub status: SubProxyStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SubProxySyncPayload {
+    pub sync_uri: String,
+    pub name: String,
+    pub hwid: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedUpstreamResponse {
+    fetched_at: Instant,
+    status_code: u16,
+    reason: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+type ResponseCache = Arc<RwLock<HashMap<String, CachedUpstreamResponse>>>;
+
+struct RunningListener {
+    port: u16,
+    allow_lan: bool,
+    shutdown_tx: watch::Sender<bool>,
+    join_handle: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CaptureRuntimeState {
+    active: bool,
+    captured: Option<DeviceIdentity>,
+    last_browser_hit: Option<String>,
+}
+
+struct RunningCapture {
+    port: u16,
+    lan_ip: String,
+    token: String,
+    expires_at: u64,
+    shutdown_tx: watch::Sender<bool>,
+    runtime: Arc<RwLock<CaptureRuntimeState>>,
+}
+
+pub struct SubProxyManager {
+    config_path: PathBuf,
+    config: Arc<RwLock<SubProxyConfig>>,
+    cache: ResponseCache,
+    listener: AsyncMutex<Option<RunningListener>>,
+    capture: AsyncMutex<Option<RunningCapture>>,
+}
+
+fn default_user_agent() -> &'static str {
+    if cfg!(windows) {
+        "Happ/4.6.0/windows"
+    } else {
+        "Happ/4.6.0/linux"
+    }
+}
+
+fn default_device_os() -> &'static str {
+    if cfg!(windows) { "Windows" } else { "Linux" }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn generate_random_hwid() -> String {
+    Uuid::new_v4().to_string()
+}
+
+fn generate_token() -> String {
+    let mut bytes = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+pub fn detect_lan_ipv4() -> Option<String> {
+    if let Some(ip) = crate::tg_proxy::detect_lan_ipv4() {
+        return Some(ip);
+    }
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(ip)
+            if !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_link_local()
+                && !(ip.octets()[0] == 172 && ip.octets()[1] == 29 && ip.octets()[2] == 209) =>
+        {
+            Some(ip.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn normalize_hwid(custom: Option<String>) -> ZhubResult<String> {
+    match custom {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(generate_random_hwid());
+            }
+            if trimmed.len() > 128
+                || trimmed
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(ZhubError::validation(
+                    "hwid",
+                    "Некорректный HWID: допустимы печатные символы без пробелов (до 128 символов).",
+                ));
+            }
+            Ok(trimmed.to_string())
+        }
+        None => Ok(generate_random_hwid()),
+    }
+}
+
+impl SubProxyManager {
+    pub fn new(config_path: PathBuf) -> Arc<Self> {
+        let loaded = std::fs::read_to_string(&config_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<SubProxyConfig>(&raw).ok())
+            .unwrap_or_default();
+        Arc::new(Self {
+            config_path,
+            config: Arc::new(RwLock::new(loaded)),
+            cache: Arc::new(RwLock::new(HashMap::new())),
+            listener: AsyncMutex::new(None),
+            capture: AsyncMutex::new(None),
+        })
+    }
+
+    pub async fn has_entries(&self) -> bool {
+        !self.config.read().await.entries.is_empty()
+    }
+
+    async fn save_config(&self, cfg: &SubProxyConfig) -> ZhubResult<()> {
+        let json = serde_json::to_string_pretty(cfg)?;
+        crate::platform::atomic_write_bytes(&self.config_path, json.as_bytes(), true)?;
+        Ok(())
+    }
+
+    pub async fn ensure_running(&self) -> ZhubResult<u16> {
+        let (desired_port, allow_lan, has_entries) = {
+            let cfg = self.config.read().await;
+            let port = if cfg.port == 0 {
+                DEFAULT_SUB_PROXY_PORT
+            } else {
+                cfg.port
+            };
+            (port, cfg.allow_lan, !cfg.entries.is_empty())
+        };
+
+        let mut guard = self.listener.lock().await;
+        if !has_entries {
+            if let Some(running) = guard.take() {
+                let _ = running.shutdown_tx.send(true);
+                let _ = tokio::time::timeout(Duration::from_millis(500), running.join_handle).await;
+            }
+            return Ok(desired_port);
+        }
+
+        if let Some(running) = guard.as_ref() {
+            if running.allow_lan == allow_lan {
+                return Ok(running.port);
+            }
+        }
+
+        if let Some(old) = guard.take() {
+            let _ = old.shutdown_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_millis(500), old.join_handle).await;
+        }
+
+        let bind_host = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+        let listener = bind_first_available(bind_host, desired_port).await?;
+        let actual_port = listener.local_addr()?.port();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let config_arc = Arc::clone(&self.config);
+        let cache_arc = Arc::clone(&self.cache);
+
+        let join_handle = tokio::spawn(async move {
+            run_accept_loop(listener, config_arc, cache_arc, shutdown_rx).await;
+        });
+
+        *guard = Some(RunningListener {
+            port: actual_port,
+            allow_lan,
+            shutdown_tx,
+            join_handle,
+        });
+
+        Ok(actual_port)
+    }
+
+    pub async fn status(&self) -> SubProxyStatus {
+        let _ = self.ensure_running().await;
+        let cfg = self.config.read().await.clone();
+        let guard = self.listener.lock().await;
+        let (running, port) = match guard.as_ref() {
+            Some(l) => (true, l.port),
+            None => (
+                false,
+                if cfg.port == 0 {
+                    DEFAULT_SUB_PROXY_PORT
+                } else {
+                    cfg.port
+                },
+            ),
+        };
+        drop(guard);
+
+        let lan_ip = if cfg.allow_lan {
+            detect_lan_ipv4()
+        } else {
+            None
+        };
+        let entries = cfg
+            .entries
+            .iter()
+            .map(|e| entry_to_view(e, port, lan_ip.as_deref()))
+            .collect();
+
+        SubProxyStatus {
+            running,
+            port,
+            allow_lan: cfg.allow_lan,
+            lan_ip,
+            entries,
+            spoof_enabled: cfg.spoof_enabled,
+            spoof_identity: cfg.spoof_identity,
+        }
+    }
+
+    pub async fn active_spoof_identity(&self) -> Option<DeviceIdentity> {
+        let cfg = self.config.read().await;
+        if !cfg.spoof_enabled {
+            return None;
+        }
+        cfg.spoof_identity
+            .as_ref()
+            .filter(|id| !id.hwid.trim().is_empty() || !id.user_agent.trim().is_empty())
+            .cloned()
+    }
+
+    pub async fn set_spoof_identity(
+        &self,
+        raw: DeviceIdentity,
+        enabled: bool,
+    ) -> ZhubResult<SubProxyStatus> {
+        let mut id = sanitize_device_identity(raw)?;
+        if id.hwid.is_empty() && id.user_agent.is_empty() {
+            return Err(ZhubError::validation(
+                "hwid",
+                "Укажите хотя бы HWID или User-Agent устройства.",
+            ));
+        }
+        if id.label.is_empty() {
+            id.label = build_identity_label(&id);
+        }
+        if id.captured_at == 0 {
+            id.captured_at = now_unix_secs();
+        }
+        {
+            let mut cfg = self.config.write().await;
+            cfg.spoof_identity = Some(id);
+            cfg.spoof_enabled = enabled;
+            self.save_config(&cfg).await?;
+        }
+        Ok(self.status().await)
+    }
+
+    pub async fn set_spoof_enabled(&self, enabled: bool) -> ZhubResult<SubProxyStatus> {
+        {
+            let mut cfg = self.config.write().await;
+            if enabled && cfg.spoof_identity.is_none() {
+                return Err(ZhubError::validation(
+                    "spoof_enabled",
+                    "Сначала захватите отпечаток телефона или введите HWID вручную.",
+                ));
+            }
+            cfg.spoof_enabled = enabled;
+            self.save_config(&cfg).await?;
+        }
+        Ok(self.status().await)
+    }
+
+    pub async fn clear_spoof_identity(&self) -> ZhubResult<SubProxyStatus> {
+        {
+            let mut cfg = self.config.write().await;
+            cfg.spoof_identity = None;
+            cfg.spoof_enabled = false;
+            self.save_config(&cfg).await?;
+        }
+        Ok(self.status().await)
+    }
+
+    pub async fn start_capture(&self) -> ZhubResult<CaptureSessionStatus> {
+        let lan_ip = detect_lan_ipv4().ok_or_else(|| {
+            ZhubError::validation(
+                "lan_ip",
+                "Не удалось определить локальный Wi-Fi / LAN IP этого ПК. Подключите ПК к домашней сети.",
+            )
+        })?;
+
+        let mut guard = self.capture.lock().await;
+        if let Some(old) = guard.take() {
+            let _ = old.shutdown_tx.send(true);
+        }
+
+        let listener = bind_first_available("0.0.0.0", DEFAULT_CAPTURE_PORT).await?;
+        let actual_port = listener.local_addr()?.port();
+        let token = generate_token();
+        let expires_at = now_unix_secs().saturating_add(CAPTURE_SESSION_TTL_SECS);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let runtime = Arc::new(RwLock::new(CaptureRuntimeState {
+            active: true,
+            captured: None,
+            last_browser_hit: None,
+        }));
+
+        let config_arc = Arc::clone(&self.config);
+        let config_path = self.config_path.clone();
+        let runtime_clone = Arc::clone(&runtime);
+        let token_clone = token.clone();
+        let shutdown_tx_clone = shutdown_tx.clone();
+
+        tokio::spawn(async move {
+            run_capture_loop(
+                listener,
+                token_clone,
+                config_arc,
+                config_path,
+                runtime_clone,
+                shutdown_tx_clone,
+                shutdown_rx,
+            )
+            .await;
+        });
+
+        let capture_url = format!("http://{lan_ip}:{actual_port}/capture/{token}");
+        *guard = Some(RunningCapture {
+            port: actual_port,
+            lan_ip: lan_ip.clone(),
+            token,
+            expires_at,
+            shutdown_tx,
+            runtime,
+        });
+
+        Ok(CaptureSessionStatus {
+            active: true,
+            capture_url: Some(capture_url),
+            lan_ip: Some(lan_ip),
+            port: Some(actual_port),
+            expires_at: Some(expires_at),
+            captured: None,
+            last_browser_hit: None,
+        })
+    }
+
+    pub async fn capture_status(&self) -> CaptureSessionStatus {
+        let mut guard = self.capture.lock().await;
+        let Some(cap) = guard.as_ref() else {
+            return CaptureSessionStatus {
+                active: false,
+                capture_url: None,
+                lan_ip: None,
+                port: None,
+                expires_at: None,
+                captured: None,
+                last_browser_hit: None,
+            };
+        };
+
+        let rt = cap.runtime.read().await.clone();
+        let expired = now_unix_secs() >= cap.expires_at;
+        if expired && rt.active {
+            let _ = cap.shutdown_tx.send(true);
+        }
+        let still_active = rt.active && !expired && rt.captured.is_none();
+        let status = CaptureSessionStatus {
+            active: still_active,
+            capture_url: still_active
+                .then(|| format!("http://{}:{}/capture/{}", cap.lan_ip, cap.port, cap.token)),
+            lan_ip: Some(cap.lan_ip.clone()),
+            port: Some(cap.port),
+            expires_at: Some(cap.expires_at),
+            captured: rt.captured.clone(),
+            last_browser_hit: rt.last_browser_hit.clone(),
+        };
+        if !still_active && expired && rt.captured.is_none() {
+            *guard = None;
+        }
+        status
+    }
+
+    pub async fn stop_capture(&self) -> CaptureSessionStatus {
+        let mut guard = self.capture.lock().await;
+        if let Some(old) = guard.take() {
+            let _ = old.shutdown_tx.send(true);
+            let mut rt = old.runtime.write().await;
+            rt.active = false;
+        }
+        CaptureSessionStatus {
+            active: false,
+            capture_url: None,
+            lan_ip: None,
+            port: None,
+            expires_at: None,
+            captured: None,
+            last_browser_hit: None,
+        }
+    }
+
+    pub async fn create_proxy(
+        &self,
+        raw_url: String,
+        custom_hwid: Option<String>,
+        custom_name: Option<String>,
+    ) -> ZhubResult<SubProxyCreateResult> {
+        let unwrapped = crate::vpn::unwrap_subscription_url(&raw_url)?;
+        let parsed = Url::parse(&unwrapped)
+            .map_err(|e| ZhubError::validation("url", format!("Некорректная ссылка подписки: {e}")))?;
+        if parsed.scheme() != "https" || parsed.host_str().is_none() {
+            return Err(ZhubError::validation(
+                "url",
+                "Поддерживаются только HTTPS-подписки (или deeplink happ://add/..., v2raytun://..., hiddify://..., sub://...).",
+            ));
+        }
+        validate_upstream_url_host(&parsed)
+            .map_err(|msg| ZhubError::validation("url", msg))?;
+
+        let host = parsed.host_str().unwrap_or("subscription").to_string();
+        let requested_hwid_trimmed = custom_hwid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let hwid = normalize_hwid(custom_hwid)?;
+        let name = custom_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| host.clone());
+
+        let (user_agent, device_os, ver_os, device_model, extra_headers) = {
+            let cfg = self.config.read().await;
+            let matched_spoof = cfg.spoof_identity.as_ref().filter(|ident| {
+                requested_hwid_trimmed
+                    .as_deref()
+                    .map(|req| !ident.hwid.is_empty() && req.eq_ignore_ascii_case(&ident.hwid))
+                    .unwrap_or(cfg.spoof_enabled)
+            });
+            if let Some(ident) = matched_spoof {
+                (
+                    if ident.user_agent.trim().is_empty() {
+                        default_user_agent().to_string()
+                    } else {
+                        ident.user_agent.clone()
+                    },
+                    if ident.device_os.trim().is_empty() {
+                        default_device_os().to_string()
+                    } else {
+                        ident.device_os.clone()
+                    },
+                    if ident.ver_os.trim().is_empty() {
+                        "11".to_string()
+                    } else {
+                        ident.ver_os.clone()
+                    },
+                    if ident.device_model.trim().is_empty() {
+                        "PC".to_string()
+                    } else {
+                        ident.device_model.clone()
+                    },
+                    ident.extra_headers.clone(),
+                )
+            } else {
+                (
+                    default_user_agent().to_string(),
+                    default_device_os().to_string(),
+                    "11".to_string(),
+                    "PC".to_string(),
+                    BTreeMap::new(),
+                )
+            }
+        };
+
+        let entry = SubProxyEntry {
+            id: generate_token(),
+            name,
+            source_url: unwrapped,
+            source_host: host,
+            hwid,
+            user_agent,
+            device_os,
+            ver_os,
+            device_model,
+            extra_headers,
+            created_at: now_unix_secs(),
+            request_count: 0,
+        };
+        let created_id = entry.id.clone();
+
+        {
+            let mut cfg = self.config.write().await;
+            cfg.entries.insert(0, entry);
+            self.save_config(&cfg).await?;
+        }
+
+        self.ensure_running().await?;
+        let status = self.status().await;
+        let view = status
+            .entries
+            .iter()
+            .find(|e| e.id == created_id)
+            .cloned()
+            .ok_or_else(|| ZhubError::Io(std::io::Error::other("created proxy entry missing")))?;
+
+        Ok(SubProxyCreateResult {
+            entry: view,
+            status,
+        })
+    }
+
+    pub async fn update_hwid(
+        &self,
+        id: String,
+        custom_hwid: Option<String>,
+    ) -> ZhubResult<SubProxyStatus> {
+        let new_hwid = normalize_hwid(custom_hwid)?;
+        {
+            let mut cfg = self.config.write().await;
+            let entry = cfg
+                .entries
+                .iter_mut()
+                .find(|e| e.id == id)
+                .ok_or_else(|| ZhubError::validation("id", "Прокси-ссылка не найдена."))?;
+            entry.hwid = new_hwid;
+            self.save_config(&cfg).await?;
+        }
+        self.cache.write().await.remove(&id);
+        Ok(self.status().await)
+    }
+
+    pub async fn delete_proxy(&self, id: String) -> ZhubResult<SubProxyStatus> {
+        {
+            let mut cfg = self.config.write().await;
+            let before = cfg.entries.len();
+            cfg.entries.retain(|e| e.id != id);
+            if cfg.entries.len() == before {
+                return Err(ZhubError::validation("id", "Прокси-ссылка не найдена."));
+            }
+            self.save_config(&cfg).await?;
+        }
+        self.cache.write().await.remove(&id);
+        Ok(self.status().await)
+    }
+
+    pub async fn set_allow_lan(&self, allow_lan: bool) -> ZhubResult<SubProxyStatus> {
+        {
+            let mut cfg = self.config.write().await;
+            cfg.allow_lan = allow_lan;
+            self.save_config(&cfg).await?;
+        }
+        self.ensure_running().await?;
+        Ok(self.status().await)
+    }
+
+    pub async fn sync_payload(&self, id: String) -> ZhubResult<SubProxySyncPayload> {
+        let entry = {
+            let cfg = self.config.read().await;
+            cfg.entries
+                .iter()
+                .find(|e| e.id == id)
+                .cloned()
+                .ok_or_else(|| ZhubError::validation("id", "Прокси-ссылка не найдена."))?
+        };
+        let compact = serde_json::json!({
+            "v": 1,
+            "n": entry.name,
+            "u": entry.source_url,
+            "h": entry.hwid,
+            "ua": entry.user_agent,
+            "os": entry.device_os,
+            "vo": entry.ver_os,
+            "dm": entry.device_model,
+        });
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&compact)?);
+        Ok(SubProxySyncPayload {
+            sync_uri: format!("zhub-sync://v1?data={encoded}"),
+            name: entry.name,
+            hwid: entry.hwid,
+        })
+    }
+}
+
+fn entry_to_view(entry: &SubProxyEntry, port: u16, lan_ip: Option<&str>) -> SubProxyEntryView {
+    SubProxyEntryView {
+        id: entry.id.clone(),
+        name: entry.name.clone(),
+        source_host: entry.source_host.clone(),
+        hwid: entry.hwid.clone(),
+        local_url: format!("http://127.0.0.1:{port}/sub/{}", entry.id),
+        lan_url: lan_ip.map(|ip| format!("http://{ip}:{port}/sub/{}", entry.id)),
+        created_at: entry.created_at,
+        request_count: entry.request_count,
+    }
+}
+
+async fn bind_first_available(host: &str, preferred_port: u16) -> ZhubResult<TcpListener> {
+    let mut ports: Vec<u16> = Vec::with_capacity(11);
+    ports.push(preferred_port);
+    for offset in 1..10 {
+        ports.push(preferred_port.saturating_add(offset));
+    }
+    ports.push(0);
+
+    let mut last_err = None;
+    for port in ports {
+        let addr: SocketAddr = format!("{host}:{port}")
+            .parse()
+            .map_err(|e| ZhubError::Io(std::io::Error::other(format!("invalid bind address: {e}"))))?;
+        match TcpListener::bind(addr).await {
+            Ok(l) => return Ok(l),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(ZhubError::Io(last_err.unwrap_or_else(|| {
+        std::io::Error::other("failed to bind local subscription proxy")
+    })))
+}
+
+async fn run_accept_loop(
+    listener: TcpListener,
+    config: Arc<RwLock<SubProxyConfig>>,
+    cache: ResponseCache,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _peer)) => {
+                        let cfg = Arc::clone(&config);
+                        let cache_arc = Arc::clone(&cache);
+                        tokio::spawn(async move {
+                            let _ = handle_connection(stream, cfg, cache_arc).await;
+                        });
+                    }
+                    Err(e) => {
+                        tracing::debug!("sub_proxy accept error: {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn build_browser_sub_helper_html(name: &str, sub_url: &str) -> String {
+    let safe_name = html_escape(name);
+    let safe_url = html_escape(sub_url);
+    let js_url = serde_json::to_string(sub_url).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{safe_name} — ZHub</title><style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0e0f12;color:#f4f4f5;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}}main{{width:100%;max-width:420px;background:#17181d;border:1px solid #2b2d36;border-radius:16px;padding:22px;box-sizing:border-box}}h1{{font-size:18px;margin:0 0 6px}}p{{font-size:13.5px;color:#a8aab8;margin:0 0 16px;line-height:1.5}}.btns{{display:flex;flex-direction:column;gap:10px;margin-bottom:14px}}a,button{{display:block;width:100%;text-align:center;text-decoration:none;font-size:14px;font-weight:600;padding:11px 14px;border-radius:10px;box-sizing:border-box;cursor:pointer;border:1px solid #2e313d;background:#22242c;color:#f4f4f5}}a.primary{{background:#38bdf8;border-color:#38bdf8;color:#08121a}}code{{display:block;font-size:11.5px;word-break:break-all;background:#101116;border:1px solid #262832;border-radius:8px;padding:10px;color:#cbd5e1;margin-bottom:12px}}.hint{{font-size:12px;color:#8b8e9e;margin-top:10px}}</style></head><body><main><h1>{safe_name}</h1><p>Выберите VPN-клиент, чтобы добавить подписку с автообновлением по домашнему Wi-Fi:</p><div class=\"btns\"><a class=\"primary\" href=\"happ://add/{safe_url}\">Открыть в Happ</a><a href=\"v2raytun://import/{safe_url}\">Открыть в V2RayTun</a><a href=\"hiddify://import/{safe_url}\">Открыть в Hiddify</a><button type=\"button\" id=\"copyBtn\">Скопировать ссылку</button></div><code>{safe_url}</code><p class=\"hint\">После добавления VPN работает везде (включая мобильный интернет). Список серверов обновляется автоматически, когда телефон снова в домашнем Wi-Fi при включённом ПК.</p></main><script>const u={js_url};document.getElementById('copyBtn').addEventListener('click',async function(){{try{{await navigator.clipboard.writeText(u);this.textContent='Скопировано!';}}catch(_){{const ta=document.createElement('textarea');ta.value=u;document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();this.textContent='Скопировано!';}}}});</script></body></html>"
+    )
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    config: Arc<RwLock<SubProxyConfig>>,
+    cache: ResponseCache,
+) -> std::io::Result<()> {
+    let local_port = stream
+        .local_addr()
+        .map(|a| a.port())
+        .unwrap_or(DEFAULT_SUB_PROXY_PORT);
+    let (read_half, mut write_half) = stream.split();
+    let mut reader = BufReader::new(read_half);
+
+    let mut request_line = String::new();
+    let read_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        reader.read_line(&mut request_line),
+    )
+    .await;
+    match read_res {
+        Ok(Ok(n)) if n > 0 => {}
+        _ => return Ok(()),
+    }
+
+    // Parse key incoming headers (bounded) for browser helper detection.
+    let mut req_ua = String::new();
+    let mut req_hwid = String::new();
+    let mut req_accept = String::new();
+    let mut req_host = String::new();
+    let mut header_line = String::new();
+    for _ in 0..64 {
+        header_line.clear();
+        match tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut header_line)).await
+        {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(_)) if header_line == "\r\n" || header_line == "\n" => break,
+            Ok(Ok(_)) => {
+                if let Some((k, v)) = header_line.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = sanitize_header_val(v);
+                    match key.as_str() {
+                        "user-agent" => req_ua = val,
+                        "x-hwid" | "hwid" | "x-hiddify-hwid" if req_hwid.is_empty() => {
+                            req_hwid = val;
+                        }
+                        "accept" => req_accept = val,
+                        "host" => req_host = val,
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Err(_)) => return Ok(()),
+        }
+    }
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_path = parts.next().unwrap_or("");
+    if method != "GET" && method != "HEAD" {
+        return write_plain_response(&mut write_half, 405, "Method Not Allowed", "Method Not Allowed").await;
+    }
+
+    let (raw_route, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+    let path = raw_route.trim_end_matches('/');
+    let Some(token) = path.strip_prefix("/sub/").filter(|t| !t.is_empty() && !t.contains('/')) else {
+        return write_plain_response(&mut write_half, 404, "Not Found", "Not Found").await;
+    };
+
+    let entry = {
+        let cfg = config.read().await;
+        cfg.entries.iter().find(|e| e.id == token).cloned()
+    };
+
+    let Some(entry) = entry else {
+        return write_plain_response(&mut write_half, 404, "Not Found", "Subscription proxy not found").await;
+    };
+
+    let wants_raw = query.split('&').any(|p| p == "raw=1");
+    let accept_html = req_accept.to_ascii_lowercase().contains("text/html");
+    if method == "GET"
+        && !wants_raw
+        && accept_html
+        && is_likely_browser_without_hwid(&req_hwid, &req_ua)
+    {
+        let host = if req_host.is_empty() {
+            format!("127.0.0.1:{local_port}")
+        } else {
+            req_host
+        };
+        let sub_url = format!("http://{host}/sub/{token}");
+        let html = build_browser_sub_helper_html(&entry.name, &sub_url);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+            html.len(),
+            html
+        );
+        write_half.write_all(resp.as_bytes()).await?;
+        write_half.flush().await?;
+        return Ok(());
+    }
+
+    // Serve fresh 15s cache so HEAD + GET preflights (Hiddify / V2RayTun) hit upstream only once.
+    let cached = {
+        let guard = cache.read().await;
+        guard
+            .get(token)
+            .filter(|c| c.fetched_at.elapsed() < Duration::from_secs(RESPONSE_CACHE_TTL_SECS))
+            .cloned()
+    };
+
+    let upstream_result = match cached {
+        Some(c) => Ok((c.status_code, c.reason, c.headers, c.body)),
+        None => match fetch_upstream(&entry).await {
+            Ok((status_code, reason, headers, body)) => {
+                if (200..300).contains(&status_code) {
+                    let mut guard = cache.write().await;
+                    guard.insert(
+                        token.to_string(),
+                        CachedUpstreamResponse {
+                            fetched_at: Instant::now(),
+                            status_code,
+                            reason: reason.clone(),
+                            headers: headers.clone(),
+                            body: body.clone(),
+                        },
+                    );
+                }
+                Ok((status_code, reason, headers, body))
+            }
+            Err(msg) => Err(msg),
+        },
+    };
+
+    match upstream_result {
+        Ok((status_code, reason, headers, body)) => {
+            if method == "GET" {
+                let mut cfg = config.write().await;
+                if let Some(e) = cfg.entries.iter_mut().find(|e| e.id == token) {
+                    e.request_count = e.request_count.saturating_add(1);
+                }
+            }
+            let mut head = format!("HTTP/1.1 {status_code} {reason}\r\n");
+            for (k, v) in headers {
+                head.push_str(&format!("{k}: {v}\r\n"));
+            }
+            head.push_str(&format!(
+                "Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                body.len()
+            ));
+            write_half.write_all(head.as_bytes()).await?;
+            if method != "HEAD" {
+                write_half.write_all(&body).await?;
+            }
+            write_half.flush().await?;
+            Ok(())
+        }
+        Err(msg) => {
+            write_plain_response(&mut write_half, 502, "Bad Gateway", &msg).await
+        }
+    }
+}
+
+fn sanitize_header_val(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| *c != '\r' && *c != '\n' && !c.is_control())
+        .take(MAX_HEADER_VALUE_LEN)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn sanitize_device_identity(raw: DeviceIdentity) -> ZhubResult<DeviceIdentity> {
+    let hwid = raw.hwid.trim();
+    if !hwid.is_empty()
+        && (hwid.len() > 128 || hwid.chars().any(|c| c.is_control() || c.is_whitespace()))
+    {
+        return Err(ZhubError::validation(
+            "hwid",
+            "Некорректный HWID: допустимы печатные символы без пробелов (до 128 символов).",
+        ));
+    }
+
+    let mut extra_headers = BTreeMap::new();
+    for (k, v) in raw.extra_headers {
+        let key = k.trim().to_ascii_lowercase();
+        let val = sanitize_header_val(&v);
+        if key.starts_with("x-")
+            && key.len() <= 64
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && !matches!(
+                key.as_str(),
+                "x-hwid" | "x-device-os" | "x-ver-os" | "x-device-model" | "x-real-ip" | "x-requested-with"
+            )
+            && !key.starts_with("x-forwarded-")
+            && !val.is_empty()
+            && extra_headers.len() < MAX_EXTRA_HEADERS
+        {
+            extra_headers.insert(key, val);
+        }
+    }
+
+    Ok(DeviceIdentity {
+        label: sanitize_header_val(&raw.label),
+        hwid: hwid.to_string(),
+        user_agent: sanitize_header_val(&raw.user_agent),
+        device_os: sanitize_header_val(&raw.device_os),
+        ver_os: sanitize_header_val(&raw.ver_os),
+        device_model: sanitize_header_val(&raw.device_model),
+        extra_headers,
+        captured_at: raw.captured_at,
+        source_ip: raw.source_ip.map(|s| sanitize_header_val(&s)).filter(|s| !s.is_empty()),
+    })
+}
+
+fn build_identity_label(id: &DeviceIdentity) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !id.device_model.is_empty() {
+        parts.push(id.device_model.clone());
+    }
+    if !id.device_os.is_empty() {
+        if !id.ver_os.is_empty() {
+            parts.push(format!("{} {}", id.device_os, id.ver_os));
+        } else {
+            parts.push(id.device_os.clone());
+        }
+    }
+    if !id.user_agent.is_empty() {
+        let app = id
+            .user_agent
+            .split(['/', ' '])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !app.is_empty() && app != "Mozilla" {
+            parts.push(app.to_string());
+        }
+    }
+    if parts.is_empty() {
+        "Телефон".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn is_likely_browser_without_hwid(hwid: &str, user_agent: &str) -> bool {
+    if !hwid.is_empty() {
+        return false;
+    }
+    let ua_lower = user_agent.to_ascii_lowercase();
+    let known_vpn = [
+        "happ",
+        "hiddify",
+        "v2ray",
+        "streisand",
+        "shadowrocket",
+        "clash",
+        "sing-box",
+        "singbox",
+        "nekobox",
+        "nekoray",
+        "karing",
+        "foxray",
+        "flclash",
+        "mihomo",
+        "stash",
+        "loon",
+        "quantumult",
+        "surge",
+        "amnezia",
+        "zhub",
+        "dart/",
+        "flutter",
+        "okhttp",
+        "cfnetwork",
+    ];
+    if known_vpn.iter().any(|k| ua_lower.contains(k)) {
+        return false;
+    }
+    ua_lower.contains("mozilla/5.0")
+        && (ua_lower.contains("safari/")
+            || ua_lower.contains("chrome/")
+            || ua_lower.contains("firefox/")
+            || ua_lower.contains("edg/"))
+}
+
+fn save_config_sync(path: &PathBuf, cfg: &SubProxyConfig) -> ZhubResult<()> {
+    let json = serde_json::to_string_pretty(cfg)?;
+    crate::platform::atomic_write_bytes(path, json.as_bytes(), true)?;
+    Ok(())
+}
+
+async fn run_capture_loop(
+    listener: TcpListener,
+    token: String,
+    config: Arc<RwLock<SubProxyConfig>>,
+    config_path: PathBuf,
+    runtime: Arc<RwLock<CaptureRuntimeState>>,
+    shutdown_tx: watch::Sender<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let deadline = tokio::time::sleep(Duration::from_secs(CAPTURE_SESSION_TTL_SECS));
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            _ = &mut deadline => {
+                let mut rt = runtime.write().await;
+                rt.active = false;
+                break;
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    let mut rt = runtime.write().await;
+                    rt.active = false;
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, peer)) => {
+                        let tok = token.clone();
+                        let cfg = Arc::clone(&config);
+                        let cfg_path = config_path.clone();
+                        let rt = Arc::clone(&runtime);
+                        let tx = shutdown_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = handle_capture_connection(stream, peer, &tok, cfg, cfg_path, rt, tx).await;
+                        });
+                    }
+                    Err(e) => {
+                        tracing::debug!("sub_proxy capture accept error: {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn handle_capture_connection(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    expected_token: &str,
+    config: Arc<RwLock<SubProxyConfig>>,
+    config_path: PathBuf,
+    runtime: Arc<RwLock<CaptureRuntimeState>>,
+    shutdown_tx: watch::Sender<bool>,
+) -> std::io::Result<()> {
+    let (read_half, mut write_half) = stream.split();
+    let mut reader = BufReader::new(read_half);
+
+    let mut request_line = String::new();
+    match tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut request_line)).await {
+        Ok(Ok(n)) if n > 0 => {}
+        _ => return Ok(()),
+    }
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut header_line = String::new();
+    for _ in 0..64 {
+        header_line.clear();
+        match tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut header_line)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(_)) if header_line == "\r\n" || header_line == "\n" => break,
+            Ok(Ok(_)) => {
+                if let Some((k, v)) = header_line.split_once(':') {
+                    headers.push((k.trim().to_ascii_lowercase(), sanitize_header_val(v)));
+                }
+            }
+            Ok(Err(_)) => return Ok(()),
+        }
+    }
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_path = parts.next().unwrap_or("");
+    if method != "GET" && method != "HEAD" {
+        return write_plain_response(&mut write_half, 405, "Method Not Allowed", "Method Not Allowed").await;
+    }
+
+    let path = raw_path.split('?').next().unwrap_or("").trim_end_matches('/');
+    let expected_path = format!("/capture/{expected_token}");
+    if path != expected_path {
+        return write_plain_response(&mut write_half, 404, "Not Found", "Not Found").await;
+    }
+
+    let mut hwid = String::new();
+    let mut user_agent = String::new();
+    let mut device_os = String::new();
+    let mut ver_os = String::new();
+    let mut device_model = String::new();
+    let mut extra_headers = BTreeMap::new();
+
+    for (k, v) in headers {
+        if v.is_empty() {
+            continue;
+        }
+        match k.as_str() {
+            "x-hwid" => hwid = v,
+            "hwid" | "x-hiddify-hwid" | "device-id" if hwid.is_empty() => hwid = v,
+            "user-agent" => user_agent = v,
+            "x-device-os" => device_os = v,
+            "x-ver-os" => ver_os = v,
+            "x-device-model" => device_model = v,
+            other
+                if other.starts_with("x-")
+                    && !other.starts_with("x-forwarded-")
+                    && other != "x-real-ip"
+                    && other != "x-requested-with"
+                    && extra_headers.len() < MAX_EXTRA_HEADERS =>
+            {
+                extra_headers.insert(other.to_string(), v);
+            }
+            _ => {}
+        }
+    }
+
+    // Valid minimal placeholder subscription so Hiddify / V2RayTun / Happ all accept the capture cleanly.
+    const CAPTURE_OK_BODY: &str = "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:443?encryption=none&security=none&type=tcp#ZHub-OK-DeleteMe\n";
+
+    // Clients like Hiddify and V2RayTun often send a HEAD preflight without x-hwid before GET.
+    // Reply 200 OK with subscription headers without shutting down the capture server so the GET arrives.
+    if method == "HEAD" && hwid.is_empty() {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nProfile-Title: base64:Wkh1YiBPSyAoZGVsZXRlIG1lKQ==\r\nSubscription-Userinfo: upload=0; download=0; total=1073741824; expire=0\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            CAPTURE_OK_BODY.len()
+        );
+        write_half.write_all(resp.as_bytes()).await?;
+        write_half.flush().await?;
+        return Ok(());
+    }
+
+    if is_likely_browser_without_hwid(&hwid, &user_agent) {
+        {
+            let mut rt = runtime.write().await;
+            rt.last_browser_hit = Some(user_agent);
+        }
+        let html = "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>ZHub</title><style>body{font-family:system-ui,sans-serif;background:#111113;color:#f4f4f5;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}main{max-width:420px;background:#1a1a1e;border:1px solid #2e2e36;border-radius:14px;padding:20px;line-height:1.5}h1{font-size:18px;margin:0 0 8px}p{font-size:14px;color:#b4b4be;margin:0}</style></head><body><main><h1>Откройте в VPN-клиенте</h1><p>Браузер не передаёт HWID телефона. Отсканируйте этот QR-код внутри приложения Happ, V2RayTun или Hiddify — ZHub продолжает ждать.</p></main></body></html>";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+            html.len(),
+            if method == "HEAD" { "" } else { html }
+        );
+        write_half.write_all(resp.as_bytes()).await?;
+        write_half.flush().await?;
+        return Ok(());
+    }
+
+    let mut id = DeviceIdentity {
+        label: String::new(),
+        hwid,
+        user_agent,
+        device_os,
+        ver_os,
+        device_model,
+        extra_headers,
+        captured_at: now_unix_secs(),
+        source_ip: Some(peer.ip().to_string()),
+    };
+    id.label = build_identity_label(&id);
+
+    {
+        let mut cfg = config.write().await;
+        cfg.spoof_identity = Some(id.clone());
+        cfg.spoof_enabled = true;
+        let _ = save_config_sync(&config_path, &cfg);
+    }
+    {
+        let mut rt = runtime.write().await;
+        rt.captured = Some(id);
+        rt.active = false;
+        rt.last_browser_hit = None;
+    }
+
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nProfile-Title: base64:Wkh1YiBPSyAoZGVsZXRlIG1lKQ==\r\nSubscription-Userinfo: upload=0; download=0; total=1073741824; expire=0\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+        CAPTURE_OK_BODY.len(),
+        if method == "HEAD" { "" } else { CAPTURE_OK_BODY }
+    );
+    write_half.write_all(resp.as_bytes()).await?;
+    write_half.flush().await?;
+    let _ = shutdown_tx.send(true);
+    Ok(())
+}
+
+fn is_disallowed_upstream_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || (a == 100 && (b & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
+                || (a == 192 && b == 0 && c == 0) // IETF protocol assignments 192.0.0.0/24
+                || (a == 198 && (b == 18 || b == 19)) // Benchmarking 198.18.0.0/15
+                || a >= 240 // Reserved 240.0.0.0/4
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_upstream_ip(IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00 // Unique local fc00::/7
+                || (segs[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8) // Documentation 2001:db8::/32
+        }
+    }
+}
+
+fn validate_upstream_url_host(url: &Url) -> Result<(), String> {
+    if url.scheme() != "https" {
+        return Err("upstream URL must use HTTPS".to_string());
+    }
+    let Some(host_str) = url.host_str() else {
+        return Err("upstream URL is missing host".to_string());
+    };
+    let lower = host_str.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home.arpa")
+    {
+        return Err("local or private upstream hosts are not allowed".to_string());
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) if is_disallowed_upstream_ip(IpAddr::V4(v4)) => {
+            Err("private or loopback IP upstream is not allowed".to_string())
+        }
+        Some(url::Host::Ipv6(v6)) if is_disallowed_upstream_ip(IpAddr::V6(v6)) => {
+            Err("private or loopback IP upstream is not allowed".to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn validate_upstream_resolved_ips(url: &Url) -> Result<(), String> {
+    validate_upstream_url_host(url)?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "upstream URL is missing host".to_string())?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("failed to resolve upstream host: {e}"))?;
+    for addr in addrs {
+        if is_disallowed_upstream_ip(addr.ip()) {
+            return Err("upstream host resolved to a private or loopback IP".to_string());
+        }
+    }
+    Ok(())
+}
+
+async fn fetch_upstream(
+    entry: &SubProxyEntry,
+) -> Result<(u16, String, Vec<(String, String)>, Vec<u8>), String> {
+    crate::init_crypto_provider();
+    let parsed = Url::parse(&entry.source_url).map_err(|e| format!("invalid upstream URL: {e}"))?;
+    validate_upstream_resolved_ips(&parsed).await?;
+
+    let redirect_policy = Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        if let Err(msg) = validate_upstream_url_host(attempt.url()) {
+            return attempt.error(msg);
+        }
+        if let Some(host) = attempt.url().host_str() {
+            let port = attempt.url().port_or_known_default().unwrap_or(443);
+            if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) {
+                for addr in addrs {
+                    if is_disallowed_upstream_ip(addr.ip()) {
+                        return attempt.error("redirect to private or loopback IP rejected");
+                    }
+                }
+            }
+        }
+        attempt.follow()
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(UPSTREAM_TIMEOUT_SECS))
+        .redirect(redirect_policy)
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let mut req = client
+        .get(parsed)
+        .header("User-Agent", &entry.user_agent)
+        .header("Accept", "*/*")
+        .header("x-hwid", &entry.hwid)
+        .header("x-device-os", &entry.device_os)
+        .header("x-ver-os", &entry.ver_os)
+        .header("x-device-model", &entry.device_model);
+
+    for (k, v) in &entry.extra_headers {
+        let lower = k.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "user-agent"
+                | "accept"
+                | "host"
+                | "x-hwid"
+                | "x-device-os"
+                | "x-ver-os"
+                | "x-device-model"
+        ) {
+            continue;
+        }
+        req = req.header(k.as_str(), v.as_str());
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("upstream fetch failed: {e}"))?;
+
+    let status = resp.status();
+    let status_code = status.as_u16();
+    let reason = status.canonical_reason().unwrap_or("OK").to_string();
+
+    let mut forwarded = Vec::new();
+    for &name in FORWARDED_HEADERS {
+        if let Some(val) = resp.headers().get(name) {
+            if let Ok(s) = val.to_str() {
+                forwarded.push((name.to_string(), sanitize_header_val(s)));
+            }
+        }
+    }
+    if !forwarded.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+        forwarded.push(("content-type".to_string(), "text/plain; charset=utf-8".to_string()));
+    }
+    if !forwarded.iter().any(|(k, _)| k.eq_ignore_ascii_case("profile-title"))
+        && !entry.name.trim().is_empty()
+    {
+        let encoded_title = base64::engine::general_purpose::STANDARD.encode(entry.name.trim().as_bytes());
+        forwarded.push(("profile-title".to_string(), format!("base64:{encoded_title}")));
+    }
+
+    if resp.content_length().is_some_and(|n| n > MAX_BODY_BYTES as u64) {
+        return Err("upstream subscription exceeds 4 MiB limit".to_string());
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("failed to read upstream body: {e}"))?;
+    if bytes.len() > MAX_BODY_BYTES {
+        return Err("upstream subscription exceeds 4 MiB limit".to_string());
+    }
+
+    Ok((status_code, reason, forwarded, bytes.to_vec()))
+}
+
+async fn write_plain_response(
+    write_half: &mut tokio::net::tcp::WriteHalf<'_>,
+    status: u16,
+    reason: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    write_half.write_all(resp.as_bytes()).await?;
+    write_half.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_hwid_generates_uuid_when_empty() {
+        let h1 = normalize_hwid(None).unwrap();
+        let h2 = normalize_hwid(Some("   ".to_string())).unwrap();
+        assert_eq!(h1.len(), 36);
+        assert_eq!(h2.len(), 36);
+        assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn normalize_hwid_rejects_whitespace_and_control() {
+        assert!(normalize_hwid(Some("abc def".to_string())).is_err());
+        assert!(normalize_hwid(Some("abc\r\ndef".to_string())).is_err());
+        assert_eq!(
+            normalize_hwid(Some("  my-custom-hwid-123  ".to_string())).unwrap(),
+            "my-custom-hwid-123"
+        );
+    }
+
+    #[tokio::test]
+    async fn sub_proxy_create_and_delete_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SubProxyManager::new(dir.path().join("sub_proxies.json"));
+
+        let created = mgr
+            .create_proxy(
+                "happ://add/https://sub.example.com/sub/secret".to_string(),
+                None,
+                Some("My VPN".to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.entry.name, "My VPN");
+        assert_eq!(created.entry.source_host, "sub.example.com");
+        assert_eq!(created.entry.hwid.len(), 36);
+        assert!(created.entry.local_url.starts_with("http://127.0.0.1:"));
+        assert!(created.status.running);
+        assert_eq!(created.status.entries.len(), 1);
+
+        let updated = mgr
+            .update_hwid(created.entry.id.clone(), Some("fixed-hwid-42".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(updated.entries[0].hwid, "fixed-hwid-42");
+
+        let after_del = mgr.delete_proxy(created.entry.id).await.unwrap();
+        assert!(after_del.entries.is_empty());
+        assert!(!after_del.running);
+    }
+
+    #[tokio::test]
+    async fn capture_session_intercepts_vpn_headers_and_ignores_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SubProxyManager::new(dir.path().join("sub_proxies.json"));
+
+        let session = mgr.start_capture().await.unwrap();
+        assert!(session.active);
+        let port = session.port.unwrap();
+        let url = session.capture_url.unwrap();
+        let path = url.split(&format!(":{port}")).nth(1).unwrap().to_string();
+
+        // 1. Mobile browser hit without x-hwid should NOT complete capture.
+        {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await.unwrap();
+            let resp = String::from_utf8_lossy(&buf[..n]);
+            assert!(resp.contains("text/html"));
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let mid = mgr.capture_status().await;
+        assert!(mid.active);
+        assert!(mid.captured.is_none());
+        assert!(mid.last_browser_hit.is_some());
+
+        // 2. Real VPN client hit with x-hwid should complete capture and enable spoof.
+        {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Happ/4.6.0/ios\r\nx-hwid: phone-hwid-999\r\nx-device-os: iOS\r\nx-ver-os: 18.2\r\nx-device-model: iPhone16,2\r\nx-app-version: 4.6.0\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await.unwrap();
+            let resp = String::from_utf8_lossy(&buf[..n]);
+            assert!(resp.contains("200 OK"));
+            assert!(!resp.contains("Profile-Update-Interval"));
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let done = mgr.capture_status().await;
+        assert!(!done.active);
+        let cap = done.captured.expect("captured identity");
+        assert_eq!(cap.hwid, "phone-hwid-999");
+        assert_eq!(cap.user_agent, "Happ/4.6.0/ios");
+        assert_eq!(cap.device_os, "iOS");
+        assert_eq!(cap.ver_os, "18.2");
+        assert_eq!(cap.device_model, "iPhone16,2");
+        assert_eq!(cap.extra_headers.get("x-app-version").map(String::as_str), Some("4.6.0"));
+
+        let active_id = mgr.active_spoof_identity().await.expect("active spoof");
+        assert_eq!(active_id.hwid, "phone-hwid-999");
+
+        let disabled = mgr.set_spoof_enabled(false).await.unwrap();
+        assert!(!disabled.spoof_enabled);
+        assert!(mgr.active_spoof_identity().await.is_none());
+
+        let cleared = mgr.clear_spoof_identity().await.unwrap();
+        assert!(cleared.spoof_identity.is_none());
+        assert!(!cleared.spoof_enabled);
+    }
+
+    #[test]
+    fn ssrf_validator_blocks_private_and_loopback_hosts() {
+        for blocked in [
+            "https://127.0.0.1/sub",
+            "https://localhost/sub",
+            "https://192.168.1.1/sub",
+            "https://10.0.0.5/sub",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/sub",
+            "https://router.local/sub",
+            "http://example.com/sub",
+        ] {
+            let u = Url::parse(blocked).unwrap();
+            assert!(
+                validate_upstream_url_host(&u).is_err(),
+                "expected blocked upstream: {blocked}"
+            );
+        }
+        let ok_url = Url::parse("https://sub.example.com/path").unwrap();
+        assert!(validate_upstream_url_host(&ok_url).is_ok());
+    }
+
+    #[tokio::test]
+    async fn allow_lan_toggle_preserves_port_without_race() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SubProxyManager::new(dir.path().join("sub_proxies.json"));
+        let free_port = {
+            let probe = TcpListener::bind("0.0.0.0:0").await.unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        mgr.config.write().await.port = free_port;
+
+        let created = mgr
+            .create_proxy(
+                "https://sub.example.com/sub/port-test".to_string(),
+                None,
+                Some("Port Test".to_string()),
+            )
+            .await
+            .unwrap();
+        let initial_port = created.status.port;
+        assert_eq!(initial_port, free_port);
+        assert!(created.status.running);
+        assert!(!created.status.allow_lan);
+
+        let lan_on = mgr.set_allow_lan(true).await.unwrap();
+        assert!(lan_on.running);
+        assert!(lan_on.allow_lan);
+        assert_eq!(lan_on.port, initial_port);
+
+        let lan_off = mgr.set_allow_lan(false).await.unwrap();
+        assert!(lan_off.running);
+        assert!(!lan_off.allow_lan);
+        assert_eq!(lan_off.port, initial_port);
+
+        let _ = mgr.delete_proxy(created.entry.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sub_proxy_browser_helper_and_trailing_slash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SubProxyManager::new(dir.path().join("sub_proxies.json"));
+        let free_port = {
+            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        mgr.config.write().await.port = free_port;
+
+        let created = mgr
+            .create_proxy(
+                "https://sub.example.com/sub/browser-test".to_string(),
+                None,
+                Some("My <VPN>".to_string()),
+            )
+            .await
+            .unwrap();
+        let port = created.status.port;
+        let id = created.entry.id.clone();
+
+        // Browser GET with trailing slash should return HTML helper page with deep links.
+        {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
+            let req = format!(
+                "GET /sub/{id}/ HTTP/1.1\r\nHost: 192.168.1.50:{port}\r\nAccept: text/html,application/xhtml+xml\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await.unwrap();
+            let resp = String::from_utf8_lossy(&buf[..n]);
+            assert!(resp.contains("200 OK"));
+            assert!(resp.contains("text/html"));
+            assert!(resp.contains("My &lt;VPN&gt;"));
+            assert!(resp.contains(&format!("happ://add/http://192.168.1.50:{port}/sub/{id}")));
+            assert!(resp.contains(&format!("v2raytun://import/http://192.168.1.50:{port}/sub/{id}")));
+            assert!(resp.contains(&format!("hiddify://import/http://192.168.1.50:{port}/sub/{id}")));
+        }
+
+        // Pre-seed fresh cache and verify HEAD + GET both serve from cache, counting only GET.
+        {
+            let mut guard = mgr.cache.write().await;
+            guard.insert(
+                id.clone(),
+                CachedUpstreamResponse {
+                    fetched_at: Instant::now(),
+                    status_code: 200,
+                    reason: "OK".to_string(),
+                    headers: vec![("content-type".to_string(), "text/plain; charset=utf-8".to_string())],
+                    body: b"vless://test@example.com:443#Node1\n".to_vec(),
+                },
+            );
+        }
+        {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
+            let req = format!(
+                "HEAD /sub/{id} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Hiddify/2.5.7\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await.unwrap();
+            let resp = String::from_utf8_lossy(&buf[..n]);
+            assert!(resp.contains("200 OK"));
+            assert!(!resp.contains("vless://test"));
+        }
+        {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
+            let req = format!(
+                "GET /sub/{id} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Happ/4.6.0/ios\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await.unwrap();
+            let resp = String::from_utf8_lossy(&buf[..n]);
+            assert!(resp.contains("200 OK"));
+            assert!(resp.contains("vless://test@example.com:443#Node1"));
+        }
+        let st = mgr.status().await;
+        assert_eq!(st.entries[0].request_count, 1);
+
+        // Updating HWID invalidates cached response.
+        let _ = mgr.update_hwid(id.clone(), Some("new-hwid-777".to_string())).await.unwrap();
+        assert!(!mgr.cache.read().await.contains_key(&id));
+
+        let _ = mgr.delete_proxy(id).await.unwrap();
+    }
+}

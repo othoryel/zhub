@@ -15,7 +15,7 @@ set "LISTS=%~dp0lists\"
 set "LUA=%~dp0lua\"
 cd /d %BIN%
 
-start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,2053,2083,2087,2096,8443,%GameFilterTCP% --wf-udp-out=443,19294-19344,50000-50100,%GameFilterUDP% %YoutubeWSOptions% ^
+start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,2053,2083,2087,2096,8443,%GameFilterTCP% --wf-udp-out=443,19294-19344,50000-65535,%GameFilterUDP% %YoutubeWSOptions% ^
 
 --lua-init=@"%LUA%blobs.lua" ^
 --lua-init=@"%LUA%zapret-lib.lua" ^
@@ -40,9 +40,17 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,2053,2083,2087,2
 --new ^
 
 --name="Discord Voice" ^
---filter-udp=19294-19344,50000-50100 ^
+--filter-udp=19294-19344,50000-65535 ^
 --filter-l7=discord,stun ^
 --payload=discord_ip_discovery,stun ^
+--lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6 ^
+--new ^
+
+--name="Discord Stream" ^
+--filter-udp=19294-19344,50000-50100 ^
+--filter-l7=unknown ^
+--out-range=-n4 ^
+--payload=unknown ^
 --lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6 ^
 --new ^
 
