@@ -31,14 +31,21 @@ pub async fn start() -> io::Result<(Arc<Relay>, Value)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let secret = uuid::Uuid::new_v4().simple().to_string();
-    let ob = json!({"tag":"bypass","type":"socks","server":"127.0.0.1","server_port":port,
+    let mut ob = json!({"tag":"bypass","type":"socks","server":"127.0.0.1","server_port":port,
         "version":"5","username":"local","password":secret});
+    if let Some(lo) = crate::platform::loopback_interface_name() {
+        ob["bind_interface"] = json!(lo);
+    }
     let handle = tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => (),
-                Ok((socket,_)) = listener.accept(), if tasks.len() < 2048 => {
+                res = listener.accept(), if tasks.len() < 2048 => {
+                    let Ok((socket, _)) = res else {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    };
                     let password = secret.clone();
                     tasks.spawn(async move { let _ = serve(socket,password).await; });
                 }
@@ -158,24 +165,76 @@ fn ports(ip: IpAddr) -> impl Iterator<Item = SocketAddr> {
     (0..128).map(move |n| SocketAddr::new(bind_ip, FIRST + (start + n) % (LAST - FIRST + 1)))
 }
 
+/// Disable Windows UDP WSAECONNRESET ("ICMP Port Unreachable") notifications on
+/// unconnected or connected UDP sockets so transient unreachable errors never
+/// abort the relay loop.
+#[cfg(windows)]
+pub(crate) fn disable_udp_connreset(sock: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(
+            s: usize,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *const std::ffi::c_void,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut std::ffi::c_void,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut std::ffi::c_void,
+            lp_completion_routine: *const std::ffi::c_void,
+        ) -> i32;
+    }
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+    let enable: u32 = 0;
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        let _ = WSAIoctl(
+            sock.as_raw_socket() as usize,
+            SIO_UDP_CONNRESET,
+            (&enable as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+    }
+}
+
 async fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
-    let sock = if addr.is_ipv4() {
-        TcpSocket::new_v4()?
-    } else {
-        TcpSocket::new_v6()?
-    };
-    pin(&sock, addr.ip())?;
+    let mut last_err = io::Error::from(io::ErrorKind::AddrNotAvailable);
     for bind in ports(addr.ip()) {
-        if sock.bind(bind).is_ok() {
-            return sock.connect(addr).await;
+        let sock = if addr.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        pin(&sock, addr.ip())?;
+        if let Err(e) = sock.bind(bind) {
+            if e.kind() == io::ErrorKind::AddrInUse {
+                last_err = e;
+                continue;
+            }
+            return Err(e);
+        }
+        match sock.connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                last_err = e;
+                continue;
+            }
+            Err(e) => return Err(e),
         }
     }
-    Err(io::ErrorKind::AddrNotAvailable.into())
+    Err(last_err)
 }
 
 async fn udp_socket(ip: IpAddr) -> io::Result<UdpSocket> {
     for bind in ports(ip) {
         if let Ok(sock) = UdpSocket::bind(bind).await {
+            disable_udp_connreset(&sock);
             pin(&sock, ip)?;
             return Ok(sock);
         }
@@ -220,12 +279,29 @@ async fn serve(mut client: TcpStream, password: String) -> io::Result<()> {
     .await??;
     match cmd {
         1 => {
-            let mut remote = tokio::time::timeout(Duration::from_secs(15), connect(addr)).await??;
+            let mut remote = match tokio::time::timeout(Duration::from_secs(15), connect(addr)).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => {
+                    let rep = match e.kind() {
+                        io::ErrorKind::NetworkUnreachable => 3,
+                        io::ErrorKind::HostUnreachable => 4,
+                        io::ErrorKind::ConnectionRefused => 5,
+                        _ => 1,
+                    };
+                    let _ = client.write_all(&[5, rep, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                    return Err(e);
+                }
+                Err(_) => {
+                    let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+            };
             client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await?;
             tokio::io::copy_bidirectional(&mut client, &mut remote).await?;
         }
         3 => {
             let local = UdpSocket::bind("127.0.0.1:0").await?;
+            disable_udp_connreset(&local);
             let [hi, lo] = local.local_addr()?.port().to_be_bytes();
             client
                 .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, hi, lo])
@@ -242,34 +318,67 @@ async fn serve(mut client: TcpStream, password: String) -> io::Result<()> {
 
 async fn udp(local: UdpSocket) -> io::Result<()> {
     let mut buf = vec![0u8; 65535];
-    let mut response = vec![0u8; 65535];
+    let mut response_v4 = vec![0u8; 65535];
+    let mut response_v6 = vec![0u8; 65535];
     let mut peers = std::collections::HashSet::new();
     let mut source = None;
-    let mut remote: Option<UdpSocket> = None;
+    let mut remote_v4: Option<UdpSocket> = None;
+    let mut remote_v6: Option<UdpSocket> = None;
     loop {
         tokio::select! {
             _=tokio::time::sleep(Duration::from_secs(120))=>return Ok(()),
             packet=local.recv_from(&mut buf)=>{
-                let (n,from)=packet?;
+                let (n,from)=match packet {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
                 if !from.ip().is_loopback() || source.is_some_and(|s|s!=from) || n<4 || buf[..3]!=[0;3] {continue;}
-                let (addr,len)=destination(&buf[3..n]).await?;
+                let (addr,len)=match destination(&buf[3..n]).await {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
                 source=Some(from);
-                if remote.is_none(){remote=Some(udp_socket(addr.ip()).await?);}
+                let slot = if addr.is_ipv4() { &mut remote_v4 } else { &mut remote_v6 };
+                if slot.is_none() {
+                    match udp_socket(addr.ip()).await {
+                        Ok(s) => *slot = Some(s),
+                        Err(_) => continue,
+                    }
+                }
                 if peers.len()<256 || peers.contains(&addr) {
                     peers.insert(addr);
-                    remote.as_ref().unwrap().send_to(&buf[3+len..n],addr).await?;
+                    let _ = slot.as_ref().unwrap().send_to(&buf[3+len..n],addr).await;
                 }
             }
-            packet=async {remote.as_ref().unwrap().recv_from(&mut response).await}, if remote.is_some()=>{
-                let (n,from)=packet?;
+            packet=async {remote_v4.as_ref().unwrap().recv_from(&mut response_v4).await}, if remote_v4.is_some()=>{
+                let (n,from)=match packet {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
                 if !peers.contains(&from){continue;}
                 let mut out=vec![0,0,0];
-                match from.ip(){
-                    IpAddr::V4(ip)=>{out.push(1);out.extend(ip.octets());}
-                    IpAddr::V6(ip)=>{out.push(4);out.extend(ip.octets());}
+                if let IpAddr::V4(ip) = from.ip() {
+                    out.push(1);out.extend(ip.octets());
+                } else {
+                    continue;
                 }
-                out.extend(from.port().to_be_bytes());out.extend(&response[..n]);
-                local.send_to(&out,source.unwrap()).await?;
+                out.extend(from.port().to_be_bytes());out.extend(&response_v4[..n]);
+                let _ = local.send_to(&out,source.unwrap()).await;
+            }
+            packet=async {remote_v6.as_ref().unwrap().recv_from(&mut response_v6).await}, if remote_v6.is_some()=>{
+                let (n,from)=match packet {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                if !peers.contains(&from){continue;}
+                let mut out=vec![0,0,0];
+                if let IpAddr::V6(ip) = from.ip() {
+                    out.push(4);out.extend(ip.octets());
+                } else {
+                    continue;
+                }
+                out.extend(from.port().to_be_bytes());out.extend(&response_v6[..n]);
+                let _ = local.send_to(&out,source.unwrap()).await;
             }
         }
     }

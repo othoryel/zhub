@@ -26,6 +26,12 @@ pub enum ZhubError {
     #[error("platform error: {0}")]
     Platform(String),
 
+    /// Another Zapret (or an NFQUEUE holder) already owns the capture path.
+    /// Kept distinct from generic platform errors so callers never have to
+    /// recognise the conflict by matching English substrings.
+    #[error("platform error: {0}")]
+    ZapretConflict(String),
+
     #[error("not found: {0}")]
     NotFound(String),
 
@@ -42,6 +48,10 @@ impl ZhubError {
             field: field.into(),
             message: message.into(),
         }
+    }
+
+    pub fn is_zapret_conflict(&self) -> bool {
+        matches!(self, Self::ZapretConflict(_))
     }
 }
 

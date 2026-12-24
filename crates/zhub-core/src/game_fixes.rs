@@ -134,6 +134,37 @@ fn now_unix_secs() -> u64 {
 pub fn builtin_game_fixes() -> Vec<GameFixPreset> {
     vec![
         GameFixPreset {
+            id: "discord_stream_fix".to_string(),
+            name: "Discord — голос и демонстрация экрана (Go Live)".to_string(),
+            games: "Discord Voice, Go Live, Screen Share, WebRTC".to_string(),
+            kind: "bypass".to_string(),
+            source: "Community RU · Discord UDP / STUN / DTLS".to_string(),
+            summary: "Включайте, если в Discord работает чат или голос, но демонстрация экрана (демка) бесконечно грузится или зависает на чёрном экране. Расширяет обработку медиа-доменов и UDP-портов Discord/STUN.".to_string(),
+            anticheat_note: "Отключите «Высокий приоритет пакетов QoS» в настройках Discord → Голос и видео, если стрим всё ещё обрывается.".to_string(),
+            recommended_game_filter: None,
+            recommended_udp_ports: None,
+            recommended_ipset_mode: Some("loaded".to_string()),
+            recommended_udp_fake: None,
+            domains: vec![
+                "discord.com".to_string(),
+                "discord.gg".to_string(),
+                "discord.media".to_string(),
+                "discordapp.com".to_string(),
+                "discordapp.net".to_string(),
+                "discordcdn.com".to_string(),
+                "router.discordapp.net".to_string(),
+                "media.discordapp.net".to_string(),
+            ],
+            exclude_domains: vec![],
+            cidrs: vec![
+                "162.159.128.0/20".to_string(),
+                "162.159.192.0/18".to_string(),
+                "104.16.0.0/13".to_string(),
+                "172.64.0.0/13".to_string(),
+                "188.114.96.0/20".to_string(),
+            ],
+        },
+        GameFixPreset {
             id: "faceit_eu_bypass".to_string(),
             name: "FACEIT и CS2 (европейские серверы)".to_string(),
             games: "FACEIT, CS2 (серверы Нидерландов, Германии, Финляндии, Франции)".to_string(),
@@ -1086,22 +1117,16 @@ pub fn apply_game_settings_to_disk(
     // Filter stock list-exclude.txt so built-in exclusions (e.g. riotgames.com,
     // epicgames.com, minecraft.net, xboxlive.com, twitch.tv, steamcommunity.com)
     // never silently override an explicitly enabled bypass fix.
-    let filtered_stock_exclude: Vec<&str> = STOCK_ZAPRET2_LIST_EXCLUDE
-        .lines()
-        .map(str::trim)
-        .filter(|entry| {
-            !entry.is_empty()
-                && !merged_domains
-                    .iter()
-                    .any(|dom| domain_excluded_by_entry(dom, entry))
-        })
-        .collect();
-    let stock_exclude_body = format!("{}\n", filtered_stock_exclude.join("\n"));
-    platform::atomic_write_bytes(
-        &paths.lists_dir.join("list-exclude.txt"),
-        stock_exclude_body.as_bytes(),
-        false,
-    )?;
+    for (name, stock) in [
+        ("list-exclude.txt", STOCK_ZAPRET2_LIST_EXCLUDE),
+        ("list-exclude-classic.txt", include_str!("../../../assets/flowseal-v1/lists/list-exclude.txt")),
+    ] {
+        let entries = stock.lines().map(str::trim).filter(|entry| {
+            !entry.is_empty() && !merged_domains.iter().any(|dom| domain_excluded_by_entry(dom, entry))
+        }).collect::<Vec<_>>();
+        let body = format!("{}\n", entries.join("\n"));
+        platform::atomic_write_bytes(&paths.lists_dir.join(name), body.as_bytes(), false)?;
+    }
 
     // Write ipset-exclude-user.txt from custom_game_exclude_ips (placeholder only when empty)
     let ipset_exclude_user = paths.lists_dir.join("ipset-exclude-user.txt");
@@ -1880,7 +1905,7 @@ mod tests {
             .into_iter()
             .filter(|s| s.engine == "zapret2")
             .collect();
-        assert_eq!(strategies.len(), 27);
+        assert_eq!(strategies.len(), 29);
 
         for s in &strategies {
             let raw = crate::catalog::read_strategy_text(&s.id, None).unwrap();
@@ -2167,7 +2192,7 @@ mod tests {
     #[test]
     fn all_builtin_game_fixes_have_unique_ids_and_valid_cidrs() {
         let fixes = builtin_game_fixes();
-        assert_eq!(fixes.len(), 14);
+        assert_eq!(fixes.len(), 15);
         let mut seen = HashSet::new();
         for fix in &fixes {
             assert!(seen.insert(fix.id.as_str()), "duplicate fix id: {}", fix.id);
@@ -2223,8 +2248,17 @@ mod tests {
         assert!(excl_lines.contains("gosuslugi.ru"));
         assert!(excl_lines.contains("sberbank.ru"));
 
+        // A fresh extraction on launch must not reintroduce the exclusion.
+        crate::classic::prepare_assets(&paths).unwrap();
+        let args = crate::classic::arguments("--hostlist-exclude=%LISTS%list-exclude.txt", &paths, &settings);
+        let path = args[0].strip_prefix("--hostlist-exclude=").unwrap();
+        let classic = std::fs::read_to_string(path).unwrap();
+        assert!(!classic.lines().any(|l| l == "twitch.tv"));
+        assert!(classic.lines().any(|l| l == "msi.com"));
+
         // Disabling fixes restores the full stock list-exclude.txt
         apply_game_settings_to_disk(&paths, &GameSettings::default(), &[], &[]).unwrap();
+        assert!(std::fs::read_to_string(path).unwrap().lines().any(|l| l == "twitch.tv"));
         let restored = std::fs::read_to_string(paths.lists_dir.join("list-exclude.txt")).unwrap();
         assert!(restored.lines().any(|l| l == "riotgames.com"));
         assert!(restored.lines().any(|l| l == "minecraft.net"));

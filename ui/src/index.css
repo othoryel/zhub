@@ -157,6 +157,10 @@
   border-color: var(--border-strong);
 }
 
+.vpn-file-picker:focus-within {
+  box-shadow: var(--focus-ring);
+}
+
 .btn-secondary:active:not(:disabled) {
   transform: scale(0.98);
 }

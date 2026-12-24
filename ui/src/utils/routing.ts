@@ -2,14 +2,19 @@ import type { AppRouteRule, AppState } from '../types';
 
 export type HomeMode = 'zapret' | 'vpn' | 'combined';
 
-export function acceptsCombined(kind: string): boolean {
-  return !['openvpn', 'amneziawg'].includes(kind.toLowerCase());
+export function acceptsCombined(kind: string, nativeOnly?: boolean | null): boolean {
+  const format = kind.toLowerCase();
+  if (format === 'openvpn' || nativeOnly === true) return false;
+  // Old/unknown summaries must not advertise imported AWG as compatible.
+  return format !== 'amneziawg' || nativeOnly === false;
 }
 
-export function missingComponent(kind: string, caps: AppState['capabilities']): string | null {
+export function missingComponent(kind: string, caps: AppState['capabilities'], nativeOnly?: boolean | null): string | null {
   switch (kind.trim().toLowerCase()) {
     case 'openvpn': return caps.openvpn_found ? null : 'OpenVPN';
-    case 'amneziawg': return caps.amneziawg_found ? null : 'AmneziaWG';
+    case 'amneziawg':
+      if (nativeOnly === true) return caps.amneziawg_found ? null : 'AmneziaWG';
+      return (caps.singbox_found || caps.amneziawg_found) ? null : 'sing-box';
     default: return caps.singbox_found ? null : 'sing-box';
   }
 }
@@ -21,7 +26,9 @@ export function missingSingbox(state: AppState | null, mode: string, id?: string
     return state.combined_default_route === 'direct' || state.combined_rules.some((r) => r.route === 'direct')
       || (state.domain_rules ?? []).some((r) => r.route === 'direct');
   }
-  return mode === 'vpn' && state.profiles.some((p) => p.id === id && acceptsCombined(p.kind));
+  return mode === 'vpn' && state.profiles.some(
+    (p) => p.id === id && missingComponent(p.kind, state.capabilities, p.native_only) === 'sing-box',
+  );
 }
 
 export function processKey(value: string, linux: boolean, combined = false): string {

@@ -12,7 +12,10 @@
         { "url": "https://github.com/bol-van/zapret*" },
         { "url": "https://github.com/Mahmud0808/TeleDrive/releases/latest" },
         { "url": "https://github.com/SagerNet/sing-box*" },
+        { "url": "https://github.com/Leadaxe/sing-box-lx*" },
         { "url": "https://github.com/amnezia-vpn/*" },
+        { "url": "https://www.cloudflare.com/application/terms*" },
+        { "url": "https://t.me/warp_generator_bot*" },
         { "url": "tg://proxy?*" },
         { "url": "https://t.me/proxy?*" }
       ]

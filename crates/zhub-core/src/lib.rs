@@ -1,3 +1,6 @@
+#[cfg(verus_only)]
+mod verus_specs;
+
 pub mod classic;
 pub mod catalog;
 mod combined;
@@ -11,6 +14,7 @@ pub mod manager;
 mod direct_relay;
 pub mod platform;
 pub mod probe;
+pub mod sub_proxy;
 pub mod tele2drive;
 pub mod tg_proxy;
 pub mod theme;
@@ -20,6 +24,7 @@ pub mod updater;
 pub mod app_update;
 pub mod components;
 pub mod vpn;
+mod masque;
 pub mod warp;
 pub mod warp_relay;
 pub mod zapret_config;
@@ -27,6 +32,9 @@ pub mod zapret_config;
 pub use error::{ZhubError, ZhubResult};
 pub use manager::AppManager;
 pub use types::*;
+
+/// Largest accepted local daemon request, including JSON framing and the trailing newline.
+pub const DAEMON_RPC_MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 
 /// Install the pure-Rust `ring` crypto provider for rustls once per process.
 pub fn init_crypto_provider() {

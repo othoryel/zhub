@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AlertTriangle, Check, Copy, Download, Loader2, RefreshCw } from 'lucide-react';
 import { t } from '../i18n';
 import { useZhubStore } from '../store';
@@ -55,6 +55,16 @@ function DownloadProgressBar({
 
 const DAEMON_ENABLE_CMD = 'sudo systemctl enable --now zhub-daemon.socket';
 
+export async function copyDaemonEnableCommand(clipboard: Pick<Clipboard, 'writeText'> | undefined): Promise<boolean> {
+  if (!clipboard) return false;
+  try {
+    await clipboard.writeText(DAEMON_ENABLE_CMD);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function ZapretBanner() {
   const state = useZhubStore((s) => s.state);
   const lang = useZhubStore((s) => s.lang);
@@ -65,7 +75,13 @@ export function ZapretBanner() {
   const reconnectDaemon = useZhubStore((s) => s.reconnectDaemon);
   const [installing, setInstalling] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
-  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState<'idle' | 'copied' | 'manual'>('idle');
+  const copiedCmd = copyFeedback === 'copied';
+  useEffect(() => {
+    if (!copiedCmd) return;
+    const timer = window.setTimeout(() => setCopyFeedback('idle'), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copiedCmd]);
 
   if (!state) return null;
 
@@ -103,10 +119,9 @@ export function ZapretBanner() {
     }
   };
 
-  const handleCopyCmd = () => {
-    void navigator.clipboard?.writeText(DAEMON_ENABLE_CMD);
-    setCopiedCmd(true);
-    window.setTimeout(() => setCopiedCmd(false), 1800);
+  const handleCopyCmd = async () => {
+    const copied = await copyDaemonEnableCommand(navigator.clipboard);
+    setCopyFeedback(copied ? 'copied' : 'manual');
   };
 
   const progressStageKey = downloadProgress
@@ -168,8 +183,12 @@ export function ZapretBanner() {
                     <span>{t(lang, copiedCmd ? 'common.copied' : 'common.copy')}</span>
                   </Button>
                 </div>
-                <p className="text-[11.5px] text-[var(--text-tertiary)]">
-                  {t(lang, 'banner.daemonCmdHint')}
+                <p aria-live="polite" className="text-[11.5px] text-[var(--text-tertiary)]">
+                  {copyFeedback === 'manual'
+                    ? lang === 'ru'
+                      ? 'Не удалось скопировать. Выделите команду выше и скопируйте её вручную.'
+                      : 'Copy failed. Select the command above and copy it manually.'
+                    : t(lang, 'banner.daemonCmdHint')}
                 </p>
               </div>
             </div>

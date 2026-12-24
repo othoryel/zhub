@@ -188,6 +188,8 @@ export function AppsPage() {
   const rules = state?.combined_rules ?? [];
   const domainRules = state?.domain_rules ?? [];
   const defaultRoute = state?.combined_default_route ?? 'zapret';
+  const directApps = rules.filter((r) => r.route === 'direct');
+  const directDomains = domainRules.filter((r) => r.route === 'direct');
   useEffect(() => {
     setCustomRoute(defaultRoute === 'vpn' ? 'zapret' : 'vpn');
     setCustomDomainRoute(defaultRoute === 'vpn' ? 'zapret' : 'vpn');
@@ -382,7 +384,7 @@ export function AppsPage() {
   const directWarning =
     state.active_profile &&
     state.profiles.some(
-      (p) => p.id === state.active_profile && ['openvpn', 'amneziawg'].includes(p.kind),
+      (p) => p.id === state.active_profile && p.kind === 'openvpn',
     );
   const rows = [
     ...manualOnlyRules.map((rule) => ({
@@ -492,11 +494,52 @@ export function AppsPage() {
           onChange={(v) => void handleDefaultRouteChange(v)}
         />
       </div>
+      {(directApps.length > 0 || directDomains.length > 0) && (
+        <section className="surface-card p-4 space-y-3" aria-label="Direct exceptions">
+          <div className="space-y-1">
+            <p className="font-medium text-[var(--status-warn)]">
+              {ru
+                ? `Сохранённые исключения «Напрямую»: приложения — ${directApps.length}, домены — ${directDomains.length}`
+                : `Saved Direct exceptions: ${directApps.length} ${directApps.length === 1 ? 'app' : 'apps'}, ${directDomains.length} ${directDomains.length === 1 ? 'domain' : 'domains'}`}
+            </p>
+            <p className="text-[12px] text-[var(--text-secondary)]">
+              {ru
+                ? 'Изменение маршрута по умолчанию не меняет сохранённые исключения. Нативный VPN не может применять правила «Напрямую». Меняйте отдельные правила только если хотите направить их через VPN.'
+                : 'Changing the default route does not change saved exceptions. Native-only VPN profiles cannot apply Direct exceptions. Change individual rules only if you intend them to go through VPN.'}
+            </p>
+            {defaultRoute === 'direct' && (
+              <p className="text-[12px] text-[var(--status-warn)]">
+                {ru ? 'Маршрут по умолчанию тоже «Напрямую». Измените его выше, если хотите направить весь трафик через VPN.' : 'The default route is also Direct. Change it above if you intend all traffic to use VPN.'}
+              </p>
+            )}
+          </div>
+          {directApps.map((rule) => (
+            <div key={'direct-app:'+rule.process} className="flex items-center justify-between gap-2 text-[12px]">
+              <span className="min-w-0 break-all" title={rule.process}>{rule.process}</span>
+              <Button variant="secondary" size="sm" disabled={locked}
+                aria-label={(ru ? 'Через VPN ' : 'Set VPN for ') + rule.process}
+                onClick={() => void handleToggleEffectiveRoute(rule.process, 'vpn', true)}>
+                {ru ? 'Через VPN' : 'Set VPN'}
+              </Button>
+            </div>
+          ))}
+          {directDomains.map((rule) => (
+            <div key={'direct-domain:'+rule.domain_suffix} className="flex items-center justify-between gap-2 text-[12px]">
+              <span className="min-w-0 break-all" title={rule.domain_suffix}>{rule.domain_suffix}</span>
+              <Button variant="secondary" size="sm" disabled={locked}
+                aria-label={(ru ? 'Через VPN ' : 'Set VPN for ') + rule.domain_suffix}
+                onClick={() => void handleDomainRouteChange(rule.domain_suffix, 'vpn')}>
+                {ru ? 'Через VPN' : 'Set VPN'}
+              </Button>
+            </div>
+          ))}
+        </section>
+      )}
       {directWarning ? (
         <p className="text-[13px] text-[var(--status-warn)]">
           {ru
-            ? 'Для OpenVPN и AmneziaWG действуют маршруты профиля. Выберите профиль sing-box для правил приложений и доменов.'
-            : 'OpenVPN and AmneziaWG use profile routes. Select a sing-box profile for app and domain routing.'}
+            ? 'Для OpenVPN действуют маршруты профиля. Выберите профиль sing-box или AmneziaWG для правил приложений и доменов.'
+            : 'OpenVPN uses profile routes. Select a sing-box or AmneziaWG profile for app and domain routing.'}
         </p>
       ) : (
         state.combined_pending && (

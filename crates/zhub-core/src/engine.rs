@@ -274,74 +274,141 @@ fn order_candidates(
         .collect();
 
     let mut fav_items: Vec<(usize, StrategyItem)> = Vec::new();
-    let mut rated_items: Vec<(u32, u32, usize, StrategyItem)> = Vec::new();
+    let mut rated_items: Vec<(u32, u32, u64, usize, StrategyItem)> = Vec::new();
     let mut other_items: Vec<StrategyItem> = Vec::new();
 
     for (idx, s) in strategies.iter().enumerate() {
         if let Some(&rank) = fav_rank.get(s.id.as_str()) {
             fav_items.push((rank, s.clone()));
         } else if let Some(rating) = existing_ratings.get(&s.id) {
-            rated_items.push((rating.score, rating.avg_ms, idx, s.clone()));
+            rated_items.push((rating.score, rating.avg_ms, rating.tested_at, idx, s.clone()));
         } else {
             other_items.push(s.clone());
         }
     }
 
     fav_items.sort_by_key(|(rank, _)| *rank);
-    rated_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    rated_items.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.3.cmp(&b.3))
+    });
 
     let fav_vec: Vec<StrategyItem> = fav_items.into_iter().map(|(_, s)| s).collect();
-    let rated_vec: Vec<StrategyItem> = rated_items.into_iter().map(|(_, _, _, s)| s).collect();
 
     if !quick {
         let mut all = Vec::with_capacity(strategies.len());
         all.extend(fav_vec);
-        all.extend(rated_vec);
+        all.extend(rated_items.into_iter().map(|(_, _, _, _, s)| s));
         all.extend(other_items);
         return all;
     }
 
-    // Quick mode: cap to top 10 diverse candidates (favorites + top rated + representative presets)
+    // Quick mode: cap to top 10 diverse candidates while rotating untested and
+    // stale rated presets so repeated quick scans do not repeat the exact same 10.
     const QUICK_CAP: usize = 10;
     let mut selected: Vec<StrategyItem> = Vec::with_capacity(QUICK_CAP);
     let mut seen: HashSet<String> = HashSet::new();
+    let has_exploration_pool = !other_items.is_empty() || rated_items.len() > 4;
 
-    for s in fav_vec {
-        if selected.len() >= QUICK_CAP {
+    let fav_budget = if has_exploration_pool { 4 } else { QUICK_CAP };
+    for s in &fav_vec {
+        if selected.len() >= fav_budget || selected.len() >= QUICK_CAP {
             break;
         }
         if seen.insert(s.id.clone()) {
-            selected.push(s);
+            selected.push(s.clone());
         }
     }
 
-    for s in rated_vec {
-        if selected.len() >= QUICK_CAP {
+    let best_rated_budget = if !other_items.is_empty() {
+        4
+    } else if rated_items.len() > 6 {
+        5
+    } else {
+        QUICK_CAP
+    };
+    let mut best_added = 0usize;
+    for (score, _, _, _, s) in &rated_items {
+        if best_added >= best_rated_budget || selected.len() >= QUICK_CAP {
+            break;
+        }
+        if *score == 0 {
             break;
         }
         if seen.insert(s.id.clone()) {
-            selected.push(s);
+            selected.push(s.clone());
+            best_added += 1;
         }
     }
 
-    let remaining_slots = QUICK_CAP.saturating_sub(selected.len());
-    if remaining_slots > 0 && !other_items.is_empty() {
-        if other_items.len() <= remaining_slots {
-            for s in other_items {
+    // Reserve exploration slots for untested/new strategies before stale rated ones.
+    let untested_budget = if !other_items.is_empty() {
+        QUICK_CAP
+            .saturating_sub(selected.len())
+            .min(other_items.len())
+    } else {
+        0
+    };
+    let stale_reserve = if other_items.is_empty() || rated_items.len() <= best_added {
+        0
+    } else {
+        QUICK_CAP
+            .saturating_sub(selected.len())
+            .saturating_sub(untested_budget)
+    };
+    let _ = stale_reserve;
+    if untested_budget > 0 {
+        if other_items.len() <= untested_budget {
+            for s in &other_items {
+                if selected.len() >= QUICK_CAP {
+                    break;
+                }
                 if seen.insert(s.id.clone()) {
-                    selected.push(s);
+                    selected.push(s.clone());
                 }
             }
         } else {
-            // Evenly sample representative presets across the remaining catalog
-            let step = other_items.len() as f64 / remaining_slots as f64;
-            for i in 0..remaining_slots {
+            let step = other_items.len() as f64 / untested_budget as f64;
+            for i in 0..untested_budget {
                 let idx = ((i as f64 * step).floor() as usize).min(other_items.len() - 1);
                 let s = &other_items[idx];
                 if seen.insert(s.id.clone()) {
                     selected.push(s.clone());
                 }
             }
+        }
+    }
+
+    // Rotate stale rated strategies (oldest tested_at first, then higher score) into remaining slots.
+    if selected.len() < QUICK_CAP && !rated_items.is_empty() {
+        let mut stale_rated = rated_items.clone();
+        stale_rated.sort_by(|a, b| {
+            a.2.cmp(&b.2)
+                .then_with(|| b.0.cmp(&a.0))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        for (_, _, _, _, s) in stale_rated {
+            if selected.len() >= QUICK_CAP {
+                break;
+            }
+            if seen.insert(s.id.clone()) {
+                selected.push(s);
+            }
+        }
+    }
+
+    // Final fallback: fill any remaining slots from leftover favorites, untested, or rated.
+    for s in fav_vec
+        .into_iter()
+        .chain(other_items)
+        .chain(rated_items.into_iter().map(|(_, _, _, _, s)| s))
+    {
+        if selected.len() >= QUICK_CAP {
+            break;
+        }
+        if seen.insert(s.id.clone()) {
+            selected.push(s);
         }
     }
 
@@ -1687,6 +1754,64 @@ mod tests {
 
         assert_eq!(outcome.chosen_strategy.as_deref(), Some("s1"));
         assert_eq!(outcome.tested_count, 1);
+    }
+
+    #[test]
+    fn quick_mode_includes_untested_strategies_even_when_many_are_already_rated() {
+        let strategies: Vec<StrategyItem> = (1..=20)
+            .map(|i| make_strategy(&format!("s{i}")))
+            .collect();
+        let mut ratings = HashMap::new();
+        for i in 1..=15 {
+            ratings.insert(
+                format!("s{i}"),
+                StrategyRating {
+                    ok: 10,
+                    total: 10,
+                    score: 3_500_000_000 - i * 100,
+                    avg_ms: 100 + i,
+                    tested_at: 2_000 + i as u64,
+                },
+            );
+        }
+        let ordered = order_candidates(&strategies, &[], &ratings, true);
+        assert_eq!(ordered.len(), 10);
+        assert_eq!(ordered[0].id, "s1");
+        let untested_count = ordered
+            .iter()
+            .filter(|s| !ratings.contains_key(&s.id))
+            .count();
+        assert!(
+            untested_count >= 2,
+            "expected untested strategies in quick scan, got {ordered:?}"
+        );
+    }
+
+    #[test]
+    fn quick_mode_rotates_stale_rated_strategies_into_slots() {
+        let strategies: Vec<StrategyItem> = (1..=15)
+            .map(|i| make_strategy(&format!("s{i}")))
+            .collect();
+        let mut ratings = HashMap::new();
+        for i in 1..=15 {
+            ratings.insert(
+                format!("s{i}"),
+                StrategyRating {
+                    ok: 10,
+                    total: 10,
+                    score: 3_500_000_000 - i * 100,
+                    avg_ms: 100 + i,
+                    tested_at: if i >= 13 { 100 + i as u64 } else { 5_000 + i as u64 },
+                },
+            );
+        }
+        let ordered = order_candidates(&strategies, &[], &ratings, true);
+        assert_eq!(ordered.len(), 10);
+        assert_eq!(ordered[0].id, "s1");
+        assert!(
+            ordered.iter().any(|s| s.id == "s13") && ordered.iter().any(|s| s.id == "s14"),
+            "expected oldest rated strategies to rotate into quick scan, got {ordered:?}"
+        );
     }
 
     #[tokio::test]

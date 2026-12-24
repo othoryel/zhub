@@ -10,6 +10,10 @@ use std::io::Write;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(any(target_os = "linux", test))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "linux", test))]
+use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -226,15 +230,32 @@ impl AppPaths {
 #[cfg(not(windows))]
 const SAFE_UNIX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+#[cfg(any(unix, test))]
+fn signal_owned_child(child: &mut std::process::Child, send: impl FnOnce(u32)) -> bool {
+    // exited() may have already reaped the process; its numeric PID is then reusable.
+    loop {
+        match child.try_wait() {
+            Ok(None) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(Some(_)) | Err(_) => return false,
+        }
+    }
+    let pid = child.id();
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    send(pid);
+    true
+}
+
 #[cfg(not(windows))]
 fn terminate_child_gracefully(child: &mut std::process::Child, timeout: Duration) {
     #[cfg(unix)]
     {
-        let pid = child.id();
-        if pid > 0 && pid <= i32::MAX as u32 {
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
+        if !signal_owned_child(child, |pid| unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }) {
+            return;
         }
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -246,7 +267,9 @@ fn terminate_child_gracefully(child: &mut std::process::Child, timeout: Duration
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                Err(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                // On an unknown wait failure we cannot prove this PID is still ours.
+                Err(_) => return,
             }
         }
     }
@@ -278,15 +301,420 @@ fn apply_linux_pdeathsig(cmd: &mut Command) {
 #[cfg(all(not(windows), not(target_os = "linux")))]
 fn apply_linux_pdeathsig(_cmd: &mut Command) {}
 
+/// Returns the software loopback adapter alias on Windows (e.g.
+/// `"Loopback Pseudo-Interface 1"`), queried via IP Helper so localized
+/// Windows installs work without hardcoding.
+#[cfg(windows)]
+pub(crate) fn windows_loopback_interface_name() -> String {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+    const IF_OPER_STATUS_UP: i32 = 1;
+
+    unsafe {
+        let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table) != 0 || table.is_null() {
+            return "Loopback Pseudo-Interface 1".to_string();
+        }
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        let picked = rows
+            .iter()
+            .find(|r| r.Type == IF_TYPE_SOFTWARE_LOOPBACK && r.OperStatus == IF_OPER_STATUS_UP)
+            .or_else(|| rows.iter().find(|r| r.Type == IF_TYPE_SOFTWARE_LOOPBACK))
+            .map(|r| {
+                String::from_utf16_lossy(&r.Alias)
+                    .trim_end_matches('\0')
+                    .trim()
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty());
+        FreeMibTable(table.cast());
+        picked.unwrap_or_else(|| "Loopback Pseudo-Interface 1".to_string())
+    }
+}
+
+/// Returns true if the Windows host currently has a non-TUN default IPv6 route.
+#[cfg(windows)]
+pub(crate) fn windows_has_ipv6_default_route() -> bool {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfEntry2, GetIpForwardTable2, MIB_IF_ROW2,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET6;
+    const IF_OPER_STATUS_UP: i32 = 1;
+
+    unsafe {
+        let mut table = std::ptr::null_mut();
+        if GetIpForwardTable2(AF_INET6, &mut table) != 0 || table.is_null() {
+            return false;
+        }
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        let has_v6 = rows.iter().any(|r| {
+            if r.DestinationPrefix.PrefixLength != 0 {
+                return false;
+            }
+            let mut row: MIB_IF_ROW2 = std::mem::zeroed();
+            row.InterfaceIndex = r.InterfaceIndex;
+            if GetIfEntry2(&mut row) != 0 || row.OperStatus != IF_OPER_STATUS_UP {
+                return false;
+            }
+            let alias = String::from_utf16_lossy(&row.Alias);
+            !alias.trim_end_matches('\0').trim().eq_ignore_ascii_case("zh-tun")
+        });
+        FreeMibTable(table.cast());
+        has_v6
+    }
+}
+
+#[cfg(all(windows, test))]
+std::thread_local! {
+    static TUN_RELEASE_WAIT_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(windows, test))]
+fn wait_for_interface_removed(_: &str, _: Duration) {
+    // Drop-path tests must not inspect the machine's network interfaces.
+    TUN_RELEASE_WAIT_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+/// Wait briefly for a Wintun interface alias (e.g. "zh-tun") to disappear after
+/// killing sing-box so an immediate reconnect doesn't hit "interface already exists".
+#[cfg(all(windows, not(test)))]
+fn wait_for_interface_removed(alias_target: &str, max_wait: Duration) {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+
+    let present = || -> bool {
+        unsafe {
+            let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+            if GetIfTable2(&mut table) != 0 || table.is_null() {
+                return false;
+            }
+            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+            let found = rows.iter().any(|r| {
+                let alias = String::from_utf16_lossy(&r.Alias);
+                alias.trim_end_matches('\0').trim().eq_ignore_ascii_case(alias_target)
+            });
+            FreeMibTable(table.cast());
+            found
+        }
+    };
+
+    if !present() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + max_wait;
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(75));
+        if !present() {
+            // Give Wintun a short grace window to finish releasing its kernel handle.
+            std::thread::sleep(Duration::from_millis(150));
+            return;
+        }
+    }
+}
+
+/// Returns the OS loopback interface name for sing-box `bind_interface` so
+/// local `127.0.0.1` outbounds/endpoints bypass `auto_detect_interface`.
+pub(crate) fn loopback_interface_name() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        return Some("lo".to_string());
+    }
+    #[cfg(windows)]
+    {
+        return Some(windows_loopback_interface_name());
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignZapretProcess {
+    pub pid: u32,
+    pub name: String,
+}
+
+fn is_zapret_process_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.trim_end_matches(".exe"),
+        "nfqws" | "nfqws2" | "tpws" | "tpws2" | "winws" | "winws2"
+    )
+}
+
+fn foreign_zapret_processes_from_entries<'a>(
+    entries: impl IntoIterator<Item = (u32, &'a str, bool)>,
+    own_pid: Option<u32>,
+) -> Vec<ForeignZapretProcess> {
+    let mut processes: Vec<ForeignZapretProcess> = entries
+        .into_iter()
+        .filter(|(pid, name, zombie)| {
+            Some(*pid) != own_pid && !zombie && is_zapret_process_name(name)
+        })
+        .map(|(pid, name, _)| ForeignZapretProcess {
+            pid,
+            name: name.trim().to_string(),
+        })
+        .collect();
+    processes.sort_by_key(|process| process.pid);
+    processes.dedup_by_key(|process| process.pid);
+    processes
+}
+
+fn zapret_conflict_message(processes: &[ForeignZapretProcess]) -> String {
+    let list = processes
+        .iter()
+        .map(|process| format!("{} (PID {})", process.name, process.pid))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Zapret is already running outside ZHub ({list}). Stop the other Zapret service/process before enabling Zapret in ZHub; ZHub will not run a second copy."
+    )
+}
+
+/// List Zapret processes that do not belong to the caller.
+///
+/// The check covers both engines and capture modes on Linux
+/// (`nfqws`/`nfqws2`/`tpws`/`tpws2`) and Windows (`winws.exe`/`winws2.exe`).
+#[allow(unreachable_code)]
+pub fn foreign_zapret_processes(exclude_pid: Option<u32>) -> Vec<ForeignZapretProcess> {
+    #[cfg(test)]
+    {
+        let _ = exclude_pid;
+        return Vec::new();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut entries: Vec<(u32, String, bool)> = Vec::new();
+        if let Ok(read_dir) = fs::read_dir("/proc") {
+            for entry in read_dir.flatten() {
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                if Some(pid) == exclude_pid || pid == std::process::id() {
+                    continue;
+                }
+                let base = entry.path();
+                let comm = fs::read_to_string(base.join("comm")).unwrap_or_default();
+                let mut name = comm.trim().to_string();
+                if !is_zapret_process_name(&name) {
+                    if let Ok(exe) = fs::read_link(base.join("exe")) {
+                        if let Some(file_name) = exe.file_name().and_then(|value| value.to_str()) {
+                            if is_zapret_process_name(file_name) {
+                                name = file_name.to_string();
+                            }
+                        }
+                    }
+                }
+                if !is_zapret_process_name(&name) {
+                    if let Ok(cmdline) = fs::read(base.join("cmdline")) {
+                        if let Some(argv0) = cmdline.split(|byte| *byte == 0).next() {
+                            let argv0 = String::from_utf8_lossy(argv0);
+                            if let Some(file_name) = Path::new(argv0.as_ref())
+                                .file_name()
+                                .and_then(|value| value.to_str())
+                            {
+                                if is_zapret_process_name(file_name) {
+                                    name = file_name.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+                if !is_zapret_process_name(&name) {
+                    continue;
+                }
+                let zombie = fs::read_to_string(base.join("stat"))
+                    .map(|stat| {
+                        stat.rsplit(") ")
+                            .next()
+                            .and_then(|rest| rest.chars().next())
+                            == Some('Z')
+                    })
+                    .unwrap_or(false);
+                entries.push((pid, name, zombie));
+            }
+        }
+        return foreign_zapret_processes_from_entries(
+            entries
+                .iter()
+                .map(|(pid, name, zombie)| (*pid, name.as_str(), *zombie)),
+            exclude_pid,
+        );
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        let mut entries: Vec<(u32, String, bool)> = Vec::new();
+        let my_pid = std::process::id();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap != INVALID_HANDLE_VALUE && !snap.is_null() {
+                let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+                entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+                if Process32FirstW(snap, &mut entry) != 0 {
+                    loop {
+                        let pid = entry.th32ProcessID;
+                        if Some(pid) != exclude_pid && pid != my_pid {
+                            let len = entry
+                                .szExeFile
+                                .iter()
+                                .position(|&c| c == 0)
+                                .unwrap_or(entry.szExeFile.len());
+                            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                            if is_zapret_process_name(&name) {
+                                entries.push((pid, name, false));
+                            }
+                        }
+                        if Process32NextW(snap, &mut entry) == 0 {
+                            break;
+                        }
+                    }
+                }
+                CloseHandle(snap);
+            }
+        }
+        return foreign_zapret_processes_from_entries(
+            entries
+                .iter()
+                .map(|(pid, name, zombie)| (*pid, name.as_str(), *zombie)),
+            exclude_pid,
+        );
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = exclude_pid;
+        Vec::new()
+    }
+}
+
+pub fn has_foreign_zapret(exclude_pid: Option<u32>) -> bool {
+    !foreign_zapret_processes(exclude_pid).is_empty()
+}
+
+pub(crate) fn ensure_no_foreign_zapret(exclude_pid: Option<u32>) -> ZhubResult<()> {
+    let processes = foreign_zapret_processes(exclude_pid);
+    if processes.is_empty() {
+        Ok(())
+    } else {
+        Err(ZhubError::Platform(zapret_conflict_message(&processes)))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_start_time(pid: u32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit(") ").next()?;
+    rest.split_whitespace()
+        .nth(19)
+        .map(|value| value.to_string())
+}
+
+// Shared by the Linux guard (reaping) and its conflict monitor (notification).
+// The cached PID is diagnostic; only the held Child authorizes a signal.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone)]
+struct SharedWinwsChild {
+    pid: u32,
+    slot: Arc<std::sync::Mutex<Option<std::process::Child>>>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl SharedWinwsChild {
+    fn new(child: std::process::Child) -> Self {
+        Self { pid: child.id(), slot: Arc::new(std::sync::Mutex::new(Some(child))) }
+    }
+
+    fn id(&self) -> u32 { self.pid }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<std::process::Child>> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.lock().as_mut().ok_or_else(|| std::io::Error::other("child released"))?.try_wait()
+    }
+
+    fn notify_if_owned(&self, stopped: &AtomicBool, send: impl FnOnce(u32)) -> bool {
+        let mut slot = self.lock();
+        !stopped.load(Ordering::SeqCst) && slot.as_mut().is_some_and(|c| signal_owned_child(c, send))
+    }
+
+    fn take(self) -> Option<std::process::Child> { self.lock().take() }
+}
+
+#[cfg(target_os = "linux")]
+type WinwsChild = SharedWinwsChild;
+#[cfg(not(target_os = "linux"))]
+type WinwsChild = std::process::Child;
+
+#[cfg(target_os = "linux")]
+fn start_foreign_zapret_monitor(
+    child: WinwsChild,
+) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let child_pid = child.id();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let start_time = process_start_time(child_pid);
+    let thread = std::thread::spawn(move || {
+        while !thread_stop.load(Ordering::SeqCst) {
+            for _ in 0..13 {
+                if thread_stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if thread_stop.load(Ordering::SeqCst) {
+                return;
+            }
+            match process_start_time(child_pid) {
+                Some(current) if Some(&current) == start_time.as_ref() => {}
+                _ => return,
+            }
+            let foreign = foreign_zapret_processes(Some(child_pid));
+            if !foreign.is_empty() && !thread_stop.load(Ordering::SeqCst) {
+                let requested = child.notify_if_owned(&thread_stop, |pid| unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                });
+                if requested {
+                    tracing::warn!(
+                        child_pid,
+                        foreign = ?foreign,
+                        "another Zapret appeared; requested stop of the managed child"
+                    );
+                }
+                return;
+            }
+        }
+    });
+    (stop, thread)
+}
+
 pub struct WinwsProcessGuard {
-    child: Option<std::process::Child>,
+    child: Option<WinwsChild>,
     #[cfg(windows)]
     job_handle: isize,
     #[cfg(not(windows))]
     fw_guard: Option<crate::linux_fw::LinuxFirewallGuard>,
+    #[cfg(target_os = "linux")]
+    monitor_stop: Option<Arc<AtomicBool>>,
+    #[cfg(target_os = "linux")]
+    monitor_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WinwsProcessGuard {
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|child| child.id())
+    }
+
     pub(crate) fn exited(&mut self) -> bool {
         self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))))
     }
@@ -294,6 +722,15 @@ impl WinwsProcessGuard {
 
 impl Drop for WinwsProcessGuard {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(stop) = self.monitor_stop.take() {
+                stop.store(true, Ordering::SeqCst);
+            }
+            if let Some(thread) = self.monitor_thread.take() {
+                let _ = thread.join();
+            }
+        }
         #[cfg(windows)]
         {
             if let Some(mut child) = self.child.take() {
@@ -308,10 +745,15 @@ impl Drop for WinwsProcessGuard {
                 }
                 self.job_handle = 0;
             }
+            // Winws does not own the VPN adapter; its guard must not wait for it.
         }
         #[cfg(not(windows))]
         {
-            if let Some(mut child) = self.child.take() {
+            #[cfg(target_os = "linux")]
+            let child = self.child.take().and_then(SharedWinwsChild::take);
+            #[cfg(not(target_os = "linux"))]
+            let child = self.child.take();
+            if let Some(mut child) = child {
                 terminate_child_gracefully(&mut child, Duration::from_secs(2));
             }
             if let Some(mut fw) = self.fw_guard.take() {
@@ -320,6 +762,10 @@ impl Drop for WinwsProcessGuard {
         }
     }
 }
+
+#[cfg(windows)]
+#[path = "awg_service_status.rs"]
+mod awg_service_status;
 
 pub struct VpnProcessGuard {
     child: Option<std::process::Child>,
@@ -330,7 +776,16 @@ pub struct VpnProcessGuard {
 }
 
 impl VpnProcessGuard {
+    pub(crate) fn live_pid(&mut self) -> Option<u32> {
+        let child = self.child.as_mut()?;
+        matches!(child.try_wait(), Ok(None)).then(|| child.id())
+    }
+
     pub(crate) fn exited(&mut self) -> bool {
+        #[cfg(windows)]
+        if let Some(tunnel) = self.awg_tunnel.as_deref() {
+            return awg_service_status::query(tunnel).verified_exit();
+        }
         self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))))
     }
 }
@@ -350,6 +805,10 @@ impl Drop for VpnProcessGuard {
                     );
                 }
                 self.job_handle = 0;
+            }
+            // The native AWG service owns its own adapter, not sing-box's zh-tun.
+            if self.awg_tunnel.is_none() {
+                wait_for_interface_removed("zh-tun", Duration::from_millis(1500));
             }
         }
         #[cfg(not(windows))]
@@ -380,6 +839,19 @@ impl Drop for VpnProcessGuard {
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn replace_staged_file(tmp_path: &Path, path: &Path) -> std::io::Result<()> {
+    // A scanner can temporarily block a rename. Retry the atomic operation,
+    // but never remove the previous version to make room for the new one.
+    for delay_ms in [30, 60, 90, 120] {
+        if fs::rename(tmp_path, path).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(delay_ms));
+    }
+    fs::rename(tmp_path, path)
 }
 
 fn atomic_write_bytes_inner(
@@ -429,32 +901,7 @@ fn atomic_write_bytes_inner(
         drop(file);
 
         #[cfg(windows)]
-        {
-            let mut last_err = None;
-            for attempt in 0..5u32 {
-                match fs::rename(&tmp_path, path) {
-                    Ok(()) => {
-                        last_err = None;
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                        if attempt < 4 {
-                            std::thread::sleep(Duration::from_millis(30 * u64::from(attempt + 1)));
-                        }
-                    }
-                }
-            }
-            if let Some(err) = last_err {
-                // Final fallback if destination exists and rename returned AlreadyExists/PermissionDenied
-                if path.exists() {
-                    let _ = fs::remove_file(path);
-                    fs::rename(&tmp_path, path).map_err(|_| err)?;
-                } else {
-                    return Err(err.into());
-                }
-            }
-        }
+        replace_staged_file(&tmp_path, path)?;
 
         #[cfg(not(windows))]
         {
@@ -1531,6 +1978,7 @@ fn check_lua_ready_with_system(
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 fn is_image_running(image_name: &str) -> bool {
     let filter = format!("IMAGENAME eq {image_name}");
     let output = Command::new("tasklist")
@@ -1548,11 +1996,13 @@ fn is_image_running(image_name: &str) -> bool {
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 fn is_winws_running() -> bool {
     is_image_running("winws.exe")
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 fn is_winws2_running() -> bool {
     is_image_running("winws2.exe")
 }
@@ -1685,13 +2135,7 @@ fn detect_zapret_install_for_engine_with_system(
                     .join("zapret-hosts-user.txt"),
             );
 
-        let service_active = if !include_system_paths {
-            false
-        } else if active_engine == "zapret2" {
-            is_winws2_running()
-        } else {
-            is_winws_running()
-        };
+        let service_active = include_system_paths && has_foreign_zapret(None);
 
         if active_engine == "zapret2" {
             ZapretInstallStatus {
@@ -1817,35 +2261,10 @@ fn detect_zapret_install_for_engine_with_system(
             || (include_system_paths
                 && is_regular_file(Path::new("/opt/zapret/ipset/zapret-hosts-user.txt")));
 
-        let service_active = if !include_system_paths {
-            false
-        } else if active_engine == "zapret2" {
-            Command::new("systemctl")
-                .args(["is-active", "zapret2"])
-                .stdin(Stdio::null())
-                .output()
-                .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "active")
-                .unwrap_or(false)
-                || Command::new("pgrep")
-                    .args(["-x", "nfqws2"])
-                    .stdin(Stdio::null())
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false)
-        } else {
-            Command::new("systemctl")
-                .args(["is-active", "zapret"])
-                .stdin(Stdio::null())
-                .output()
-                .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "active")
-                .unwrap_or(false)
-                || Command::new("pgrep")
-                    .args(["-x", "nfqws"])
-                    .stdin(Stdio::null())
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false)
-        };
+        // Cover both engines and tpws mode, not just the selected engine's
+        // systemd unit. Checking only zapret2/nfqws2 is how a system
+        // zapret.service running nfqws stayed invisible to ZHub.
+        let service_active = include_system_paths && has_foreign_zapret(None);
 
         if active_engine == "zapret2" {
             ZapretInstallStatus {
@@ -1928,6 +2347,25 @@ pub fn parse_singbox_version_is_supported(version_output: &str) -> bool {
     false
 }
 
+pub fn parse_singbox_has_native_awg(version_output: &str) -> bool {
+    version_output.contains("with_awg") || version_output.contains("-lx.")
+}
+
+pub fn singbox_supports_native_awg(bin: &Path) -> bool {
+    let mut cmd = Command::new(bin);
+    cmd.arg("version").stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| parse_singbox_has_native_awg(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or(false)
+}
+
 #[cfg(not(windows))]
 fn system_singbox_is_supported(bin: &Path) -> bool {
     Command::new(bin)
@@ -1948,6 +2386,24 @@ fn component_in(root: &Path, exe: &str) -> Option<PathBuf> {
     }
     [root.join(exe), root.join("bin").join(exe)]
         .into_iter().find(|p| is_executable_file(p))
+}
+
+#[cfg(windows)]
+fn registered_icon_path(value: &str) -> Option<&Path> {
+    // DisplayIcon is either a path or a path followed by a numeric resource
+    // index. A comma inside a directory or a filename is not a delimiter.
+    let text = value.trim();
+    let path = match text.rsplit_once(',') {
+        Some((path, index)) if index.trim().parse::<i32>().is_ok() => path.trim(),
+        _ => text,
+    };
+    let path = if let Some(quoted) = path.strip_prefix('"') {
+        quoted.strip_suffix('"')?
+    } else {
+        path
+    };
+    let path = Path::new(path);
+    path.is_absolute().then_some(path)
 }
 
 #[cfg(windows)]
@@ -1984,8 +2440,7 @@ fn windows_component(product: &str, exe: &str, service: &str) -> Option<PathBuf>
                 if let Some(file) = component_in(Path::new(dir.trim_matches('"')), exe) { return Some(file); }
             }
             if let Ok(icon) = item.get_value::<String,_>("DisplayIcon") {
-                let path = Path::new(icon.split(',').next()?.trim_matches('"'));
-                if let Some(file) = path.parent().and_then(|dir| component_in(dir, exe)) { return Some(file); }
+                if let Some(file) = registered_icon_path(&icon).and_then(Path::parent).and_then(|dir| component_in(dir, exe)) { return Some(file); }
             }
         }
     }
@@ -2124,6 +2579,7 @@ pub fn detect_capabilities(paths: &AppPaths) -> Capabilities {
     let firewall_backend = crate::linux_fw::detect_firewall_backend();
 
     Capabilities {
+        app_update_method: crate::app_update::local_install_method(),
         zapret: install.v2_installed || install.v1_installed,
         vpn: singbox_found || openvpn_found || amneziawg_found,
         is_admin,
@@ -2172,22 +2628,17 @@ fn create_kill_on_close_job() -> ZhubResult<isize> {
     }
 }
 
-/// Check via stdin so invalid config never replaces a running tunnel's file.
-/// Do not surface stderr here, since it can quote credentials.
+#[path = "profile_preflight.rs"]
+mod profile_preflight;
+
+/// Check via stdin; reject invalid profiles before replacing the running tunnel.
 #[cfg(not(test))]
-pub(crate) fn check_singbox(paths: &AppPaths, config: &[u8]) -> ZhubResult<()> {
+pub(crate) async fn check_singbox(paths: &AppPaths, config: &[u8]) -> ZhubResult<()> {
     let bin = find_singbox(paths).ok_or_else(|| ZhubError::NotFound("sing-box".into()))?;
-    let mut command = Command::new(bin);
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW);
-    let mut child = command.args(["check", "-c", "stdin"])
-        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-    let write = child.stdin.take().expect("piped stdin").write_all(config);
-    let status = child.wait()?;
-    if write.is_err() || !status.success() {
-        return Err(ZhubError::Config("sing-box rejected the VPN profile. Check the profile and sing-box version.".into()));
-    }
-    Ok(())
+    let mut command = tokio::process::Command::new(bin);
+    command.args(["check", "-c", "stdin"]);
+    // Leave room under the desktop's default 30s RPC budget for cleanup and response.
+    profile_preflight::validate(&mut command, config, Duration::from_secs(25)).await
 }
 
 #[cfg(windows)]
@@ -2235,6 +2686,457 @@ pub(crate) fn args_use_tcp_timestamps(args: &[String]) -> bool {
 }
 
 #[cfg(windows)]
+pub fn decode_windows_oem(bytes: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let len_i32 = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+    // SAFETY: MultiByteToWideChar with cchWideChar=0 returns the required UTF-16 length.
+    let needed = unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len_i32, std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: wide has exactly `needed` UTF-16 elements allocated.
+    let written = unsafe {
+        MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len_i32, wide.as_mut_ptr(), needed)
+    };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    wide.truncate(written as usize);
+    String::from_utf16_lossy(&wide)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowsServiceInfo {
+    exists: bool,
+    state: u32,
+    binary_path: Option<String>,
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_driver_path(raw: &str) -> String {
+    let mut s = raw.trim().trim_matches('"').trim().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\??\") {
+        s = rest.to_string();
+    }
+    let lower = s.to_ascii_lowercase();
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    if let Some(rest) = lower.strip_prefix(r"\systemroot\") {
+        s = format!("{}\\{}", sys_root.trim_end_matches('\\'), &s[r"\systemroot\".len()..]);
+        let _ = rest;
+    } else if let Some(rest) = lower.strip_prefix(r"systemroot\") {
+        s = format!("{}\\{}", sys_root.trim_end_matches('\\'), &s[r"systemroot\".len()..]);
+        let _ = rest;
+    }
+    s.to_lowercase()
+}
+
+vstd::prelude::verus! {
+
+#[cfg(any(windows, test))]
+pub(crate) fn windivert_reset_action(
+    exists: bool,
+    state: u32,
+    has_binary_path: bool,
+    path_exists_on_disk: bool,
+    paths_match: bool,
+) -> (r: u8)
+    ensures
+        !exists ==> r == 0u8,
+        (exists && state != 3u32 && has_binary_path && path_exists_on_disk && paths_match) ==> r == 0u8,
+        (exists && state == 3u32) ==> r == 1u8,
+        (exists && state != 3u32 && (!has_binary_path || !path_exists_on_disk)) ==> r == 2u8,
+        (exists && state != 3u32 && has_binary_path && path_exists_on_disk && !paths_match) ==> r == 3u8,
+{
+    if !exists {
+        0
+    } else if state == 3 {
+        1
+    } else if !has_binary_path || !path_exists_on_disk {
+        2
+    } else if !paths_match {
+        3
+    } else {
+        0
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn is_windivert_retry_code(code: Option<i32>, retried: bool) -> (r: bool)
+    ensures
+        retried ==> !r,
+        !retried ==> (r <==> (code == Some(2i32) || code == Some(3i32) || code == Some(34i32) || code == Some(1072i32))),
+{
+    if retried {
+        false
+    } else {
+        matches!(code, Some(2i32) | Some(3i32) | Some(34i32) | Some(1072i32))
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn retry_winws2_start(code: Option<i32>, retried: bool) -> (r: bool)
+    ensures
+        r <==> (code == Some(34i32) && !retried),
+{
+    matches!(code, Some(34i32)) && !retried
+}
+
+} // verus!
+
+#[cfg(any(windows, test))]
+fn windivert_reset_reason(
+    exists: bool,
+    state: u32,
+    binary_path: Option<&str>,
+    expected_sys: &Path,
+    path_exists_on_disk: bool,
+) -> Option<&'static str> {
+    let (has_binary_path, paths_match) = match binary_path {
+        Some(bp) if !bp.trim().is_empty() => (
+            true,
+            normalize_windows_driver_path(bp)
+                == normalize_windows_driver_path(&expected_sys.to_string_lossy()),
+        ),
+        _ => (false, false),
+    };
+    // NOTE: Do NOT reset merely because START_TYPE == SERVICE_DISABLED;
+    // WinDivert 2.2 normally sets itself DISABLED after loading.
+    match windivert_reset_action(exists, state, has_binary_path, path_exists_on_disk, paths_match) {
+        1 => Some("stuck in STOP_PENDING"),
+        2 => Some("driver binary missing on disk"),
+        3 => Some("points to another WinDivert64.sys"),
+        _ => None,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn should_retry_winws_start(code: Option<i32>, detail: &str, retried: bool) -> bool {
+    if retried {
+        return false;
+    }
+    if is_windivert_retry_code(code, retried) {
+        return true;
+    }
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("cannot find the path") || lower.contains("marked for deletion")
+}
+
+#[cfg(any(windows, test))]
+fn windivert_error_hint(code: Option<i32>, detail: &str) -> Option<&'static str> {
+    let lower = detail.to_lowercase();
+    if matches!(code, Some(5 | 577 | 1275))
+        || lower.contains("access is denied")
+        || lower.contains("отказано в доступе")
+        || lower.contains("signature")
+        || lower.contains("blocked")
+        || lower.contains("577")
+        || lower.contains("1275")
+    {
+        return Some("Антивирус (Defender/Kaspersky/ESET/Dr.Web), «Целостность памяти» (HVCI) или античит (FACEIT AC / Vanguard / BattlEye) заблокировал драйвер WinDivert64.sys.");
+    }
+    if matches!(code, Some(2 | 3))
+        || lower.contains("cannot find the path")
+        || lower.contains("cannot find the file")
+        || lower.contains("не удается найти")
+    {
+        return Some("Застряла старая служба WinDivert или антивирус удалил WinDivert64.sys в карантин.");
+    }
+    if matches!(code, Some(1060 | 1062)) || lower.contains("bfe") {
+        return Some("Служба фильтрации Windows Base Filtering Engine (BFE) остановлена или отключена.");
+    }
+    None
+}
+
+#[cfg(windows)]
+fn query_windows_service_info(name: &str) -> Option<WindowsServiceInfo> {
+    use std::mem::MaybeUninit;
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
+        QueryServiceStatusEx, QUERY_SERVICE_CONFIGW, SC_HANDLE, SC_MANAGER_CONNECT,
+        SC_STATUS_PROCESS_INFO, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
+        SERVICE_STATUS_PROCESS,
+    };
+
+    struct Handle(SC_HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe { CloseServiceHandle(self.0) };
+        }
+    }
+
+    let manager = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
+    if manager.is_null() {
+        return None;
+    }
+    let manager = Handle(manager);
+    let wide_name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let svc = unsafe {
+        OpenServiceW(manager.0, wide_name.as_ptr(), SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG)
+    };
+    if svc.is_null() {
+        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if code == ERROR_SERVICE_DOES_NOT_EXIST as i32 {
+            return Some(WindowsServiceInfo {
+                exists: false,
+                state: 0,
+                binary_path: None,
+            });
+        }
+        return None;
+    }
+    let svc = Handle(svc);
+    let mut status = MaybeUninit::<SERVICE_STATUS_PROCESS>::uninit();
+    let mut needed = 0u32;
+    let ok = unsafe {
+        QueryServiceStatusEx(
+            svc.0,
+            SC_STATUS_PROCESS_INFO,
+            status.as_mut_ptr().cast(),
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut needed,
+        )
+    };
+    let state = if ok != 0 {
+        unsafe { status.assume_init() }.dwCurrentState
+    } else {
+        0
+    };
+
+    let mut cfg_needed = 0u32;
+    unsafe {
+        QueryServiceConfigW(svc.0, std::ptr::null_mut(), 0, &mut cfg_needed);
+    }
+    let binary_path = if cfg_needed > 0 && cfg_needed <= 64 * 1024 {
+        let mut buf = vec![0u8; cfg_needed as usize];
+        let ok_cfg = unsafe {
+            QueryServiceConfigW(
+                svc.0,
+                buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>(),
+                cfg_needed,
+                &mut cfg_needed,
+            )
+        };
+        if ok_cfg != 0 {
+            let cfg = unsafe { &*(buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()) };
+            if cfg.lpBinaryPathName.is_null() {
+                None
+            } else {
+                let mut len = 0usize;
+                unsafe {
+                    while *cfg.lpBinaryPathName.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(cfg.lpBinaryPathName, len);
+                    Some(String::from_utf16_lossy(slice))
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Some(WindowsServiceInfo {
+        exists: true,
+        state,
+        binary_path,
+    })
+}
+
+#[cfg(windows)]
+fn is_image_running_ci(target_exe: &str) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut found = false;
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap != INVALID_HANDLE_VALUE && !snap.is_null() {
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    if name.eq_ignore_ascii_case(target_exe) {
+                        found = true;
+                        break;
+                    }
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+    }
+    found
+}
+
+#[cfg(windows)]
+fn stop_and_delete_windows_service(name: &str) -> bool {
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, ControlService, DeleteService, OpenSCManagerW, OpenServiceW,
+        SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_STATUS,
+        SERVICE_STOP, SERVICE_STOPPED,
+    };
+    const DELETE_ACCESS: u32 = 0x0001_0000;
+
+    struct Handle(SC_HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe { CloseServiceHandle(self.0) };
+        }
+    }
+
+    let manager = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
+    if manager.is_null() {
+        return false;
+    }
+    let manager = Handle(manager);
+    let wide_name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let svc = unsafe {
+        OpenServiceW(
+            manager.0,
+            wide_name.as_ptr(),
+            SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE_ACCESS,
+        )
+    };
+    if svc.is_null() {
+        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return code == ERROR_SERVICE_DOES_NOT_EXIST as i32;
+    }
+    let svc = Handle(svc);
+
+    let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+    unsafe {
+        ControlService(svc.0, SERVICE_CONTROL_STOP, &mut status);
+    }
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        if let Some(info) = query_windows_service_info(name) {
+            if !info.exists || info.state == SERVICE_STOPPED {
+                break;
+            }
+        } else {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let deleted = unsafe { DeleteService(svc.0) } != 0;
+    drop(svc);
+    let del_start = std::time::Instant::now();
+    while del_start.elapsed() < Duration::from_millis(1500) {
+        match query_windows_service_info(name) {
+            Some(info) if !info.exists => return true,
+            Some(_) => std::thread::sleep(Duration::from_millis(100)),
+            None => break,
+        }
+    }
+    deleted
+}
+
+#[cfg(windows)]
+fn ensure_bfe_service_running() -> ZhubResult<()> {
+    use std::ptr::null;
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, StartServiceW, SC_HANDLE,
+        SC_MANAGER_CONNECT, SERVICE_RUNNING, SERVICE_START, SERVICE_STOPPED,
+    };
+
+    struct Handle(SC_HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe { CloseServiceHandle(self.0) };
+        }
+    }
+
+    let Some(info) = query_windows_service_info("BFE") else {
+        return Ok(());
+    };
+    if info.exists && info.state == SERVICE_RUNNING {
+        return Ok(());
+    }
+    if info.exists && info.state == SERVICE_STOPPED {
+        let manager = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
+        if !manager.is_null() {
+            let manager = Handle(manager);
+            let wide: Vec<u16> = "BFE".encode_utf16().chain([0]).collect();
+            let svc = unsafe { OpenServiceW(manager.0, wide.as_ptr(), SERVICE_START) };
+            if !svc.is_null() {
+                let svc = Handle(svc);
+                unsafe {
+                    StartServiceW(svc.0, 0, std::ptr::null());
+                }
+            }
+        }
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(2000) {
+            if query_windows_service_info("BFE")
+                .is_some_and(|s| s.exists && s.state == SERVICE_RUNNING)
+            {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Err(ZhubError::Platform(
+        "Служба Windows Base Filtering Engine (BFE) остановлена или отключена — драйвер WinDivert без неё не работает. Включите службу BFE в services.msc и повторите запуск.".to_string(),
+    ))
+}
+
+#[cfg(windows)]
+fn prepare_windivert_service(expected_sys: &Path) -> ZhubResult<()> {
+    ensure_bfe_service_running()?;
+    if is_image_running_ci("goodbyedpi.exe") {
+        return Ok(());
+    }
+    if let Some(wd14) = query_windows_service_info("WinDivert14") {
+        if wd14.exists {
+            tracing::warn!("Removing legacy WinDivert14 service before starting Zapret");
+            stop_and_delete_windows_service("WinDivert14");
+        }
+    }
+    if let Some(wd) = query_windows_service_info("WinDivert") {
+        let path_exists = wd
+            .binary_path
+            .as_deref()
+            .map(|bp| {
+                let norm = normalize_windows_driver_path(bp);
+                !norm.is_empty() && Path::new(&norm).is_file()
+            })
+            .unwrap_or(false);
+        if let Some(reason) = windivert_reset_reason(
+            wd.exists,
+            wd.state,
+            wd.binary_path.as_deref(),
+            expected_sys,
+            path_exists,
+        ) {
+            tracing::warn!("Resetting stale WinDivert service: {reason}");
+            stop_and_delete_windows_service("WinDivert");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn ensure_windows_tcp_timestamps_enabled() {
     use std::sync::atomic::{AtomicBool, Ordering};
     static TCP_TIMESTAMPS_ENSURED: AtomicBool = AtomicBool::new(false);
@@ -2244,16 +3146,28 @@ fn ensure_windows_tcp_timestamps_enabled() {
     let netsh = std::env::var_os("SystemRoot")
         .map(|root| PathBuf::from(root).join("System32").join("netsh.exe"))
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\netsh.exe"));
-    let ok = Command::new(netsh)
+    match Command::new(netsh)
         .args(["interface", "tcp", "set", "global", "timestamps=enabled"])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .is_ok_and(|s| s.success());
-    if ok {
-        TCP_TIMESTAMPS_ENSURED.store(true, Ordering::Relaxed);
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            TCP_TIMESTAMPS_ENSURED.store(true, Ordering::Relaxed);
+        }
+        Ok(out) => {
+            let err_text = decode_windows_oem(&out.stderr);
+            tracing::warn!(
+                "Failed to enable TCP timestamps via netsh ({}): {}",
+                out.status,
+                err_text.trim()
+            );
+        }
+        Err(e) => {
+            tracing::warn!("Failed to run netsh to enable TCP timestamps: {e}");
+        }
     }
 }
 
@@ -2282,6 +3196,7 @@ pub(crate) fn start_zapret_scoped(
                 "Administrator privileges required for WinDivert/winws.exe".to_string(),
             ));
         }
+        ensure_no_foreign_zapret(None)?;
 
         // Strictly resolve winws.exe inside paths.zapret_dir (never accept caller-supplied binary path)
         let primary = paths.zapret_dir.join("winws.exe");
@@ -2328,84 +3243,101 @@ pub(crate) fn start_zapret_scoped(
         };
 
         paths.ensure_dirs()?;
+        prepare_windivert_service(&winws_dir.join("WinDivert64.sys"))?;
         let args = scoped_winws_args(paths, &winws_path, args, scope)?;
         if args_use_tcp_timestamps(&args) {
             ensure_windows_tcp_timestamps_enabled();
         }
         let log_path = paths.data_dir.join("winws.log");
-        let log = File::create(&log_path).ok();
-        let stderr_cfg = log.as_ref().and_then(|f| f.try_clone().ok())
-            .map(Stdio::from).unwrap_or_else(Stdio::null);
-        let logging = log.is_some();
-        let stdout_cfg = log.map(Stdio::from).unwrap_or_else(Stdio::null);
 
-        let job_handle = create_kill_on_close_job()?;
+        let mut retried = false;
+        'launch: loop {
+            let log = File::create(&log_path).ok();
+            let stderr_cfg = log
+                .as_ref()
+                .and_then(|f| f.try_clone().ok())
+                .map(Stdio::from)
+                .unwrap_or_else(Stdio::null);
+            let logging = log.is_some();
+            let stdout_cfg = log.map(Stdio::from).unwrap_or_else(Stdio::null);
 
-        let mut cmd = Command::new(&winws_path);
-        cmd.args(&args)
-            .current_dir(winws_dir)
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(stdout_cfg)
-            .stderr(stderr_cfg)
-            .creation_flags(CREATE_NO_WINDOW);
+            let job_handle = create_kill_on_close_job()?;
 
-        for key in ["SYSTEMROOT", "WINDIR", "PATH"] {
-            if let Some(val) = std::env::var_os(key) {
-                cmd.env(key, val);
-            }
-        }
+            let mut cmd = Command::new(&winws_path);
+            cmd.args(&args)
+                .current_dir(winws_dir)
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(stdout_cfg)
+                .stderr(stderr_cfg)
+                .creation_flags(CREATE_NO_WINDOW);
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                unsafe {
-                    windows_sys::Win32::Foundation::CloseHandle(job_handle as HANDLE);
+            for key in ["SYSTEMROOT", "WINDIR", "PATH"] {
+                if let Some(val) = std::env::var_os(key) {
+                    cmd.env(key, val);
                 }
-                return Err(ZhubError::Platform(format!(
-                    "Failed to launch winws.exe: {e}"
-                )));
             }
-        };
 
-        unsafe {
-            let assigned = AssignProcessToJobObject(
-                job_handle as HANDLE,
-                child.as_raw_handle() as HANDLE,
-            );
-            if assigned == 0 {
-                let _ = child.kill();
-                let _ = child.wait();
-                windows_sys::Win32::Foundation::CloseHandle(job_handle as HANDLE);
-                return Err(ZhubError::Platform(
-                    "AssignProcessToJobObject failed for winws.exe".to_string(),
-                ));
-            }
-        }
-
-        // Brief readiness check (250ms) so immediate startup failures surface clearly
-        for _ in 0..5 {
-            if let Ok(Some(status)) = child.try_wait() {
-                unsafe {
-                    windows_sys::Win32::Foundation::CloseHandle(job_handle as HANDLE);
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    unsafe {
+                        windows_sys::Win32::Foundation::CloseHandle(job_handle as HANDLE);
+                    }
+                    return Err(ZhubError::Platform(format!(
+                        "Failed to launch winws.exe: {e}"
+                    )));
                 }
-                drop(cmd);
-                let detail = if logging {
-                    winws_failure_detail(&log_path)
-                } else {
-                    "не удалось создать winws.log".to_owned()
-                };
-                return Err(ZhubError::Platform(format!(
-                    "winws.exe exited immediately with status {status}: {detail}"
-                )));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+            };
 
-        Ok(Some(WinwsProcessGuard {
-            child: Some(child),
-            job_handle,
-        }))
+            unsafe {
+                let assigned = AssignProcessToJobObject(
+                    job_handle as HANDLE,
+                    child.as_raw_handle() as HANDLE,
+                );
+                if assigned == 0 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    windows_sys::Win32::Foundation::CloseHandle(job_handle as HANDLE);
+                    return Err(ZhubError::Platform(
+                        "AssignProcessToJobObject failed for winws.exe".to_string(),
+                    ));
+                }
+            }
+
+            // Readiness check (600ms) so AV/driver-load crashes surface clearly
+            for _ in 0..12 {
+                if let Ok(Some(status)) = child.try_wait() {
+                    unsafe {
+                        windows_sys::Win32::Foundation::CloseHandle(job_handle as HANDLE);
+                    }
+                    drop(cmd);
+                    let detail = if logging {
+                        winws_failure_detail(&log_path)
+                    } else {
+                        "не удалось создать winws.log".to_owned()
+                    };
+                    if should_retry_winws_start(status.code(), &detail, retried) {
+                        retried = true;
+                        stop_and_delete_windows_service("WinDivert");
+                        std::thread::sleep(Duration::from_millis(750));
+                        continue 'launch;
+                    }
+                    let hint = windivert_error_hint(status.code(), &detail)
+                        .map(|h| format!(" ({h})"))
+                        .unwrap_or_default();
+                    return Err(ZhubError::Platform(format!(
+                        "winws.exe exited immediately with status {status}: {detail}{hint}"
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+
+            return Ok(Some(WinwsProcessGuard {
+                child: Some(child),
+                job_handle,
+            }));
+        }
     }
 
     #[cfg(not(windows))]
@@ -2434,11 +3366,17 @@ pub(crate) fn start_zapret_scoped(
                 ))
             })?;
 
+        // Never move to another queue to coexist with a foreign Zapret:
+        // that would run two copies at once. No nfqws/nfqws2/tpws process
+        // may already be running and the configured queue must be free.
+        ensure_no_foreign_zapret(None)?;
+        let qnum = crate::linux_fw::DEFAULT_NFQUEUE_NUM;
+        crate::linux_fw::ensure_nfqueue_free(qnum)?;
         let args = crate::zapret_config::compile_nfqws_args(
             cfg,
             &paths.lists_dir,
             &paths.fake_dir,
-            crate::linux_fw::DEFAULT_NFQUEUE_NUM,
+            qnum,
             crate::linux_fw::DEFAULT_DESYNC_FWMARK,
         )?;
 
@@ -2492,13 +3430,7 @@ pub(crate) fn start_zapret_scoped(
         let fw_guard = crate::linux_fw::LinuxFirewallGuard::install(&fw_spec)?;
 
         let log_path = paths.data_dir.join("nfqws.log");
-        let (stdout_cfg, stderr_cfg) = match File::create(&log_path) {
-            Ok(f) => match f.try_clone() {
-                Ok(f2) => (Stdio::from(f), Stdio::from(f2)),
-                Err(_) => (Stdio::from(f), Stdio::null()),
-            },
-            Err(_) => (Stdio::null(), Stdio::null()),
-        };
+        let (stdout_cfg, stderr_cfg, fresh_log) = open_child_log(&log_path);
 
         let mut cmd = Command::new(&nfqws_path);
         cmd.args(&args)
@@ -2516,7 +3448,7 @@ pub(crate) fn start_zapret_scoped(
 
         for _ in 0..5 {
             if let Ok(Some(status)) = child.try_wait() {
-                let tail = read_log_tail(&log_path);
+                let tail = fresh_log.map(read_log_tail).unwrap_or_default();
                 return Err(ZhubError::Platform(if tail.is_empty() {
                     format!("nfqws exited immediately with status {status}")
                 } else {
@@ -2526,9 +3458,29 @@ pub(crate) fn start_zapret_scoped(
             std::thread::sleep(Duration::from_millis(50));
         }
 
+        if let Err(err) = ensure_no_foreign_zapret(Some(child.id()))
+            .and_then(|_| crate::linux_fw::ensure_nfqueue_owned_by(qnum, child.id()))
+        {
+            terminate_child_gracefully(&mut child, Duration::from_millis(500));
+            drop(fw_guard);
+            return Err(err);
+        }
+
+        #[cfg(target_os = "linux")]
+        let child = SharedWinwsChild::new(child);
+        #[cfg(target_os = "linux")]
+        let (monitor_stop, monitor_thread) = {
+            let (stop, thread) = start_foreign_zapret_monitor(child.clone());
+            (Some(stop), Some(thread))
+        };
+
         Ok(Some(WinwsProcessGuard {
             child: Some(child),
             fw_guard: Some(fw_guard),
+            #[cfg(target_os = "linux")]
+            monitor_stop,
+            #[cfg(target_os = "linux")]
+            monitor_thread,
         }))
     }
 }
@@ -2548,10 +3500,7 @@ pub fn start_zapret2_process_with_settings(
     start_zapret2_scoped(paths, raw_preset, game_settings, None)
 }
 
-#[cfg(any(windows, test))]
-fn retry_winws2_start(code: Option<i32>, retried: bool) -> bool {
-    code == Some(34) && !retried
-}
+// retry_winws2_start is defined in the verus! block above.
 
 pub(crate) fn start_zapret2_scoped(
     paths: &AppPaths,
@@ -2585,6 +3534,7 @@ pub(crate) fn start_zapret2_scoped(
                 "Administrator privileges required for WinDivert/winws2.exe".to_string(),
             ));
         }
+        ensure_no_foreign_zapret(None)?;
 
         // Strictly resolve winws2.exe inside paths.zapret2_dir
         let primary = paths.zapret2_dir.join("winws2.exe");
@@ -2626,34 +3576,12 @@ pub(crate) fn start_zapret2_scoped(
             )));
         }
 
+        prepare_windivert_service(&winws2_dir.join("WinDivert64.sys"))?;
         let args = scoped_winws_args(paths, &winws2_path, args, scope)?;
         if args_use_tcp_timestamps(&args) {
             ensure_windows_tcp_timestamps_enabled();
         }
         let log_path = paths.data_dir.join("winws2.log");
-        let (stdout_cfg, stderr_cfg) = match File::create(&log_path) {
-            Ok(f) => match f.try_clone() {
-                Ok(f2) => (Stdio::from(f), Stdio::from(f2)),
-                Err(_) => (Stdio::from(f), Stdio::null()),
-            },
-            Err(_) => (Stdio::null(), Stdio::null()),
-        };
-
-        let mut cmd = Command::new(&winws2_path);
-        cmd.args(&args)
-            .current_dir(&paths.fake_dir)
-            .env_clear()
-            .env("EXEDIR", &paths.fake_dir)
-            .stdin(Stdio::null())
-            .stdout(stdout_cfg)
-            .stderr(stderr_cfg)
-            .creation_flags(CREATE_NO_WINDOW);
-
-        for key in ["SYSTEMROOT", "WINDIR", "PATH"] {
-            if let Some(val) = std::env::var_os(key) {
-                cmd.env(key, val);
-            }
-        }
 
         let mut guard = WinwsProcessGuard {
             child: None,
@@ -2661,6 +3589,23 @@ pub(crate) fn start_zapret2_scoped(
         };
         let mut retried = false;
         'launch: loop {
+            let (stdout_cfg, stderr_cfg, fresh_log) = open_child_log(&log_path);
+            let mut cmd = Command::new(&winws2_path);
+            cmd.args(&args)
+                .current_dir(&paths.fake_dir)
+                .env_clear()
+                .env("EXEDIR", &paths.fake_dir)
+                .stdin(Stdio::null())
+                .stdout(stdout_cfg)
+                .stderr(stderr_cfg)
+                .creation_flags(CREATE_NO_WINDOW);
+
+            for key in ["SYSTEMROOT", "WINDIR", "PATH"] {
+                if let Some(val) = std::env::var_os(key) {
+                    cmd.env(key, val);
+                }
+            }
+
             let child = cmd.spawn().map_err(|e| {
                 ZhubError::Platform(format!("Failed to launch winws2.exe: {e}"))
             })?;
@@ -2672,21 +3617,29 @@ pub(crate) fn start_zapret2_scoped(
                 ));
             }
 
-            for _ in 0..5 {
+            for _ in 0..12 {
                 if let Some(status) = child.try_wait()? {
-                    if retry_winws2_start(status.code(), retried) {
+                    let detail = fresh_log.map(read_log_tail).unwrap_or_default();
+                    if should_retry_winws_start(status.code(), &detail, retried)
+                        || retry_winws2_start(status.code(), retried)
+                    {
                         retried = true;
+                        stop_and_delete_windows_service("WinDivert");
                         std::thread::sleep(Duration::from_millis(750));
                         continue 'launch;
                     }
-                    let detail = read_log_tail(&log_path);
-                    let detail = if detail.is_empty() {
+                    let hint = windivert_error_hint(status.code(), &detail)
+                        .map(|h| format!(" ({h})"))
+                        .unwrap_or_default();
+                    let detail = if fresh_log.is_none() {
+                        "log unavailable for this launch".to_owned()
+                    } else if detail.is_empty() {
                         format!("see {}", log_path.display())
                     } else {
                         detail.chars().take(300).collect()
                     };
                     return Err(ZhubError::Platform(format!(
-                        "winws2.exe exited immediately with status {status}: {detail}"
+                        "winws2.exe exited immediately with status {status}: {detail}{hint}"
                     )));
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -2743,13 +3696,14 @@ pub(crate) fn start_zapret2_scoped(
             })
             .last();
 
+        ensure_no_foreign_zapret(None)?;
         let effective_qnum = parsed_qnum.unwrap_or(crate::linux_fw::DEFAULT_NFQUEUE_NUM);
+        crate::linux_fw::ensure_nfqueue_free(effective_qnum)?;
+        let qnum = effective_qnum;
         let effective_fwmark = parsed_fwmark.unwrap_or(crate::linux_fw::DEFAULT_DESYNC_FWMARK);
 
         let mut args = Vec::with_capacity(plan.args.len() + 2);
-        if parsed_qnum.is_none() {
-            args.push(format!("--qnum={effective_qnum}"));
-        }
+        args.push(format!("--qnum={effective_qnum}"));
         if parsed_fwmark.is_none() {
             args.push(format!("--fwmark=0x{effective_fwmark:x}"));
         }
@@ -2757,7 +3711,7 @@ pub(crate) fn start_zapret2_scoped(
             plan.args
                 .iter()
                 .filter(|a| {
-                    !(a.starts_with("--qnum=") && parsed_qnum.is_none())
+                    !a.starts_with("--qnum=")
                         && !(a.starts_with("--fwmark=") && parsed_fwmark.is_none())
                 })
                 .cloned(),
@@ -2819,13 +3773,7 @@ pub(crate) fn start_zapret2_scoped(
         let fw_guard = crate::linux_fw::LinuxFirewallGuard::install(&fw_spec)?;
 
         let log_path = paths.data_dir.join("nfqws2.log");
-        let (stdout_cfg, stderr_cfg) = match File::create(&log_path) {
-            Ok(f) => match f.try_clone() {
-                Ok(f2) => (Stdio::from(f), Stdio::from(f2)),
-                Err(_) => (Stdio::from(f), Stdio::null()),
-            },
-            Err(_) => (Stdio::null(), Stdio::null()),
-        };
+        let (stdout_cfg, stderr_cfg, fresh_log) = open_child_log(&log_path);
 
         let mut cmd = Command::new(&nfqws2_path);
         cmd.args(&args)
@@ -2844,7 +3792,7 @@ pub(crate) fn start_zapret2_scoped(
 
         for _ in 0..5 {
             if let Ok(Some(status)) = child.try_wait() {
-                let tail = read_log_tail(&log_path);
+                let tail = fresh_log.map(read_log_tail).unwrap_or_default();
                 return Err(ZhubError::Platform(if tail.is_empty() {
                     format!("nfqws2 exited immediately with status {status}")
                 } else {
@@ -2854,9 +3802,29 @@ pub(crate) fn start_zapret2_scoped(
             std::thread::sleep(Duration::from_millis(50));
         }
 
+        if let Err(err) = ensure_no_foreign_zapret(Some(child.id()))
+            .and_then(|_| crate::linux_fw::ensure_nfqueue_owned_by(qnum, child.id()))
+        {
+            terminate_child_gracefully(&mut child, Duration::from_millis(500));
+            drop(fw_guard);
+            return Err(err);
+        }
+
+        #[cfg(target_os = "linux")]
+        let child = SharedWinwsChild::new(child);
+        #[cfg(target_os = "linux")]
+        let (monitor_stop, monitor_thread) = {
+            let (stop, thread) = start_foreign_zapret_monitor(child.clone());
+            (Some(stop), Some(thread))
+        };
+
         Ok(Some(WinwsProcessGuard {
             child: Some(child),
             fw_guard: Some(fw_guard),
+            #[cfg(target_os = "linux")]
+            monitor_stop,
+            #[cfg(target_os = "linux")]
+            monitor_thread,
         }))
     }
 }
@@ -2896,19 +3864,33 @@ fn strip_ansi_escapes(text: &str) -> String {
     out
 }
 
+/// Return a diagnostic path only when this launch successfully truncated the file.
+fn open_child_log(path: &Path) -> (Stdio, Stdio, Option<&Path>) {
+    match File::create(path) {
+        Ok(file) => {
+            let stderr = file.try_clone().map(Stdio::from).unwrap_or_else(|_| Stdio::null());
+            (Stdio::from(file), stderr, Some(path))
+        }
+        Err(_) => (Stdio::null(), Stdio::null(), None),
+    }
+}
+
+/// Only diagnostic suffixes are needed; a noisy child can produce an arbitrarily large log.
+fn read_bounded_log_tail(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL_BYTES: u64 = 8192;
+    let mut file = File::open(path)?;
+    let offset = file.metadata()?.len().saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 // Keep the latest failed start even when a scan immediately starts another preset.
 #[cfg(any(windows, test))]
 fn winws_failure_detail(path: &Path) -> String {
-    use std::io::{Read, Seek, SeekFrom};
-    let read_tail = || -> std::io::Result<Vec<u8>> {
-        let mut file = File::open(path)?;
-        let offset = file.metadata()?.len().saturating_sub(8192);
-        file.seek(SeekFrom::Start(offset))?;
-        let mut bytes = Vec::new();
-        file.take(8192).read_to_end(&mut bytes)?;
-        Ok(bytes)
-    };
-    let Ok(bytes) = read_tail() else {
+    let Ok(bytes) = read_bounded_log_tail(path) else {
         return "не удалось прочитать winws.log".to_owned();
     };
     let text = strip_ansi_escapes(&String::from_utf8_lossy(&bytes));
@@ -2933,10 +3915,10 @@ fn winws_failure_detail(path: &Path) -> String {
 
 #[cfg_attr(all(windows, test), allow(dead_code))]
 fn read_log_tail(log_path: &Path) -> String {
-    fs::read_to_string(log_path)
+    read_bounded_log_tail(log_path)
         .ok()
-        .map(|s| {
-            strip_ansi_escapes(&s)
+        .map(|bytes| {
+            strip_ansi_escapes(&String::from_utf8_lossy(&bytes))
                 .lines()
                 .rev()
                 .take(4)
@@ -2999,6 +3981,25 @@ fn find_ip_binary() -> PathBuf {
     find_in_path("ip").unwrap_or_else(|| PathBuf::from("ip"))
 }
 
+fn run_native_awg_start(command: &mut Command, phase: &'static str) -> ZhubResult<()> {
+    // Native clients may echo the offending config value, including private
+    // credentials. Do not collect or propagate their output to the UI/log.
+    let status = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|error| {
+            let code = error.raw_os_error().map(|n| format!("OS error {n}"))
+                .unwrap_or_else(|| format!("{:?}", error.kind()));
+            ZhubError::Platform(format!("{phase}: unable to start client ({code})"))
+        })?;
+    if !status.success() {
+        return Err(ZhubError::Platform(format!("{phase} failed ({status})")));
+    }
+    Ok(())
+}
+
 pub fn start_vpn_process(
     paths: &AppPaths,
     profile_kind: &str,
@@ -3045,20 +4046,10 @@ pub fn start_vpn_process(
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
-                let output = Command::new(&bin)
-                    .args(["/installtunnelservice", &cfg_path.to_string_lossy()])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|e| ZhubError::Platform(format!("failed to start AmneziaWG: {e}")))?;
-                if !output.status.success() {
-                    let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                    return Err(ZhubError::Platform(if err_msg.is_empty() {
-                        format!("AmneziaWG tunnel service failed ({})", output.status)
-                    } else {
-                        format!("AmneziaWG tunnel failed: {err_msg}")
-                    }));
-                }
+                let mut install = Command::new(&bin);
+                install.args(["/installtunnelservice", &cfg_path.to_string_lossy()])
+                    .creation_flags(CREATE_NO_WINDOW);
+                run_native_awg_start(&mut install, "AmneziaWG tunnel service install")?;
                 let guard = VpnProcessGuard {
                     child: None,
                     job_handle: 0,
@@ -3075,6 +4066,14 @@ pub fn start_vpn_process(
                 if !status.success() {
                     return Err(ZhubError::Platform(format!("AmneziaWG manual start: {status}")));
                 }
+                // Do not publish Connected until the native service is confirmed running.
+                // Keep the guard alive here so startup failure cleans up only our tunnel.
+                awg_service_status::wait_for_start(
+                    100,
+                    || awg_service_status::query("zhub-awg"),
+                    || std::thread::sleep(Duration::from_millis(300)),
+                )
+                .map_err(|status| ZhubError::Platform(status.startup_failure()))?;
                 return Ok(Some(guard));
             }
             #[cfg(not(windows))]
@@ -3104,20 +4103,9 @@ pub fn start_vpn_process(
                     .stderr(Stdio::null())
                     .status();
 
-                let output = Command::new(&bin)
-                    .args(["up", &cfg_str])
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|e| ZhubError::Platform(format!("failed to start awg-quick: {e}")))?;
-                if !output.status.success() {
-                    let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                    if err_msg.to_ascii_lowercase().contains("resolvconf") {
-                        return Err(ZhubError::Platform(format!(
-                            "awg-quick up failed (missing resolvconf — install `pacman -S openresolv` or `systemd-resolvconf`): {err_msg}"
-                        )));
-                    }
-                    return Err(ZhubError::Platform(format!("awg-quick up failed: {err_msg}")));
-                }
+                let mut up = Command::new(&bin);
+                up.args(["up", &cfg_str]);
+                run_native_awg_start(&mut up, "AmneziaWG awg-quick up")?;
                 return Ok(Some(VpnProcessGuard {
                     child: None,
                     awg_binary: Some(bin),
@@ -3185,23 +4173,14 @@ pub fn start_vpn_process(
         };
 
         let _ = fs::create_dir_all(&paths.data_dir);
-        let stdout_log = File::create(&log_path).ok();
-        let stderr_log = stdout_log.as_ref().and_then(|f| f.try_clone().ok());
+        let (stdout_cfg, stderr_cfg, fresh_log) = open_child_log(&log_path);
 
         let mut cmd = Command::new(&bin_path);
         cmd.args(&args)
             .current_dir(&paths.data_dir)
-            .stdin(Stdio::null());
-        if let Some(f) = stdout_log {
-            cmd.stdout(Stdio::from(f));
-        } else {
-            cmd.stdout(Stdio::null());
-        }
-        if let Some(f) = stderr_log {
-            cmd.stderr(Stdio::from(f));
-        } else {
-            cmd.stderr(Stdio::null());
-        }
+            .stdin(Stdio::null())
+            .stdout(stdout_cfg)
+            .stderr(stderr_cfg);
 
         #[cfg(windows)]
         {
@@ -3220,7 +4199,7 @@ pub fn start_vpn_process(
             }
             std::thread::sleep(Duration::from_millis(600));
             if let Ok(Some(status)) = child.try_wait() {
-                let tail = read_log_tail(&log_path);
+                let tail = fresh_log.map(read_log_tail).unwrap_or_default();
                 let _ = VpnProcessGuard {
                     child: Some(child),
                     job_handle: job,
@@ -3251,7 +4230,7 @@ pub fn start_vpn_process(
             })?;
             std::thread::sleep(Duration::from_millis(600));
             if let Ok(Some(status)) = child.try_wait() {
-                let tail = read_log_tail(&log_path);
+                let tail = fresh_log.map(read_log_tail).unwrap_or_default();
                 return Err(ZhubError::Platform(if tail.is_empty() {
                     format!("{label} exited immediately with status {status}")
                 } else {
@@ -4478,6 +5457,7 @@ pub async fn diagnose_installation_for_engine(paths: &AppPaths, engine: &str) ->
         } else {
             "error".to_string()
         },
+        targets: Vec::new(),
     });
 
     items.push(DiagnosticItem {
@@ -4504,6 +5484,7 @@ pub async fn diagnose_installation_for_engine(paths: &AppPaths, engine: &str) ->
         } else {
             "error".to_string()
         },
+        targets: Vec::new(),
     });
 
     items.push(DiagnosticItem {
@@ -4520,6 +5501,7 @@ pub async fn diagnose_installation_for_engine(paths: &AppPaths, engine: &str) ->
         } else {
             "warn".to_string()
         },
+        targets: Vec::new(),
     });
 
     items.push(DiagnosticItem {
@@ -4536,6 +5518,7 @@ pub async fn diagnose_installation_for_engine(paths: &AppPaths, engine: &str) ->
         } else {
             "info".to_string()
         },
+        targets: Vec::new(),
     });
 
     items.push(DiagnosticItem {
@@ -4552,6 +5535,7 @@ pub async fn diagnose_installation_for_engine(paths: &AppPaths, engine: &str) ->
         } else {
             "info".to_string()
         },
+        targets: Vec::new(),
     });
 
     items.push(DiagnosticItem {
@@ -4568,6 +5552,7 @@ pub async fn diagnose_installation_for_engine(paths: &AppPaths, engine: &str) ->
         } else {
             "info".to_string()
         },
+        targets: Vec::new(),
     });
 
     items.push(DiagnosticItem {
@@ -4584,6 +5569,7 @@ pub async fn diagnose_installation_for_engine(paths: &AppPaths, engine: &str) ->
         } else {
             "warn".to_string()
         },
+        targets: Vec::new(),
     });
 
     items.push(DiagnosticItem {
@@ -4600,7 +5586,71 @@ pub async fn diagnose_installation_for_engine(paths: &AppPaths, engine: &str) ->
         } else {
             "info".to_string()
         },
+        targets: Vec::new(),
     });
+
+    #[cfg(windows)]
+    {
+        if let Some(bfe) = query_windows_service_info("BFE") {
+            let bfe_ok = bfe.exists && bfe.state == 4;
+            items.push(DiagnosticItem {
+                id: "bfe_service".to_string(),
+                label: "Windows Base Filtering Engine (BFE)".to_string(),
+                ok: bfe_ok,
+                detail: if bfe_ok {
+                    "BFE service is running".to_string()
+                } else {
+                    "BFE service is stopped or disabled — WinDivert cannot filter packets".to_string()
+                },
+                severity: if bfe_ok { "ok".to_string() } else { "error".to_string() },
+                targets: Vec::new(),
+            });
+        }
+        let wd14_exists = query_windows_service_info("WinDivert14").is_some_and(|s| s.exists);
+        let wd = query_windows_service_info("WinDivert");
+        let expected_sys = if engine == "zapret1" {
+            paths.zapret_dir.join("WinDivert64.sys")
+        } else {
+            paths.zapret2_dir.join("WinDivert64.sys")
+        };
+        let (wd_ok, wd_detail) = if wd14_exists {
+            (false, "Legacy WinDivert14 service exists (will be cleaned automatically before start)".to_string())
+        } else if let Some(info) = wd {
+            if !info.exists {
+                (true, "WinDivert service not registered yet (created on demand)".to_string())
+            } else {
+                let path_exists = info
+                    .binary_path
+                    .as_deref()
+                    .map(|bp| {
+                        let norm = normalize_windows_driver_path(bp);
+                        !norm.is_empty() && Path::new(&norm).is_file()
+                    })
+                    .unwrap_or(false);
+                if let Some(reason) = windivert_reset_reason(
+                    info.exists,
+                    info.state,
+                    info.binary_path.as_deref(),
+                    &expected_sys,
+                    path_exists,
+                ) {
+                    (false, format!("WinDivert service needs reset: {reason}"))
+                } else {
+                    (true, "WinDivert service path looks healthy".to_string())
+                }
+            }
+        } else {
+            (true, "Unable to query WinDivert service status".to_string())
+        };
+        items.push(DiagnosticItem {
+            id: "windivert_service".to_string(),
+            label: "WinDivert driver service".to_string(),
+            ok: wd_ok,
+            detail: wd_detail,
+            severity: if wd_ok { "ok".to_string() } else { "warn".to_string() },
+            targets: Vec::new(),
+        });
+    }
 
     let ok = install.installed && install.windivert_found;
     DiagnosticReport { ok, items }
@@ -4801,6 +5851,7 @@ pub async fn diagnose_network() -> NetworkReport {
         } else {
             "ok".to_string()
         },
+        targets: Vec::new(),
     });
 
     items.push(DiagnosticItem {
@@ -4817,6 +5868,7 @@ pub async fn diagnose_network() -> NetworkReport {
         } else {
             "ok".to_string()
         },
+        targets: Vec::new(),
     });
 
     items.push(DiagnosticItem {
@@ -4829,6 +5881,7 @@ pub async fn diagnose_network() -> NetworkReport {
             "IPv6 route unavailable (IPv4 only)".to_string()
         },
         severity: "info".to_string(),
+        targets: Vec::new(),
     });
 
     items.push(DiagnosticItem {
@@ -4847,6 +5900,7 @@ pub async fn diagnose_network() -> NetworkReport {
         } else {
             "warn".to_string()
         },
+        targets: Vec::new(),
     });
 
     let ok = !local_ip.is_empty() && !dns_servers.is_empty() && control_ok;
@@ -4880,8 +5934,128 @@ pub fn trim_working_set() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn registry_icon_preserves_quoted_paths_with_commas_and_unicode() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("Apps, vendor \u{0394}");
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("openvpn.exe");
+        std::fs::write(&exe, b"fixture only, never executed").unwrap();
+        let icon = bin.join("vpn,ui.exe");
+        for raw in [format!(r#""{}", -7"#, icon.display()), format!("{}", icon.display())] {
+            let actual = super::registered_icon_path(&raw).and_then(std::path::Path::parent)
+                .and_then(|dir| super::component_in(dir, "openvpn.exe"));
+            assert_eq!(actual.as_ref(), Some(&exe));
+        }
+        assert!(super::registered_icon_path("relative.exe,0").is_none());
+        assert!(super::registered_icon_path(r#""C:\broken quote.exe,1"#).is_none());
+    }
+
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn native_awg_start_never_discloses_child_output() {
+        const CHILD: &str = "ZHUB_TEST_AWG_FAKE_EXIT_17";
+        const MARKER: &str = "synthetic-private-fixture-canary";
+        if std::env::var_os(CHILD).is_some() {
+            println!("stdout first line\n{MARKER}");
+            eprintln!("diagnostic line\n{MARKER}\nsecond line");
+            std::process::exit(17);
+        }
+        let mut fixture = Command::new(std::env::current_exe().unwrap());
+        fixture.args(["--exact", "platform::tests::native_awg_start_never_discloses_child_output", "--nocapture"])
+            .env(CHILD, "1");
+        #[cfg(windows)]
+        fixture.creation_flags(CREATE_NO_WINDOW);
+        let err = run_native_awg_start(&mut fixture, "AmneziaWG test startup").unwrap_err().to_string();
+        assert!(err.contains("AmneziaWG test startup") && err.contains("17"));
+        assert!(!err.contains(MARKER) && !err.contains("diagnostic line") && !err.contains("stdout first line"));
+    }
+
+    #[test]
+    fn monitor_cannot_notify_after_guard_reaped_or_released_child() {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--list", "--exact", "no_matching_test"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut guard = SharedWinwsChild::new(child);
+        let monitor = guard.clone();
+        let stop = AtomicBool::new(false);
+        assert!(guard.id() > 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while guard.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "test child did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut sent = false;
+        assert!(!monitor.notify_if_owned(&stop, |_| sent = true));
+        drop(guard.take());
+        assert!(!monitor.notify_if_owned(&stop, |_| sent = true));
+        assert!(!sent);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_awg_drop_does_not_wait_for_singbox_interface() {
+        let dir = TempDir::new().unwrap();
+        let calls = || TUN_RELEASE_WAIT_CALLS.with(|n| n.get());
+        let before = calls();
+        // Nonexistent fixture executable: there is no real service or child.
+        drop(VpnProcessGuard {
+            child: None, job_handle: 0,
+            awg_binary: Some(dir.path().join("no-service-fixture.exe")),
+            awg_tunnel: Some("zhub-awg".into()),
+        });
+        assert_eq!(calls(), before, "the native service never owned sing-box's zh-tun");
+        drop(VpnProcessGuard {
+            child: None, job_handle: 0, awg_binary: None, awg_tunnel: None,
+        });
+        assert_eq!(calls(), before + 1, "preserve the existing process-backed cleanup");
+    }
+
+    #[test]
+    fn stopping_live_child_signals_only_its_pid() {
+        const CHILD: &str = "ZHUB_TEST_WAIT_FOR_STDIN_EOF";
+        if std::env::var_os(CHILD).is_some() {
+            std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).unwrap();
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::tests::stopping_live_child_signals_only_its_pid"])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().unwrap();
+        let mut signalled = None;
+        let sent = signal_owned_child(&mut child, |pid| signalled = Some(pid));
+        drop(child.stdin.take()); // Release the child without sending any OS signal.
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        assert!(sent);
+        assert_eq!(signalled, Some(child.id()));
+    }
+
+    #[test]
+    fn stopping_reaped_child_does_not_signal_its_old_pid() {
+        // A short-lived copy of the test harness terminates naturally; no real signal is sent.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--list", "--exact", "__zhub_no_such_test__"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().unwrap();
+        child.wait().unwrap();
+        let mut signalled = None;
+        assert!(!signal_owned_child(&mut child, |pid| signalled = Some(pid)));
+        assert!(signalled.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stopping_zapret_does_not_wait_on_vpn_tun() {
+        let calls_before = TUN_RELEASE_WAIT_CALLS.with(|calls| calls.get());
+        drop(WinwsProcessGuard { child: None, job_handle: 0 });
+        assert_eq!(TUN_RELEASE_WAIT_CALLS.with(|calls| calls.get()), calls_before);
+    }
 
     #[cfg(windows)]
     #[test]
@@ -4953,6 +6127,22 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_bytes_failed_replace_preserves_previous_version() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("settings.json");
+        let staged = dir.path().join("settings.tmp");
+        fs::write(&target, b"saved settings").unwrap();
+        fs::write(&staged, b"new settings").unwrap();
+        // Another reader (e.g. antivirus) permits reading but not renaming the staged file.
+        let _reader = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&staged).unwrap();
+        assert!(replace_staged_file(&staged, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"saved settings");
+    }
+
     #[test]
     fn atomic_write_bytes_creates_and_replaces_file() {
         let dir = TempDir::new().unwrap();
@@ -4991,6 +6181,34 @@ mod tests {
             assert!(args.contains(&"--filter-tcp=443".to_string()));
             assert!(Command::new(bin).arg("--dry-run").args(&args).status().unwrap().success());
         }
+    }
+
+    #[test]
+    fn foreign_zapret_detection_blocks_external_and_ignores_own_or_zombie_processes() {
+        let processes = foreign_zapret_processes_from_entries(
+            [
+                (1083, "nfqws", false),
+                (4242, "nfqws2", false),
+                (5555, "tpws", false),
+                (6666, "nfqws", true),
+                (7777, "zhub-daemon", false),
+                (8888, "WinWS2.exe", false),
+            ],
+            Some(4242),
+        );
+        assert_eq!(
+            processes,
+            vec![
+                ForeignZapretProcess { pid: 1083, name: "nfqws".into() },
+                ForeignZapretProcess { pid: 5555, name: "tpws".into() },
+                ForeignZapretProcess { pid: 8888, name: "WinWS2.exe".into() },
+            ]
+        );
+        let message = zapret_conflict_message(&processes);
+        assert!(message.contains("already running outside ZHub"));
+        assert!(message.contains("nfqws (PID 1083)"));
+        assert!(message.contains("tpws (PID 5555)"));
+        assert!(message.contains("WinWS2.exe (PID 8888)"));
     }
 
     #[test]
@@ -5114,6 +6332,51 @@ mod tests {
 
         assert_eq!(parse_autostart_desktop_entry(""), (false, false));
         assert_eq!(parse_autostart_desktop_entry("# Exec=/usr/bin/zhub\n"), (false, false));
+    }
+
+    #[test]
+    fn child_log_truncates_previous_diagnostics_for_new_launch() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("child.log");
+        fs::write(&path, "previous error").unwrap();
+        let (out, err, fresh_log) = open_child_log(&path);
+        drop((out, err));
+        assert_eq!(fresh_log, Some(path.as_path()));
+        assert!(read_log_tail(fresh_log.unwrap()).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn child_log_does_not_report_old_error_when_reopen_is_denied() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("child.log");
+        fs::write(&path, "previous error").unwrap();
+        let _reader = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
+        let (_, _, fresh_log) = open_child_log(&path);
+        assert!(fresh_log.is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "previous error");
+    }
+
+    #[test]
+    fn read_log_tail_retains_error_after_invalid_utf8() {
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("child.log");
+        fs::write(&log, b"\xff\n\x1b[31mdevice busy\x1b[0m\n").unwrap();
+        assert!(read_log_tail(&log).ends_with("device busy"));
+    }
+
+    #[test]
+    fn read_log_tail_bounds_oversized_single_line() {
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("child.log");
+        let mut line = vec![b'x'; 128 * 1024];
+        line.extend_from_slice(b"END");
+        fs::write(&log, &line).unwrap();
+        let detail = read_log_tail(&log);
+        assert!(detail.len() <= 8192);
+        assert!(detail.ends_with("END"));
     }
 
     #[test]
@@ -5596,28 +6859,198 @@ pub fn tunnel_octets() -> Option<(u64, u64)> {
     None
 }
 
-/// Checks for common DPI bypass conflicts (duplicate/competing tools, IPv6 leak,
+/// Checks for common DPI bypass & VPN conflicts (duplicate/competing tools,
+/// third-party VPN apps/services, lingering Windows system proxy, IPv6 leak,
 /// disabled TCP timestamps on Windows, dual nftables tables on Linux, DoH/DoT with SNI hosts).
 pub fn check_network_conflicts(
     zapret_active: bool,
+    zhub_vpn_runtime: Option<&str>,
     active_uses_ts: bool,
     sni_hosts_active: bool,
-) -> Vec<crate::types::DiagnosticItem> {
+    data_dir: Option<&Path>,
+    own_pids: &[u32],
+) -> ZhubResult<Vec<crate::types::DiagnosticItem>> {
     let mut items = Vec::new();
 
-    // 1. Conflicting DPI bypass processes
-    let conflicts = detect_conflicting_dpi_processes(zapret_active);
-    if !conflicts.is_empty() {
+    // 1. Conflicting DPI bypass, third-party VPN, network accelerators, WinDivert driver & stuck ZHub
+    let proc_conflicts = detect_conflicting_processes(zapret_active, zhub_vpn_runtime, own_pids)?;
+    let mut dpi_conflicts = proc_conflicts.dpi;
+    let mut vpn_conflicts = proc_conflicts.vpn;
+    let mut accel_conflicts = proc_conflicts.accelerators;
+    let mut driver_conflicts = proc_conflicts.drivers;
+    let mut dpi_targets = proc_conflicts.dpi_targets;
+    let mut vpn_targets = proc_conflicts.vpn_targets;
+    let mut accel_targets = proc_conflicts.accelerator_targets;
+    let mut driver_targets = proc_conflicts.driver_targets;
+    let stuck_zhub_targets = proc_conflicts.stuck_zhub_targets;
+    #[cfg(not(windows))]
+    let _ = data_dir;
+    #[cfg(windows)]
+    {
+        let merge_svc = |labels: &mut Vec<String>,
+                         targets: &mut Vec<crate::types::ConflictTarget>,
+                         label: String,
+                         svc_name: String| {
+            if !labels.contains(&label) {
+                labels.push(label.clone());
+            }
+            if let Some(existing) = targets.iter_mut().find(|t| {
+                t.service
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&svc_name))
+            }) {
+                existing.service = Some(svc_name);
+            } else if let Some(existing) = targets
+                .iter_mut()
+                .find(|t| t.name == label && t.service.is_none())
+            {
+                existing.service = Some(svc_name);
+            } else {
+                targets.push(crate::types::ConflictTarget {
+                    name: label,
+                    pid: None,
+                    service: Some(svc_name),
+                    process: String::new(),
+                });
+            }
+        };
+
+        let (svc_dpi, svc_vpn, svc_accel) = detect_conflicting_windows_services();
+        for (label, svc_name) in svc_dpi {
+            merge_svc(&mut dpi_conflicts, &mut dpi_targets, label, svc_name);
+        }
+        for (label, svc_name) in svc_vpn {
+            merge_svc(&mut vpn_conflicts, &mut vpn_targets, label, svc_name);
+        }
+        for (label, svc_name) in svc_accel {
+            merge_svc(&mut accel_conflicts, &mut accel_targets, label, svc_name);
+        }
+
+        // Direct Win32 SCM checks (locale-independent)
+        if let Some(bfe) = query_windows_service_info("BFE") {
+            if bfe.exists && bfe.state != 4 {
+                items.push(crate::types::DiagnosticItem {
+                    id: "bfe_disabled".to_string(),
+                    label: "Windows Base Filtering Engine (BFE) disabled".to_string(),
+                    ok: false,
+                    detail: "Service BFE is not running — WinDivert cannot filter packets.".to_string(),
+                    severity: "error".to_string(),
+                    targets: Vec::new(),
+                });
+            }
+        }
+        if query_windows_service_info("WinDivert14").is_some_and(|s| s.exists) {
+            let label = "WinDivert14 (legacy driver)".to_string();
+            if !driver_conflicts.contains(&label) {
+                driver_conflicts.push(label.clone());
+            }
+            driver_targets.push(crate::types::ConflictTarget {
+                name: label,
+                pid: None,
+                service: Some("WinDivert14".to_string()),
+                process: String::new(),
+            });
+        }
+        if let (Some(dir), Some(wd)) = (data_dir, query_windows_service_info("WinDivert")) {
+            if wd.exists {
+                let norm_dir = normalize_windows_driver_path(&dir.to_string_lossy());
+                let norm_bp = wd
+                    .binary_path
+                    .as_deref()
+                    .map(normalize_windows_driver_path)
+                    .unwrap_or_default();
+                let exists_on_disk = !norm_bp.is_empty() && Path::new(&norm_bp).is_file();
+                if !exists_on_disk {
+                    let label = "WinDivert (broken path)".to_string();
+                    if !driver_conflicts.contains(&label) {
+                        driver_conflicts.push(label.clone());
+                    }
+                    driver_targets.push(crate::types::ConflictTarget {
+                        name: label,
+                        pid: None,
+                        service: Some("WinDivert".to_string()),
+                        process: String::new(),
+                    });
+                } else if !norm_dir.is_empty() && !norm_bp.starts_with(&norm_dir) {
+                    let label = "WinDivert (foreign driver)".to_string();
+                    if !driver_conflicts.contains(&label) {
+                        driver_conflicts.push(label.clone());
+                    }
+                    driver_targets.push(crate::types::ConflictTarget {
+                        name: label,
+                        pid: None,
+                        service: Some("WinDivert".to_string()),
+                        process: String::new(),
+                    });
+                }
+            }
+        }
+    }
+    if !dpi_conflicts.is_empty() {
         items.push(crate::types::DiagnosticItem {
             id: "dpi_conflict".to_string(),
             label: "Conflicting DPI bypass process".to_string(),
             ok: false,
-            detail: format!("Detected: {}", conflicts.join(", ")),
+            detail: format!("Detected: {}", dpi_conflicts.join(", ")),
             severity: "warn".to_string(),
+            targets: dpi_targets,
+        });
+    }
+    if !vpn_conflicts.is_empty() {
+        items.push(crate::types::DiagnosticItem {
+            id: "vpn_conflict".to_string(),
+            label: "VPN or proxy process detected (ownership unconfirmed)".to_string(),
+            ok: false,
+            detail: format!("Detected: {}", vpn_conflicts.join(", ")),
+            severity: "warn".to_string(),
+            targets: vpn_targets,
+        });
+    }
+    if !accel_conflicts.is_empty() {
+        items.push(crate::types::DiagnosticItem {
+            id: "network_accelerator_conflict".to_string(),
+            label: "Network accelerator detected".to_string(),
+            ok: false,
+            detail: format!("Detected: {}", accel_conflicts.join(", ")),
+            severity: "warn".to_string(),
+            targets: accel_targets,
+        });
+    }
+    if !driver_conflicts.is_empty() {
+        items.push(crate::types::DiagnosticItem {
+            id: "driver_conflict".to_string(),
+            label: "WinDivert driver conflict".to_string(),
+            ok: false,
+            detail: format!("Detected: {}", driver_conflicts.join(", ")),
+            severity: "warn".to_string(),
+            targets: driver_targets,
+        });
+    }
+    if !cfg!(test) && proc_conflicts.stuck_zhub_count > 1 {
+        items.push(crate::types::DiagnosticItem {
+            id: "stuck_zhub_conflict".to_string(),
+            label: "Multiple ZHub instances running".to_string(),
+            ok: false,
+            detail: format!("Detected: zhub ({} processes)", proc_conflicts.stuck_zhub_count),
+            severity: "warn".to_string(),
+            targets: stuck_zhub_targets,
         });
     }
 
-    // 2. Global IPv6 route check (zero packets sent)
+    // 2. Lingering Windows system proxy check
+    #[cfg(windows)]
+    if let Some(proxy) = detect_windows_system_proxy() {
+        items.push(crate::types::DiagnosticItem {
+            id: "system_proxy_conflict".to_string(),
+            label: "System proxy enabled".to_string(),
+            ok: false,
+            detail: format!("Proxy: {proxy}"),
+            severity: "warn".to_string(),
+            targets: Vec::new(),
+        });
+    }
+
+    // 3. Global IPv6 route check (zero packets sent)
     let ipv6_global = std::net::UdpSocket::bind("[::]:0")
         .and_then(|s| s.connect("[2606:4700:4700::1111]:443"))
         .is_ok();
@@ -5629,10 +7062,11 @@ pub fn check_network_conflicts(
             detail: "IPv6 connectivity detected — some sites may bypass IPv4-only Zapret rules."
                 .to_string(),
             severity: "info".to_string(),
+            targets: Vec::new(),
         });
     }
 
-    // 3. Windows TCP Timestamps check when active strategy relies on ts fooling
+    // 4. Windows TCP Timestamps check when active strategy relies on ts fooling
     #[cfg(windows)]
     if active_uses_ts {
         let netsh = std::env::var_os("SystemRoot")
@@ -5645,9 +7079,11 @@ pub fn check_network_conflicts(
             .creation_flags(CREATE_NO_WINDOW)
             .output()
         {
-            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            let text = decode_windows_oem(&out.stdout).to_lowercase();
             let has_disabled_ts = text.lines().any(|l| {
-                (l.contains("timestamp") || l.contains("отметки времени"))
+                (l.contains("timestamp")
+                    || l.contains("отметки времени")
+                    || l.contains("метки времени"))
                     && (l.contains("disabled") || l.contains("отключ"))
             });
             if has_disabled_ts {
@@ -5658,6 +7094,7 @@ pub fn check_network_conflicts(
                     detail: "Active strategy uses ts fooling. ZHub will auto-enable timestamps on Zapret start."
                         .to_string(),
                     severity: "warn".to_string(),
+                    targets: Vec::new(),
                 });
             }
         }
@@ -5665,7 +7102,7 @@ pub fn check_network_conflicts(
     #[cfg(not(windows))]
     let _ = active_uses_ts;
 
-    // 4. DoH / DoT hint when SNI hosts overrides are enabled
+    // 5. DoH / DoT hint when SNI hosts overrides are enabled
     if sni_hosts_active {
         let doh_detected = detect_system_doh_dot();
         if doh_detected {
@@ -5676,11 +7113,12 @@ pub fn check_network_conflicts(
                 detail: "Encrypted DNS may ignore hosts entries used by SNI proxy mode."
                     .to_string(),
                 severity: "warn".to_string(),
+                targets: Vec::new(),
             });
         }
     }
 
-    // 5. Linux dual/conflicting nftables check
+    // 6. Linux dual/conflicting nftables check
     #[cfg(target_os = "linux")]
     {
         let nft_bin = ["/usr/sbin/nft", "/sbin/nft", "nft"]
@@ -5705,79 +7143,764 @@ pub fn check_network_conflicts(
                     detail: "Use clean reinstall in Settings if packets get dropped or filtered twice."
                         .to_string(),
                     severity: "warn".to_string(),
+                    targets: Vec::new(),
                 });
             }
         }
     }
 
-    items
+    Ok(items)
 }
 
-fn detect_conflicting_dpi_processes(zapret_active: bool) -> Vec<String> {
-    let mut found = Vec::new();
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ProcessConflicts {
+    pub dpi: Vec<String>,
+    pub vpn: Vec<String>,
+    pub accelerators: Vec<String>,
+    pub drivers: Vec<String>,
+    pub stuck_zhub_count: usize,
+    pub dpi_targets: Vec<crate::types::ConflictTarget>,
+    pub vpn_targets: Vec<crate::types::ConflictTarget>,
+    pub accelerator_targets: Vec<crate::types::ConflictTarget>,
+    pub driver_targets: Vec<crate::types::ConflictTarget>,
+    pub stuck_zhub_targets: Vec<crate::types::ConflictTarget>,
+}
+
+fn known_service_for_process(lower_exe: &str) -> Option<&'static str> {
+    match lower_exe {
+        "warp-svc.exe" => Some("CloudflareWARP"),
+        "amneziavpn-service.exe" => Some("AmneziaVPN-service"),
+        "nordvpn-service.exe" => Some("nordvpn-service"),
+        "protonvpnservice.exe" => Some("ProtonVPN Service"),
+        "mullvad-daemon.exe" => Some("MullvadVPN"),
+        "windscribeservice.exe" => Some("WindscribeService"),
+        "nlsvc.exe" => Some("nlsvc"),
+        "killernetworkservice.exe" => Some("KillerNetworkService"),
+        "gamefirstservice.exe" => Some("GameFirstService"),
+        "spd.exe" => Some("cFosSpeedS"),
+        _ => None,
+    }
+}
+
+pub(crate) fn classify_process_conflicts(
+    processes: &[(String, Option<u32>)],
+    zapret_active: bool,
+    zhub_vpn_runtime: Option<&str>,
+    own_pids: &[u32],
+) -> ProcessConflicts {
+    let mut dpi = Vec::new();
+    let mut vpn = Vec::new();
+    let mut accelerators = Vec::new();
+    let drivers = Vec::new();
+    let mut dpi_targets = Vec::new();
+    let mut vpn_targets = Vec::new();
+    let mut accelerator_targets = Vec::new();
+    let driver_targets = Vec::new();
+    let mut stuck_zhub_targets = Vec::new();
+
+    let push_unique = |list: &mut Vec<String>, label: &str| {
+        if !list.iter().any(|x| x == label) {
+            list.push(label.to_string());
+        }
+    };
+    let is_own = |pid: Option<u32>| pid.is_some_and(|p| own_pids.contains(&p));
+    let push_target = |targets: &mut Vec<crate::types::ConflictTarget>,
+                       label: &str,
+                       pid: Option<u32>,
+                       service: Option<&str>,
+                       orig_name: &str| {
+        if pid.is_some_and(|p| own_pids.contains(&p)) {
+            return;
+        }
+        if let Some(p) = pid {
+            if targets.iter().any(|t| t.pid == Some(p)) {
+                return;
+            }
+        }
+        targets.push(crate::types::ConflictTarget {
+            name: label.to_string(),
+            pid,
+            service: service.map(str::to_string),
+            process: orig_name.to_string(),
+        });
+    };
+
+    let mut winws_procs: Vec<(String, Option<u32>)> = Vec::new();
+    let mut nfqws_procs: Vec<(String, Option<u32>)> = Vec::new();
+    let mut singbox_procs: Vec<(String, Option<u32>)> = Vec::new();
+    let mut openvpn_procs: Vec<(String, Option<u32>)> = Vec::new();
+    let mut amneziawg_procs: Vec<(String, Option<u32>)> = Vec::new();
+    let mut stuck_zhub_count = 0usize;
+
+    for (raw, pid_opt) in processes {
+        let orig = raw.trim();
+        let pid = *pid_opt;
+        let name = orig.to_ascii_lowercase();
+        let svc_hint = known_service_for_process(&name);
+        match name.as_str() {
+            "zhub.exe" | "zhub" => {
+                stuck_zhub_count += 1;
+                if pid.is_some() && !is_own(pid) {
+                    push_target(&mut stuck_zhub_targets, "ZHub", pid, None, orig);
+                }
+            }
+            "winws.exe" | "winws2.exe" => winws_procs.push((orig.to_string(), pid)),
+            "nfqws" | "nfqws2" => nfqws_procs.push((orig.to_string(), pid)),
+            "sing-box.exe" | "sing-box" => singbox_procs.push((orig.to_string(), pid)),
+            "openvpn.exe" | "openvpn" => openvpn_procs.push((orig.to_string(), pid)),
+            "amneziawg.exe" => amneziawg_procs.push((orig.to_string(), pid)),
+            "goodbyedpi.exe" => {
+                push_unique(&mut dpi, "GoodbyeDPI");
+                push_target(&mut dpi_targets, "GoodbyeDPI", pid, svc_hint, orig);
+            }
+            "ciadpi.exe" | "byedpi.exe" | "byedpi" | "ciadpi" => {
+                push_unique(&mut dpi, "ByeDPI");
+                push_target(&mut dpi_targets, "ByeDPI", pid, svc_hint, orig);
+            }
+            "spoofdpi.exe" | "spoofdpi" => {
+                push_unique(&mut dpi, "SpoofDPI");
+                push_target(&mut dpi_targets, "SpoofDPI", pid, svc_hint, orig);
+            }
+            "powertunnel.exe" => {
+                push_unique(&mut dpi, "PowerTunnel");
+                push_target(&mut dpi_targets, "PowerTunnel", pid, svc_hint, orig);
+            }
+            "greentunnel.exe" => {
+                push_unique(&mut dpi, "GreenTunnel");
+                push_target(&mut dpi_targets, "GreenTunnel", pid, svc_hint, orig);
+            }
+            "zapret-tray.exe" => {
+                push_unique(&mut dpi, "Zapret Tray");
+                push_target(&mut dpi_targets, "Zapret Tray", pid, svc_hint, orig);
+            }
+            "blockcheck.exe" => {
+                push_unique(&mut dpi, "blockcheck");
+                push_target(&mut dpi_targets, "blockcheck", pid, svc_hint, orig);
+            }
+            "youtubeunblock" => {
+                push_unique(&mut dpi, "youtubeUnblock");
+                push_target(&mut dpi_targets, "youtubeUnblock", pid, svc_hint, orig);
+            }
+            "amneziavpn.exe" | "amneziavpn-service.exe" | "amneziavpn" => {
+                push_unique(&mut vpn, "AmneziaVPN");
+                push_target(&mut vpn_targets, "AmneziaVPN", pid, svc_hint, orig);
+            }
+            "wireguard.exe" | "wg-quick" => {
+                push_unique(&mut vpn, "WireGuard");
+                push_target(&mut vpn_targets, "WireGuard", pid, svc_hint, orig);
+            }
+            "warp-svc.exe" | "cloudflare warp.exe" | "warp-cli.exe" | "warp-svc" => {
+                push_unique(&mut vpn, "Cloudflare WARP");
+                push_target(&mut vpn_targets, "Cloudflare WARP", pid, svc_hint, orig);
+            }
+            "openvpn-gui.exe" | "ovpnconnector.exe" => {
+                push_unique(&mut vpn, "OpenVPN");
+                push_target(&mut vpn_targets, "OpenVPN", pid, svc_hint, orig);
+            }
+            "xray.exe" | "v2ray.exe" | "v2rayn.exe" | "xray" | "v2ray" => {
+                push_unique(&mut vpn, "v2rayN / Xray");
+                push_target(&mut vpn_targets, "v2rayN / Xray", pid, svc_hint, orig);
+            }
+            "hiddify.exe" | "hiddifycli.exe" | "hiddify" => {
+                push_unique(&mut vpn, "Hiddify");
+                push_target(&mut vpn_targets, "Hiddify", pid, svc_hint, orig);
+            }
+            "nekobox.exe" | "nekobox_core.exe" | "nekoray.exe" | "throne.exe" => {
+                push_unique(&mut vpn, "NekoBox / Nekoray");
+                push_target(&mut vpn_targets, "NekoBox / Nekoray", pid, svc_hint, orig);
+            }
+            "mihomo.exe" | "clash.exe" | "clash-verge.exe" | "flclash.exe" | "mihomo" => {
+                push_unique(&mut vpn, "Clash / Mihomo");
+                push_target(&mut vpn_targets, "Clash / Mihomo", pid, svc_hint, orig);
+            }
+            "happ.exe" | "karing.exe" => {
+                push_unique(&mut vpn, "Happ / Karing");
+                push_target(&mut vpn_targets, "Happ / Karing", pid, svc_hint, orig);
+            }
+            "adguardvpn.exe" | "adguardvpnsvc.exe" => {
+                push_unique(&mut vpn, "AdGuard VPN");
+                push_target(&mut vpn_targets, "AdGuard VPN", pid, svc_hint, orig);
+            }
+            "nordvpn-service.exe" | "nordlynx.exe" => {
+                push_unique(&mut vpn, "NordVPN");
+                push_target(&mut vpn_targets, "NordVPN", pid, svc_hint, orig);
+            }
+            "protonvpnservice.exe" | "protonvpn.wireguardservice.exe" => {
+                push_unique(&mut vpn, "Proton VPN");
+                push_target(&mut vpn_targets, "Proton VPN", pid, svc_hint, orig);
+            }
+            "mullvad-daemon.exe" | "mullvad-daemon" => {
+                push_unique(&mut vpn, "Mullvad VPN");
+                push_target(&mut vpn_targets, "Mullvad VPN", pid, svc_hint, orig);
+            }
+            "windscribeservice.exe" => {
+                push_unique(&mut vpn, "Windscribe");
+                push_target(&mut vpn_targets, "Windscribe", pid, svc_hint, orig);
+            }
+            "expressvpnd.exe" => {
+                push_unique(&mut vpn, "ExpressVPN");
+                push_target(&mut vpn_targets, "ExpressVPN", pid, svc_hint, orig);
+            }
+            "outline.exe" | "outlineclient.exe" => {
+                push_unique(&mut vpn, "Outline VPN");
+                push_target(&mut vpn_targets, "Outline VPN", pid, svc_hint, orig);
+            }
+            "psiphon3.exe" => {
+                push_unique(&mut vpn, "Psiphon");
+                push_target(&mut vpn_targets, "Psiphon", pid, svc_hint, orig);
+            }
+            "radminvpn.exe" | "rvpn.exe" => {
+                push_unique(&mut vpn, "Radmin VPN");
+                push_target(&mut vpn_targets, "Radmin VPN", pid, svc_hint, orig);
+            }
+            "tailscaled.exe" => {
+                push_unique(&mut vpn, "Tailscale");
+                push_target(&mut vpn_targets, "Tailscale", pid, svc_hint, orig);
+            }
+            "zerotier-one_x64.exe" => {
+                push_unique(&mut vpn, "ZeroTier");
+                push_target(&mut vpn_targets, "ZeroTier", pid, svc_hint, orig);
+            }
+            // Network accelerators / packet shapers that break WinDivert desync
+            "killernetworkservice.exe"
+            | "killeranalyticsservice.exe"
+            | "xtendutilityservice.exe"
+            | "kndbwm.exe"
+            | "kapsservice.exe"
+            | "killernetworkmanager.exe"
+            | "killercontrolcenter.exe"
+            | "rivetdynamicbandwidthmanagement.exe" => {
+                push_unique(&mut accelerators, "Killer Network");
+                push_target(&mut accelerator_targets, "Killer Network", pid, svc_hint, orig);
+            }
+            "gamefirstservice.exe"
+            | "gamefirst.exe"
+            | "gamefirst_v.exe"
+            | "gamefirst_vi.exe"
+            | "gamefirst_vii.exe"
+            | "gamefirst_viii.exe" => {
+                push_unique(&mut accelerators, "ASUS GameFirst");
+                push_target(&mut accelerator_targets, "ASUS GameFirst", pid, svc_hint, orig);
+            }
+            "spd.exe" | "cfosspeed.exe" | "lanmanager.exe" | "cfos.exe" => {
+                push_unique(&mut accelerators, "cFosSpeed / LAN Manager");
+                push_target(&mut accelerator_targets, "cFosSpeed / LAN Manager", pid, svc_hint, orig);
+            }
+            "smartbyteservice.exe" | "smartbytenetworkservice.exe" => {
+                push_unique(&mut accelerators, "SmartByte");
+                push_target(&mut accelerator_targets, "SmartByte", pid, svc_hint, orig);
+            }
+            "nlsvc.exe" => {
+                push_unique(&mut accelerators, "NetLimiter");
+                push_target(&mut accelerator_targets, "NetLimiter", pid, svc_hint, orig);
+            }
+            _ => {}
+        }
+    }
+
+    let winws_count = winws_procs.len();
+    if (!zapret_active && winws_count > 0) || winws_count > 1 {
+        push_unique(&mut dpi, &format!("Zapret / winws ({winws_count})"));
+        for (orig, pid) in winws_procs {
+            if !is_own(pid) {
+                push_target(&mut dpi_targets, "Zapret / winws", pid, None, &orig);
+            }
+        }
+    }
+    let nfqws_count = nfqws_procs.len();
+    if (!zapret_active && nfqws_count > 0) || nfqws_count > 1 {
+        push_unique(&mut dpi, &format!("Zapret / nfqws ({nfqws_count})"));
+        for (orig, pid) in nfqws_procs {
+            if !is_own(pid) {
+                push_target(&mut dpi_targets, "Zapret / nfqws", pid, None, &orig);
+            }
+        }
+    }
+    // A runtime kind or a process count is not evidence that a specific
+    // process belongs to ZHub. Only its currently held live-child PID is.
+    for (orig, pid) in singbox_procs {
+        if !is_own(pid) {
+            push_unique(&mut vpn, "sing-box");
+            push_target(&mut vpn_targets, "sing-box", pid, None, &orig);
+        }
+    }
+    let openvpn_count = openvpn_procs.len();
+    if (zhub_vpn_runtime != Some("openvpn") && openvpn_count > 0) || openvpn_count > 1 {
+        push_unique(&mut vpn, "OpenVPN");
+        for (orig, pid) in openvpn_procs {
+            if !is_own(pid) {
+                push_target(&mut vpn_targets, "OpenVPN", pid, None, &orig);
+            }
+        }
+    }
+    let amneziawg_count = amneziawg_procs.len();
+    if (zhub_vpn_runtime != Some("amneziawg") && amneziawg_count > 0) || amneziawg_count > 1 {
+        push_unique(&mut vpn, "AmneziaWG");
+        for (orig, pid) in amneziawg_procs {
+            if !is_own(pid) {
+                push_target(&mut vpn_targets, "AmneziaWG", pid, None, &orig);
+            }
+        }
+    }
+
+    ProcessConflicts {
+        dpi,
+        vpn,
+        accelerators,
+        drivers,
+        stuck_zhub_count,
+        dpi_targets,
+        vpn_targets,
+        accelerator_targets,
+        driver_targets,
+        stuck_zhub_targets,
+    }
+}
+
+fn detect_conflicting_processes(
+    zapret_active: bool,
+    zhub_vpn_runtime: Option<&str>,
+    own_pids: &[u32],
+) -> ZhubResult<ProcessConflicts> {
+    let mut procs: Vec<(String, Option<u32>)> = Vec::new();
     #[cfg(windows)]
     {
         let tasklist = std::env::var_os("SystemRoot")
             .map(|root| PathBuf::from(root).join("System32").join("tasklist.exe"))
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\tasklist.exe"));
-        if let Ok(out) = Command::new(tasklist)
+        let out = Command::new(tasklist)
             .args(["/FO", "CSV", "/NH"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
+            .output().map_err(|_| ZhubError::Platform("Unable to query processes".into()))?;
+        if !out.status.success() {
+            return Err(ZhubError::Platform("Process query did not succeed".into()));
+        }
         {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let mut winws_count = 0usize;
-            for line in text.lines() {
-                let first = line
-                    .split(',')
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut cols = line.split(',');
+                let name = cols.next().unwrap_or("").trim().trim_matches('"');
+                let pid = cols
                     .next()
                     .unwrap_or("")
+                    .trim()
                     .trim_matches('"')
-                    .to_ascii_lowercase();
-                if matches!(first.as_str(), "goodbyedpi.exe" | "ciadpi.exe" | "byedpi.exe") {
-                    if !found.contains(&first) {
-                        found.push(first);
-                    }
-                } else if matches!(first.as_str(), "winws.exe" | "winws2.exe") {
-                    winws_count += 1;
+                    .parse::<u32>()
+                    .ok();
+                if !name.is_empty() {
+                    procs.push((name.to_string(), pid));
                 }
-            }
-            if (!zapret_active && winws_count > 0) || winws_count > 1 {
-                found.push(format!("winws ({winws_count})"));
             }
         }
     }
     #[cfg(target_os = "linux")]
     {
-        let mut nfqws_count = 0usize;
-        if let Ok(entries) = fs::read_dir("/proc") {
+        let entries = fs::read_dir("/proc").map_err(|_| ZhubError::Platform("Unable to query processes".into()))?;
+        {
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
-                    continue;
-                }
-                let Ok(comm) = fs::read_to_string(entry.path().join("comm")) else {
+                let name_str = name.to_string_lossy();
+                let Ok(pid) = name_str.parse::<u32>() else {
                     continue;
                 };
-                let c = comm.trim().to_ascii_lowercase();
-                if matches!(c.as_str(), "byedpi" | "ciadpi" | "youtubeunblock") {
-                    if !found.contains(&c) {
-                        found.push(c);
+                if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+                    let c = comm.trim();
+                    if !c.is_empty() {
+                        procs.push((c.to_string(), Some(pid)));
                     }
-                } else if matches!(c.as_str(), "nfqws" | "nfqws2") {
-                    nfqws_count += 1;
                 }
             }
         }
-        if (!zapret_active && nfqws_count > 0) || nfqws_count > 1 {
-            found.push(format!("nfqws ({nfqws_count})"));
+    }
+    if !procs.iter().any(|(_, pid)| pid.is_some()) {
+        return Err(ZhubError::Platform("Process snapshot unavailable".into()));
+    }
+    Ok(classify_process_conflicts(&procs, zapret_active, zhub_vpn_runtime, own_pids))
+}
+
+#[cfg(windows)]
+fn detect_conflicting_windows_services() -> (
+    Vec<(String, String)>,
+    Vec<(String, String)>,
+    Vec<(String, String)>,
+) {
+    let mut dpi: Vec<(String, String)> = Vec::new();
+    let mut vpn: Vec<(String, String)> = Vec::new();
+    let mut accel: Vec<(String, String)> = Vec::new();
+    let push_unique = |list: &mut Vec<(String, String)>, label: &str, svc: &str| {
+        if !list.iter().any(|(_, s)| s.eq_ignore_ascii_case(svc)) {
+            list.push((label.to_string(), svc.to_string()));
+        }
+    };
+    let sc = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join("sc.exe"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\sc.exe"));
+    if let Ok(out) = Command::new(sc)
+        .args(["query", "state=", "active"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        for line in decode_windows_oem(&out.stdout).lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed
+                .strip_prefix("SERVICE_NAME:")
+                .or_else(|| trimmed.strip_prefix("ИМЯ_СЛУЖБЫ:"))
+            else {
+                continue;
+            };
+            let svc = rest.trim();
+            let lower = svc.to_ascii_lowercase();
+            // ZHub runs winws/winws2 as child processes, never as Windows services.
+            if matches!(
+                lower.as_str(),
+                "zapret" | "zapret1" | "zapret2" | "winws" | "winws1" | "winws2"
+            ) {
+                push_unique(&mut dpi, "Zapret service", svc);
+            } else if matches!(lower.as_str(), "goodbyedpi" | "byedpi") {
+                push_unique(&mut dpi, "GoodbyeDPI / ByeDPI", svc);
+            } else if lower.starts_with("amneziawgtunnel$") && lower != "amneziawgtunnel$zhub-awg" {
+                push_unique(&mut vpn, "AmneziaWG Tunnel Service", svc);
+            } else if lower.starts_with("wireguardtunnel$") || lower == "wireguardmanager" {
+                push_unique(&mut vpn, "WireGuard Tunnel Service", svc);
+            } else if matches!(
+                lower.as_str(),
+                "cloudflarewarp"
+                    | "amneziavpn-service"
+                    | "openvpnservice"
+                    | "openvpnserviceinteractive"
+                    | "nordvpn-service"
+                    | "protonvpnservice"
+                    | "mullvad-daemon"
+                    | "windscribeservice"
+                    | "radminvpn"
+                    | "tailscale"
+                    | "zerotieroneservice"
+            ) {
+                push_unique(&mut vpn, svc, svc);
+            } else if matches!(
+                lower.as_str(),
+                "killernetworkservice"
+                    | "killer network service"
+                    | "kndbwm"
+                    | "kapsservice"
+                    | "killer analytics service"
+                    | "xtendutilityservice"
+            ) {
+                push_unique(&mut accel, "Killer Network", svc);
+            } else if lower == "cfosspeeds" {
+                push_unique(&mut accel, "cFosSpeed / LAN Manager", svc);
+            } else if lower == "gamefirstservice" {
+                push_unique(&mut accel, "ASUS GameFirst", svc);
+            } else if lower == "smartbyte network service" {
+                push_unique(&mut accel, "SmartByte", svc);
+            } else if lower == "nlsvc" {
+                push_unique(&mut accel, "NetLimiter", svc);
+            }
         }
     }
+    (dpi, vpn, accel)
+}
+
+pub fn stop_conflict_target(target: &crate::types::ConflictTarget) -> ZhubResult<()> {
+    if target.pid == Some(std::process::id()) {
+        return Err(ZhubError::validation(
+            "conflict",
+            "Refusing to terminate the active ZHub process",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let mut last_err: Option<String> = None;
+        let mut stopped_any = false;
+        if let Some(svc) = target.service.as_deref().filter(|s| !s.trim().is_empty()) {
+            let sc = std::env::var_os("SystemRoot")
+                .map(|root| PathBuf::from(root).join("System32").join("sc.exe"))
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\sc.exe"));
+            match Command::new(&sc)
+                .args(["stop", svc])
+                .stdin(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                Ok(out) => {
+                    if out.status.success() {
+                        stopped_any = true;
+                    } else {
+                        let detail = format!(
+                            "{} {}",
+                            decode_windows_oem(&out.stdout).trim(),
+                            decode_windows_oem(&out.stderr).trim()
+                        )
+                        .trim()
+                        .to_string();
+                        if !detail.is_empty() {
+                            last_err = Some(format!("sc stop {svc}: {detail}"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = Some(format!("sc stop {svc}: {e}"));
+                }
+            }
+            if svc.eq_ignore_ascii_case("WinDivert14") || svc.eq_ignore_ascii_case("WinDivert") {
+                let _ = Command::new(&sc)
+                    .args(["delete", svc])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
+            if target.pid.is_some() {
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        }
+        if let Some(pid) = target.pid {
+            let taskkill = std::env::var_os("SystemRoot")
+                .map(|root| PathBuf::from(root).join("System32").join("taskkill.exe"))
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\taskkill.exe"));
+            let out = Command::new(taskkill)
+                .args(["/F", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| ZhubError::Platform(format!("taskkill failed: {e}")))?;
+            if out.status.success() {
+                return Ok(());
+            }
+            // Exit code 128 means process already exited (e.g., stopped via sc stop).
+            if out.status.code() == Some(128) || stopped_any {
+                return Ok(());
+            }
+            let detail = format!(
+                "{} {}",
+                decode_windows_oem(&out.stdout).trim(),
+                decode_windows_oem(&out.stderr).trim()
+            )
+            .trim()
+            .to_string();
+            return Err(ZhubError::Platform(if detail.is_empty() {
+                format!("Failed to stop PID {pid}. Try running ZHub as Administrator.")
+            } else {
+                format!("Failed to stop PID {pid}: {detail}")
+            }));
+        }
+        if !stopped_any {
+            if let Some(err) = last_err {
+                return Err(ZhubError::Platform(err));
+            }
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(pid) = target.pid {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            std::thread::sleep(Duration::from_millis(250));
+            if Path::new(&format!("/proc/{pid}")).exists() {
+                let status = Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_err(|e| ZhubError::Platform(format!("kill failed: {e}")))?;
+                if !status.success() && Path::new(&format!("/proc/{pid}")).exists() {
+                    return Err(ZhubError::Platform(format!("Failed to stop PID {pid}")));
+                }
+            }
+        }
+        Ok(())
+    }
     #[cfg(not(any(windows, target_os = "linux")))]
-    let _ = zapret_active;
-    found
+    Ok(())
+}
+
+#[cfg(windows)]
+fn detect_windows_system_proxy() -> Option<String> {
+    let reg = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join("reg.exe"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\reg.exe"));
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    let enable_out = Command::new(&reg)
+        .args(["query", key, "/v", "ProxyEnable"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let enable_text = String::from_utf8_lossy(&enable_out.stdout);
+    let enabled = enable_text
+        .lines()
+        .any(|l| l.contains("ProxyEnable") && l.contains("0x1"));
+    if !enabled {
+        return None;
+    }
+    let srv_out = Command::new(&reg)
+        .args(["query", key, "/v", "ProxyServer"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let srv_text = String::from_utf8_lossy(&srv_out.stdout);
+    srv_text
+        .lines()
+        .find(|l| l.contains("ProxyServer"))
+        .and_then(|l| l.split_whitespace().last())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod conflict_detection_tests {
+    use super::{
+        classify_process_conflicts, normalize_windows_driver_path, should_retry_winws_start,
+        windivert_error_hint, windivert_reset_reason,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn detects_third_party_vpn_and_dpi_without_flagging_zhub_owned_processes() {
+        let procs = vec![
+            ("amneziawg.exe".to_string(), Some(101)),
+            ("warp-svc.exe".to_string(), Some(102)),
+            ("goodbyedpi.exe".to_string(), Some(103)),
+            ("v2rayn.exe".to_string(), Some(104)),
+            ("hiddify.exe".to_string(), Some(105)),
+            ("winws2.exe".to_string(), Some(106)),
+            ("KillerNetworkService.exe".to_string(), Some(107)),
+            ("spd.exe".to_string(), Some(108)),
+            ("faceitservice.exe".to_string(), Some(109)),
+            ("faceitclient.exe".to_string(), Some(110)),
+            ("vgc.exe".to_string(), Some(111)),
+            ("vgtray.exe".to_string(), Some(112)),
+            ("BEService.exe".to_string(), Some(113)),
+            ("EasyAntiCheat.exe".to_string(), Some(114)),
+            ("zhub.exe".to_string(), Some(200)),
+            ("zhub.exe".to_string(), Some(201)),
+        ];
+        let res = classify_process_conflicts(&procs, false, None, &[200]);
+        assert!(res.dpi.contains(&"GoodbyeDPI".to_string()));
+        assert!(res.dpi.contains(&"Zapret / winws (1)".to_string()));
+        assert!(res.vpn.contains(&"AmneziaWG".to_string()));
+        assert!(res.vpn.contains(&"Cloudflare WARP".to_string()));
+        assert!(res.vpn.contains(&"v2rayN / Xray".to_string()));
+        assert!(res.vpn.contains(&"Hiddify".to_string()));
+        assert!(res.accelerators.contains(&"Killer Network".to_string()));
+        assert!(res.accelerators.contains(&"cFosSpeed / LAN Manager".to_string()));
+        // Anti-cheats must NEVER be reported as conflicts.
+        assert!(res.drivers.is_empty(), "unexpected driver/anticheat conflict: {:?}", res.drivers);
+        assert!(res.driver_targets.is_empty());
+        assert_eq!(res.stuck_zhub_count, 2);
+        // Only the foreign ZHub PID (201) may appear in stuck_zhub_targets, never own PID (200).
+        assert_eq!(res.stuck_zhub_targets.len(), 1);
+        assert_eq!(res.stuck_zhub_targets[0].pid, Some(201));
+        assert!(res.vpn_targets.iter().any(|t| t.pid == Some(102) && t.service.as_deref() == Some("CloudflareWARP")));
+        assert!(res.dpi_targets.iter().any(|t| t.pid == Some(103)));
+
+        // ZHub's own running processes must NOT produce false positives.
+        let owned = vec![
+            ("winws2.exe".to_string(), Some(301)),
+            ("sing-box.exe".to_string(), Some(302)),
+            ("zhub.exe".to_string(), Some(300)),
+        ];
+        let ok = classify_process_conflicts(&owned, true, Some("sing-box"), &[300, 301, 302]);
+        assert!(ok.dpi.is_empty(), "unexpected DPI conflict: {:?}", ok.dpi);
+        assert!(ok.vpn.is_empty(), "unexpected VPN conflict: {:?}", ok.vpn);
+        assert_eq!(ok.stuck_zhub_count, 1);
+        assert!(ok.stuck_zhub_targets.is_empty());
+
+        // Duplicate sing-box or winws2 MUST still be flagged (without own PIDs in targets).
+        let dup = vec![
+            ("winws2.exe".to_string(), Some(401)),
+            ("winws.exe".to_string(), Some(402)),
+            ("sing-box.exe".to_string(), Some(403)),
+            ("sing-box.exe".to_string(), Some(404)),
+        ];
+        let dup_res = classify_process_conflicts(&dup, true, Some("sing-box"), &[401, 403]);
+        assert_eq!(dup_res.dpi, vec!["Zapret / winws (2)"]);
+        assert_eq!(dup_res.vpn, vec!["sing-box"]);
+        assert_eq!(dup_res.dpi_targets.len(), 1);
+        assert_eq!(dup_res.dpi_targets[0].pid, Some(402));
+        assert_eq!(dup_res.vpn_targets.len(), 1);
+        assert_eq!(dup_res.vpn_targets[0].pid, Some(404));
+
+        // Native OpenVPN / AmneziaWG owned by ZHub must not trigger false positive.
+        let o = classify_process_conflicts(&[("openvpn.exe".to_string(), Some(501))], false, Some("openvpn"), &[501]);
+        assert!(o.dpi.is_empty() && o.vpn.is_empty());
+        let a = classify_process_conflicts(&[("amneziawg.exe".to_string(), Some(502))], false, Some("amneziawg"), &[502]);
+        assert!(a.dpi.is_empty() && a.vpn.is_empty());
+    }
+
+    #[test]
+    fn singbox_conflicts_depend_on_verified_live_owner_not_runtime_name() {
+        let own = vec![("sing-box.exe".to_string(), Some(300))];
+        let foreign = vec![("sing-box.exe".to_string(), Some(301))];
+        let unknown = vec![("sing-box.exe".to_string(), None)];
+        let mixed = [own.clone(), foreign.clone()].concat();
+        for runtime in [None, Some("sing-box")] {
+            let owned = classify_process_conflicts(&own, false, runtime, &[300]);
+            assert!(owned.vpn.is_empty() && owned.vpn_targets.is_empty(),
+                "a verified own child is not a conflict even before runtime state commits");
+            let unowned = classify_process_conflicts(&foreign, false, runtime, &[300]);
+            assert_eq!(unowned.vpn, vec!["sing-box"]);
+            assert_eq!(unowned.vpn_targets[0].pid, Some(301));
+            let unverified = classify_process_conflicts(&unknown, false, runtime, &[300]);
+            assert_eq!(unverified.vpn, vec!["sing-box"]);
+            let both = classify_process_conflicts(&mixed, false, runtime, &[300]);
+            assert_eq!(both.vpn_targets.len(), 1);
+            assert_eq!(both.vpn_targets[0].pid, Some(301));
+        }
+    }
+
+    #[test]
+    fn windivert_path_normalization_and_reset_decisions_work() {
+        let expected = Path::new(r"C:\Users\Test\AppData\Local\Programs\ZHub\data\zapret2\WinDivert64.sys");
+        assert_eq!(
+            normalize_windows_driver_path(r"\??\C:\Users\Test\AppData\Local\Programs\ZHub\data\zapret2\WinDivert64.sys"),
+            normalize_windows_driver_path(&expected.to_string_lossy())
+        );
+        assert_eq!(windivert_reset_reason(false, 0, None, expected, false), None);
+        assert_eq!(
+            windivert_reset_reason(true, 3, Some(r"C:\Users\Test\AppData\Local\Programs\ZHub\data\zapret2\WinDivert64.sys"), expected, true),
+            Some("stuck in STOP_PENDING")
+        );
+        assert_eq!(
+            windivert_reset_reason(true, 1, Some(r"C:\Old\WinDivert64.sys"), expected, false),
+            Some("driver binary missing on disk")
+        );
+        assert_eq!(
+            windivert_reset_reason(true, 1, Some(r"C:\Other\WinDivert64.sys"), expected, true),
+            Some("points to another WinDivert64.sys")
+        );
+        // Healthy service matching expected path must not be reset.
+        assert_eq!(
+            windivert_reset_reason(
+                true,
+                4,
+                Some(r"\??\C:\Users\Test\AppData\Local\Programs\ZHub\data\zapret2\WinDivert64.sys"),
+                expected,
+                true,
+            ),
+            None
+        );
+
+        assert!(should_retry_winws_start(Some(3), "", false));
+        assert!(should_retry_winws_start(Some(1), "The system cannot find the path specified.", false));
+        assert!(!should_retry_winws_start(Some(3), "", true));
+        assert!(windivert_error_hint(Some(577), "").is_some());
+        assert!(windivert_error_hint(Some(3), "").is_some());
+        assert!(windivert_error_hint(Some(1062), "").is_some());
+    }
 }
 
 fn detect_system_doh_dot() -> bool {
@@ -5847,8 +7970,40 @@ pub fn parse_icmp_ping_ms(output: &str) -> Option<u32> {
     None
 }
 
+// Use IP Helper for IPv4: localized ping.exe output often uses an OEM codepage.
+#[cfg(windows)]
+fn windows_echo(ip: std::net::Ipv4Addr, timeout_ms: u32) -> Result<u32, String> {
+    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,
+        NetworkManagement::IpHelper::{IcmpCreateFile, IcmpSendEcho, IcmpCloseHandle, ICMP_ECHO_REPLY}};
+    let addr = u32::from_ne_bytes(ip.octets());
+    let payload = [0x5au8; 32];
+    // Naturally aligned storage for the reply header, payload and ICMP error data.
+    let mut buffer = [0usize; 64];
+    // SAFETY: the synchronous call borrows both buffers only for the duration
+    // of the call. Inspect the first reply only when the API reports one.
+    unsafe {
+        let handle = IcmpCreateFile();
+        if handle == INVALID_HANDLE_VALUE { return Err(std::io::Error::last_os_error().to_string()); }
+        let count = IcmpSendEcho(handle, addr, payload.as_ptr().cast(), payload.len() as u16,
+            std::ptr::null(), buffer.as_mut_ptr().cast(), std::mem::size_of_val(&buffer) as u32, timeout_ms);
+        let error = std::io::Error::last_os_error();
+        IcmpCloseHandle(handle);
+        if count == 0 { return Err(format!("ICMP {ip}: {error}")); }
+        let reply = &*buffer.as_ptr().cast::<ICMP_ECHO_REPLY>();
+        if reply.Status != 0 || reply.Address != addr {
+            return Err(format!("ICMP {ip}: status {}", reply.Status));
+        }
+        Ok(reply.RoundTripTime)
+    }
+}
+
 /// Sends a single ICMP echo request to a validated `IpAddr` and returns the measured RTT in ms.
 pub async fn icmp_ping_ip(ip: std::net::IpAddr, timeout_ms: u32) -> Result<u32, String> {
+    #[cfg(windows)]
+    if let std::net::IpAddr::V4(addr) = ip {
+        return tokio::task::spawn_blocking(move || windows_echo(addr, timeout_ms))
+            .await.map_err(|e| e.to_string())?;
+    }
     let ip_str = ip.to_string();
     let wall_timeout = Duration::from_millis(timeout_ms as u64 + 1500);
 
@@ -5981,4 +8136,34 @@ mod process_detection_tests {
         let picked3 = pick_exe_from_install_location(&dir3.path().to_string_lossy(), "AppName");
         assert!(picked3.as_deref().unwrap_or("").ends_with("AppName.exe"));
     }
+}
+
+#[cfg(test)]
+mod verus_spots {
+    use super::*;
+    use vstd::pervasive::runtime_assert;
+    use vstd::prelude::*;
+    verus! {
+    /// pdd_spot: healthy WinDivert service matching the expected path is never reset.
+    #[test]
+    fn spot_healthy_windivert_not_reset() {
+        runtime_assert(windivert_reset_action(true, 4, true, true, true) == 0);
+        runtime_assert(windivert_reset_action(false, 0, false, false, false) == 0);
+        runtime_assert(windivert_reset_action(true, 3, true, true, true) == 1);
+    }
+    /// pdd_spot: WinDivert launch retry is strictly bounded to a single retry.
+    #[test]
+    fn spot_retry_bounded_to_once() {
+        runtime_assert(is_windivert_retry_code(Some(3), false));
+        runtime_assert(!is_windivert_retry_code(Some(3), true));
+        runtime_assert(retry_winws2_start(Some(34), false));
+        runtime_assert(!retry_winws2_start(Some(34), true));
+    }
+    /// pdd_refute: a second retry must never be allowed.
+    #[cfg(pdd_refute = "second_retry_allowed")]
+    #[test]
+    fn refute_second_retry_allowed() {
+        runtime_assert(is_windivert_retry_code(Some(3), true));
+    }
+    } // verus!
 }

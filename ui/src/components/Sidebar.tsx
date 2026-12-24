@@ -204,8 +204,8 @@ export function Sidebar() {
                     ? 'Zapret'
                     : item.id === 'apps'
                       ? lang === 'ru'
-                        ? 'Правила'
-                        : 'Rules'
+                        ? 'Маршрутизация'
+                        : 'Routing'
                       : t(lang, item.labelKey);
                 const showWarnDot = item.id === 'zapret-hub' && missingZapret;
                 const showUpdateDot = item.id === 'settings-hub' && hasUpdate;
@@ -295,7 +295,7 @@ export function Sidebar() {
       {/* Quiet version + detected OS accent footer */}
       <div className="px-4 py-2.5 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2">
         <span className="text-[11.5px] font-mono tabular-nums text-[var(--text-tertiary)] shrink-0">
-          v{state?.version ?? '1.2.2'}
+          v{state?.version ?? '1.3.0'}
         </span>
         {state?.detected_theme ? (
           <Tooltip content={state.detected_theme.accent}>

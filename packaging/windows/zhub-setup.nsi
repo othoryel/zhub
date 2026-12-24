@@ -1,4 +1,4 @@
-﻿Unicode true
+Unicode true
 SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
@@ -16,28 +16,28 @@ SetCompressor /SOLID lzma
 
 !define RUNKEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define PRODUCT "ZHub"
-!define VERSION "1.2.2"
+!define VERSION "1.3.0"
 !define INSTPATH "$LOCALAPPDATA\Programs\ZHub"
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZHub"
 !define WEBVIEW2 "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
 Var BackupDir
 Var StartupCheckbox
-Name "ZHub 1.2.2"
+Name "ZHub 1.3.0"
 OutFile "${SETUP_OUT}"
 InstallDir "${INSTPATH}"
 RequestExecutionLevel user
 ShowInstDetails show
 ShowUninstDetails show
-BrandingText "ZHub 1.2.2"
+BrandingText "ZHub 1.3.0"
 Icon "..\..\src-tauri\icons\icon.ico"
 UninstallIcon "..\..\src-tauri\icons\icon.ico"
 
-VIProductVersion "1.2.2.0"
+VIProductVersion "1.3.0.0"
 VIAddVersionKey /LANG=1033 "ProductName" "ZHub"
-VIAddVersionKey /LANG=1033 "ProductVersion" "1.2.2"
-VIAddVersionKey /LANG=1033 "FileVersion" "1.2.2.0"
-VIAddVersionKey /LANG=1033 "FileDescription" "ZHub 1.2.2 Setup"
+VIAddVersionKey /LANG=1033 "ProductVersion" "1.3.0"
+VIAddVersionKey /LANG=1033 "FileVersion" "1.3.0.0"
+VIAddVersionKey /LANG=1033 "FileDescription" "ZHub 1.3.0 Setup"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "ZHub contributors"
 
 !define MUI_ABORTWARNING
@@ -183,6 +183,15 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+; Check every delivered executable before changing the first one. A startup
+; helper can still be waiting for Windows elevation, even with no GUI.
+!macro RequirePayloadClosed
+  !insertmacro RequireClosed "$INSTDIR\zhub.exe"
+  !insertmacro RequireClosed "$INSTDIR\zhub-daemon.exe"
+  !insertmacro RequireClosed "$INSTDIR\tg-ws-proxy.exe"
+  !insertmacro RequireClosed "$INSTDIR\zhub-startup.exe"
+!macroend
+
 Function .onInit
   ${IfNot} ${AtLeastWin10}
   ${OrIfNot} ${IsNativeAMD64}
@@ -198,13 +207,17 @@ Function .onInit
   ReadRegStr $0 HKCU "${ARP}" "InstallLocation"
   ${If} $0 != $INSTDIR
     IfFileExists "$INSTDIR\zhub.exe" check_copy
-    IfFileExists "$INSTDIR\zhub-daemon.exe" foreign
-    IfFileExists "$INSTDIR\tg-ws-proxy.exe" foreign
-    IfFileExists "$INSTDIR\Uninstall.exe" foreign
+    ; A directory can contain user data even if no ZHub executable remains.
+    ; Never replace an unrelated README, helper, license or other file as new.
+    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r1'
+    ${If} $1 != -1
+      System::Call 'shlwapi::PathIsDirectoryEmptyW(w "$INSTDIR") i.r1'
+      StrCmp $1 0 foreign
+    ${EndIf}
   ${EndIf}
   Return
 check_copy:
-  ; A portable or orphaned 1.0 install must match the shipped layout.
+  ; A portable or orphaned install must match a known shipped layout.
   ; Never adopt it silently or redirect an existing registration elsewhere.
   StrCmp $0 "" 0 foreign
   IfFileExists "$INSTDIR\zhub-daemon.exe" 0 foreign
@@ -212,7 +225,37 @@ check_copy:
   ClearErrors
   GetDLLVersion "$INSTDIR\zhub.exe" $1 $2
   IfErrors foreign
-  IntCmp $1 65536 0 foreign foreign
+  ; GetDLLVersion returns major and minor packed in the high DWORD.
+  ; Allow 1.0, 1.1 and 1.2; the exact README signature is still checked below.
+  IntCmpU $1 65536 0 foreign 0
+  IntCmpU $1 65538 0 0 foreign
+  ; Check the PE's own product identity as well as the surrounding layout.
+  ; Read version resources only: do not load or run the candidate image.
+  System::Call 'version::GetFileVersionInfoSizeW(w "$INSTDIR\zhub.exe", p 0) i.r3'
+  StrCmp $3 0 foreign
+  IntCmpU $3 1048576 0 0 foreign
+  System::Alloc $3
+  Pop $4
+  StrCmp $4 0 foreign
+  StrCpy $8 0
+  System::Call 'version::GetFileVersionInfoW(w "$INSTDIR\zhub.exe", i 0, i r3, p r4) i.r5'
+  StrCmp $5 0 resource_done
+  System::Call 'version::VerQueryValueW(p r4, w "\VarFileInfo\Translation", *p .r6, *i .r7) i.r5'
+  StrCmp $5 0 resource_done
+  IntCmpU $7 4 0 resource_done 0
+  System::Call '*$6(&i2 .r3, &i2 .r5)'
+  IntFmt $3 "%04X" $3
+  IntFmt $5 "%04X" $5
+  System::Call 'version::VerQueryValueW(p r4, w "\StringFileInfo\$3$5\ProductName", *p .r6, *i .r7) i.r5'
+  StrCmp $5 0 resource_done
+  ; 'zhub' and its terminating NUL. Do not compare truncated product names.
+  IntCmpU $7 5 0 resource_done resource_done
+  System::Call '*$6(&w5 .r3)'
+  StrCmp $3 "zhub" 0 resource_done
+  StrCpy $8 1
+resource_done:
+  System::Free $4
+  StrCmp $8 1 0 foreign
   ClearErrors
   FileOpen $1 "$INSTDIR\README.txt" r
   IfErrors foreign
@@ -220,6 +263,7 @@ check_copy:
   FileClose $1
   StrCmp $2 "ZHub 1.0.3-preview for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.1.3 for Windows 10/11 x64$\r$\n" confirm
+  StrCmp $2 "ZHub 1.3.0 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.2.2 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.2.1 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.2.0 for Windows 10/11 x64$\r$\n" confirm
@@ -228,6 +272,7 @@ check_copy:
   StrCmp $2 "ZHub 1.1 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.0.3-preview for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.1.3 for Windows 10/11 x64$\n" confirm
+  StrCmp $2 "ZHub 1.3.0 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.2.2 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.2.1 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.2.0 for Windows 10/11 x64$\n" confirm
@@ -320,9 +365,7 @@ install_runtime:
       ExecShellWait "runas" "$EXEPATH" "--close-zhub=$INSTDIR" SW_HIDE $0
     ${EndIf}
   ${EndIf}
-  !insertmacro RequireClosed "$INSTDIR\zhub.exe"
-  !insertmacro RequireClosed "$INSTDIR\zhub-daemon.exe"
-  !insertmacro RequireClosed "$INSTDIR\tg-ws-proxy.exe"
+  !insertmacro RequirePayloadClosed
   Call PreservePreviousFolder
   ClearErrors
   SetOutPath "$INSTDIR"
@@ -343,9 +386,10 @@ install_runtime:
   ClearErrors
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+  Delete "$SMPROGRAMS\Маршрутизация.lnk"
   CreateShortCut "$SMPROGRAMS\ZHub.lnk" "$INSTDIR\zhub.exe"
-  WriteRegStr HKCU "${ARP}" "DisplayName" "ZHub 1.2.2"
-  WriteRegStr HKCU "${ARP}" "DisplayVersion" "1.2.2"
+  WriteRegStr HKCU "${ARP}" "DisplayName" "ZHub 1.3.0"
+  WriteRegStr HKCU "${ARP}" "DisplayVersion" "1.3.0"
   WriteRegStr HKCU "${ARP}" "DisplayIcon" "$INSTDIR\zhub.exe"
   WriteRegStr HKCU "${ARP}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${ARP}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
@@ -378,9 +422,7 @@ Function un.onInit
 FunctionEnd
 
 Section "Uninstall"
-  !insertmacro RequireClosed "$INSTDIR\zhub.exe"
-  !insertmacro RequireClosed "$INSTDIR\zhub-daemon.exe"
-  !insertmacro RequireClosed "$INSTDIR\tg-ws-proxy.exe"
+  !insertmacro RequirePayloadClosed
   ClearErrors
   !insertmacro MatchStartup
     DeleteRegValue HKCU "${RUNKEY}" "zhub"
@@ -399,6 +441,7 @@ Section "Uninstall"
   RMDir "$INSTDIR\assets\zapret2"
   RMDir "$INSTDIR\assets"
   Delete "$SMPROGRAMS\ZHub.lnk"
+  Delete "$SMPROGRAMS\Маршрутизация.lnk"
   ; Only remove the unmodified link created by this installation.
   ${If} ${FileExists} "$DESKTOP\ZHub.lnk"
     ReadRegStr $2 HKCU "${ARP}" "DesktopShortcut"

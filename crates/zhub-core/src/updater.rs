@@ -24,8 +24,8 @@ pub const ZHUB_REPO_API: &str = "https://api.github.com/repos/othoryel/zhub/rele
 pub const ZHUB_TAGS_API: &str = "https://api.github.com/repos/othoryel/zhub/tags";
 pub const ZAPRET_REPO_API: &str = "https://api.github.com/repos/bol-van/zapret/releases/latest";
 pub const ZAPRET2_REPO_API: &str = "https://api.github.com/repos/bol-van/zapret2/releases/latest";
-pub const SINGBOX_REPO_API: &str = "https://api.github.com/repos/SagerNet/sing-box/releases/latest";
-const SINGBOX_DOWNLOAD_PREFIX: &str = "https://github.com/SagerNet/sing-box/releases/download/";
+pub const SINGBOX_REPO_API: &str = "https://api.github.com/repos/Leadaxe/sing-box-lx/releases/latest";
+const SINGBOX_DOWNLOAD_PREFIX: &str = "https://github.com/Leadaxe/sing-box-lx/releases/download/";
 
 const USER_AGENT: &str = "zhub/1.1";
 const GITHUB_ACCEPT: &str = "application/vnd.github+json";
@@ -46,6 +46,10 @@ const ZAPRET2_DOWNLOAD_PREFIX: &str = "https://github.com/bol-van/zapret2/releas
 pub(super) struct GithubRelease {
     #[serde(default)]
     pub(super) tag_name: String,
+    #[serde(default)]
+    pub(super) draft: bool,
+    #[serde(default)]
+    pub(super) prerelease: bool,
     #[serde(default)]
     html_url: String,
     #[serde(default)]
@@ -356,14 +360,22 @@ pub(crate) const RELEASE_POLL: Duration = Duration::from_secs(120);
 const LATEST_PAGE: &str = "https://github.com/othoryel/zhub/releases/latest";
 const TAG_PAGE: &str = "https://github.com/othoryel/zhub/releases/tag/";
 
-fn release_tag(location: &str) -> Option<&str> {
-    let tag = location.strip_prefix(TAG_PAGE)?;
+fn stable_app_version(tag: &str) -> Option<semver::Version> {
     let raw = tag.strip_prefix('v')?;
     if !(2..=3).contains(&raw.split('.').count())
         || !raw.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return None;
     }
-    parse_semver_lenient(raw)?;
+    parse_semver_lenient(raw)
+}
+
+pub(crate) fn newer_stable_app_tag(current: &str, tag: &str) -> bool {
+    stable_app_version(tag).is_some() && is_newer_version(current, tag)
+}
+
+fn release_tag(location: &str) -> Option<&str> {
+    let tag = location.strip_prefix(TAG_PAGE)?;
+    stable_app_version(tag)?;
     Some(tag)
 }
 
@@ -399,11 +411,65 @@ async fn poll_page(
     Ok((current != Some(tag)).then(|| tag.to_owned()))
 }
 
-async fn fetch_zhub_latest(
+// Only a changed HEAD needs one metadata check. Never spend the API quota
+// polling an unchanged tag, nor apply another tag's metadata to this one.
+pub(crate) async fn polled_package_is_available(expected_tag: &str) -> bool {
+    let Ok(client) = build_api_client() else { return false };
+    let Ok(release) = fetch_release_latest(&client, ZHUB_REPO_API, "zhub").await else { return false };
+    release.tag_name == expected_tag
+        && crate::app_update::select(&release, ZHUB_VERSION, crate::app_update::host_target()).is_ok()
+}
+
+struct AppReleaseInfo {
+    tag: String,
+    url: String,
+    notes: String,
+    installable_tag: Option<String>,
+}
+
+fn app_release_info(
+    release: &GithubRelease,
+    current: &str,
+    target: Option<crate::app_update::PackageTarget>,
+) -> Option<AppReleaseInfo> {
+    let tag = release.tag_name.as_str();
+    stable_app_version(tag)?;
+    if release.draft || release.prerelease { return None; }
+    // Same exact platform, origin and digest contract used by download().
+    let eligible = crate::app_update::select(release, current, target).is_ok();
+    Some(AppReleaseInfo {
+        tag: tag.to_owned(),
+        url: format!("{TAG_PAGE}{tag}"),
+        notes: release.body.as_deref().map(|b| truncate_chars(b, 800)).unwrap_or_default(),
+        installable_tag: eligible.then(|| tag.to_owned()),
+    })
+}
+
+fn tag_only_info(tags: Vec<GithubTag>) -> Option<AppReleaseInfo> {
+    let (_, tag) = tags.into_iter().filter_map(|t| {
+        let version = stable_app_version(&t.name)?;
+        Some((version, t.name))
+    }).max_by(|a, b| a.0.cmp(&b.0))?;
+    Some(AppReleaseInfo {
+        tag,
+        url: "https://github.com/othoryel/zhub/tags".into(),
+        notes: String::new(),
+        // A Git tag is a discovery hint, never a package manifest.
+        installable_tag: None,
+    })
+}
+
+async fn fetch_zhub_latest(client: &reqwest::Client) -> Result<AppReleaseInfo, String> {
+    fetch_zhub_latest_from(client, ZHUB_REPO_API, ZHUB_TAGS_API).await
+}
+
+async fn fetch_zhub_latest_from(
     client: &reqwest::Client,
-) -> Result<(String, String, String), String> {
+    releases: &str,
+    tags_url: &str,
+) -> Result<AppReleaseInfo, String> {
     let resp = client
-        .get(ZHUB_REPO_API)
+        .get(releases)
         .header(reqwest::header::ACCEPT, GITHUB_ACCEPT)
         .send()
         .await
@@ -411,19 +477,8 @@ async fn fetch_zhub_latest(
 
     if resp.status().is_success() {
         if let Ok(rel) = resp.json::<GithubRelease>().await {
-            let tag = rel.tag_name.trim().to_string();
-            if !tag.is_empty() {
-                let url = if rel.html_url.trim().is_empty() {
-                    format!("https://github.com/othoryel/zhub/releases/tag/{tag}")
-                } else {
-                    rel.html_url
-                };
-                let notes = rel
-                    .body
-                    .as_deref()
-                    .map(|b| truncate_chars(b, 800))
-                    .unwrap_or_default();
-                return Ok((tag, url, notes));
+            if let Some(info) = app_release_info(&rel, ZHUB_VERSION, crate::app_update::host_target()) {
+                return Ok(info);
             }
         }
     } else if resp.status() != reqwest::StatusCode::NOT_FOUND {
@@ -432,7 +487,7 @@ async fn fetch_zhub_latest(
 
     // Fallback to tags API when releases/latest is 404 or empty
     let tags_resp = client
-        .get(ZHUB_TAGS_API)
+        .get(tags_url)
         .header(reqwest::header::ACCEPT, GITHUB_ACCEPT)
         .send()
         .await
@@ -450,14 +505,7 @@ async fn fetch_zhub_latest(
         .await
         .map_err(|e| format!("zhub tags parse failed: {e}"))?;
 
-    let first = tags
-        .into_iter()
-        .map(|t| t.name.trim().to_string())
-        .find(|n| !n.is_empty())
-        .ok_or_else(|| "No tags found for zhub".to_string())?;
-
-    let url = format!("https://github.com/othoryel/zhub/releases/tag/{first}");
-    Ok((first, url, String::new()))
+    tag_only_info(tags).ok_or_else(|| "No stable ZHub tags found".to_owned())
 }
 
 pub(super) async fn fetch_release_latest(
@@ -621,11 +669,12 @@ pub async fn check_all_updates_for_engine(
     let mut errors = Vec::new();
 
     match zhub_res {
-        Ok((tag, url, notes)) => {
-            status.zhub_update_available = is_newer_version(ZHUB_VERSION, &tag);
-            status.zhub_latest = Some(tag);
-            status.zhub_release_url = url;
-            status.zhub_release_notes = notes;
+        Ok(info) => {
+            status.zhub_update_available = is_newer_version(ZHUB_VERSION, &info.tag);
+            status.zhub_latest = Some(info.tag);
+            status.zhub_release_url = info.url;
+            status.zhub_release_notes = info.notes;
+            status.zhub_installable_tag = info.installable_tag;
         }
         Err(err) => errors.push(err),
     }
@@ -1811,7 +1860,7 @@ fn extract_singbox_from_tar_gz(archive_path: &Path) -> ZhubResult<Vec<u8>> {
     })
 }
 
-/// Downloads and installs the official SagerNet `sing-box` binary into `paths.data_dir/bin/`.
+/// Downloads and installs the `sing-box-lx` binary (with native AmneziaWG 2.0/3.x, MASQUE, XHTTP/REALITY) into `paths.data_dir/bin/`.
 pub async fn install_singbox<F>(paths: &AppPaths, mut on_progress: F) -> ZhubResult<String>
 where
     F: FnMut(DownloadProgress),
@@ -1839,7 +1888,7 @@ where
         downloaded_bytes: 0,
         total_bytes: None,
         percent: 0.0,
-        message: "Fetching latest official SagerNet/sing-box release...".to_string(),
+        message: "Fetching latest sing-box-lx release...".to_string(),
     });
 
     let api_client = build_api_client()?;
@@ -1866,7 +1915,7 @@ where
         .iter()
         .find(|a| {
             let n = a.name.to_ascii_lowercase();
-            n.starts_with("sing-box-") && n.ends_with(expected_suffix)
+            n.starts_with("sing-box-") && n.ends_with(expected_suffix) && !n.contains("legacy")
         })
         .ok_or_else(|| {
             ZhubError::NotFound(format!(
@@ -2230,8 +2279,9 @@ async fn fetch_flowseal_preset_filenames(client: &reqwest::Client) -> Result<Vec
 
 pub(crate) fn sanitize_upstream_flowseal_bat(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let mut out = String::with_capacity(normalized.len());
+    let mut lines: Vec<String> = Vec::new();
     let mut prev_blank = false;
+    let mut in_discord_voice = false;
     for line in normalized.lines() {
         let stripped = line.trim().trim_end_matches('^').trim_end();
         let compact: String = stripped.chars().filter(|c| !c.is_ascii_whitespace()).collect();
@@ -2242,22 +2292,80 @@ pub(crate) fn sanitize_upstream_flowseal_bat(raw: &str) -> String {
         if is_blank && prev_blank {
             continue;
         }
-        out.push_str(line);
-        out.push('\n');
+        let mut updated = line.to_string();
+        if updated.contains("--wf-udp-out=") && updated.contains("50000-50100") {
+            updated = updated.replace("50000-50100", "50000-65535");
+        }
+        if updated.contains("--name=\"Discord Voice\"") {
+            in_discord_voice = true;
+        } else if in_discord_voice && updated.trim_start().starts_with("--new") {
+            in_discord_voice = false;
+        } else if in_discord_voice && updated.contains("--filter-udp=19294-19344,50000-50100") {
+            updated = updated.replace("50000-50100", "50000-65535");
+        }
+        lines.push(updated);
         prev_blank = is_blank;
+    }
+
+    let has_voice = lines.iter().any(|l| l.contains("--name=\"Discord Voice\""));
+    let has_stream = lines.iter().any(|l| l.contains("--name=\"Discord Stream\""));
+    if has_voice && !has_stream {
+        if let Some(media_idx) = lines.iter().position(|l| l.contains("--name=\"Discord Media\"")) {
+            let block = [
+                "--name=\"Discord Stream\" ^",
+                "--filter-udp=19294-19344,50000-50100 ^",
+                "--filter-l7=unknown ^",
+                "--out-range=-n4 ^",
+                "--payload=unknown ^",
+                "--lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6 ^",
+                "--new ^",
+                "",
+            ];
+            for (offset, entry) in block.iter().enumerate() {
+                lines.insert(media_idx + offset, (*entry).to_string());
+            }
+        }
+    }
+
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
     }
     out
 }
 
 fn normalize_strategy_for_compare(raw: &str) -> String {
-    raw.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .lines()
-        .map(|l| l.trim_end())
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim_end()
-        .to_string()
+    let mut out: Vec<String> = Vec::new();
+    let mut prev_blank = false;
+    let mut skipping_discord_stream = false;
+    for raw_line in raw.replace("\r\n", "\n").replace('\r', "\n").lines() {
+        let mut line = raw_line.trim_end().to_string();
+        if skipping_discord_stream {
+            if line.trim_start().starts_with("--new") {
+                skipping_discord_stream = false;
+            }
+            continue;
+        }
+        if line.contains("--name=\"Discord Stream\"") {
+            skipping_discord_stream = true;
+            continue;
+        }
+        if line.contains("--wf-udp-out=") && line.contains("50000-65535") {
+            line = line.replace("50000-65535", "50000-50100");
+        } else if line.contains("--filter-udp=19294-19344,50000-65535") {
+            line = line.replace("50000-65535", "50000-50100");
+        }
+        let is_blank = line.trim().is_empty();
+        if is_blank && prev_blank {
+            continue;
+        }
+        out.push(line);
+        prev_blank = is_blank;
+    }
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
 }
 
 fn flowseal_preset_stem(filename: &str) -> &str {
@@ -2543,6 +2651,124 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn flowseal_compare_ignores_zhub_discord_overlay_and_detects_real_changes() {
+        let upstream = "\
+start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterTCP% --wf-udp-out=443,19294-19344,50000-50100,%GameFilterUDP% %YoutubeWSOptions% ^\n\
+\n\
+--name=\"Discord Voice\" ^\n\
+--filter-udp=19294-19344,50000-50100 ^\n\
+--filter-l7=discord,stun ^\n\
+--payload=discord_ip_discovery,stun ^\n\
+--lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6 ^\n\
+--new ^\n\
+\n\
+--name=\"Discord Media\" ^\n\
+--filter-tcp=443 ^\n\
+--lua-desync=multisplit:pos=1 ^\n\
+--new ^\n";
+
+        let patched = sanitize_upstream_flowseal_bat(upstream);
+        assert!(patched.contains("--wf-udp-out=443,19294-19344,50000-65535"));
+        assert!(patched.contains("--filter-udp=19294-19344,50000-65535"));
+        assert!(patched.contains("--name=\"Discord Stream\""));
+        assert_eq!(
+            normalize_strategy_for_compare(&patched),
+            normalize_strategy_for_compare(upstream),
+        );
+
+        let changed = upstream.replace("repeats=6", "repeats=8");
+        assert_ne!(
+            normalize_strategy_for_compare(&patched),
+            normalize_strategy_for_compare(&changed),
+        );
+    }
+
+    #[test]
+    fn app_update_contract_requires_matching_host_package_and_digest() {
+        use crate::app_update::PackageTarget::{LinuxX64, WindowsX64};
+        let tag = "v1.2.4";
+        let name = "ZHub-1.2.4-Setup-x64.exe";
+        let url = format!("https://github.com/othoryel/zhub/releases/download/{tag}/{name}");
+        let mut release: GithubRelease = serde_json::from_value(serde_json::json!({
+            "tag_name": tag, "html_url": "https://example.invalid",
+            "assets": [{"name": name, "browser_download_url": url, "digest": format!("sha256:{}", "a".repeat(64))}]
+        })).unwrap();
+        let info = |r: &GithubRelease, platform| app_release_info(r, "1.2.3", platform).unwrap();
+        assert_eq!(info(&release, Some(WindowsX64)).installable_tag.as_deref(), Some(tag));
+        assert_eq!(info(&release, Some(WindowsX64)).url, format!("{TAG_PAGE}{tag}"));
+        assert!(info(&release, Some(LinuxX64)).installable_tag.is_none());
+        assert!(info(&release, None).installable_tag.is_none());
+        release.assets[0].digest = None;
+        assert!(info(&release, Some(WindowsX64)).installable_tag.is_none());
+        release.assets.clear();
+        let found = info(&release, Some(WindowsX64));
+        assert_eq!(found.tag, tag);
+        assert!(found.installable_tag.is_none());
+        let linux_name = "ZHub-1.2.4-Linux-x86_64.tar.gz";
+        release.assets.push(GithubAsset {
+            name: linux_name.into(),
+            browser_download_url: format!("https://github.com/othoryel/zhub/releases/download/{tag}/{linux_name}"),
+            digest: Some(format!("sha256:{}", "b".repeat(64))),
+        });
+        assert_eq!(info(&release, Some(LinuxX64)).installable_tag.as_deref(), Some(tag));
+        assert!(info(&release, Some(WindowsX64)).installable_tag.is_none());
+        release.prerelease = true;
+        assert!(app_release_info(&release, "1.2.3", Some(WindowsX64)).is_none());
+        release.prerelease = false;
+        release.draft = true;
+        assert!(app_release_info(&release, "1.2.3", Some(WindowsX64)).is_none());
+    }
+
+    #[tokio::test]
+    async fn app_update_contract_http_fallback_does_not_authorize_an_installer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Isolated HTTP metadata; the real package URL is never requested or executed.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (endpoint, status, body) in [
+                ("/latest", "404 Not Found", "{}"),
+                ("/tags", "200 OK", r#"[{"name":"v2.0.0-rc.1"},{"name":"v1.2.4"}]"#),
+                ("/latest", "200 OK", r#"{"tag_name":"v1.2.4","assets":[]}"#),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    assert!(header.len() < 4096);
+                    header.push(socket.read_u8().await.unwrap());
+                }
+                assert!(String::from_utf8(header).unwrap().starts_with(&format!("GET {endpoint} ")));
+                socket.write_all(format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ).as_bytes()).await.unwrap();
+            }
+        });
+        crate::init_crypto_provider();
+        let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
+        let latest = format!("{base}/latest");
+        let tags = format!("{base}/tags");
+        let first = fetch_zhub_latest_from(&client, &latest, &tags).await.unwrap();
+        assert_eq!(first.tag, "v1.2.4");
+        assert!(first.url.ends_with("/tags") && first.installable_tag.is_none());
+        let second = fetch_zhub_latest_from(&client, &latest, &tags).await.unwrap();
+        assert_eq!(second.tag, "v1.2.4");
+        assert!(second.url.ends_with("/releases/tag/v1.2.4") && second.installable_tag.is_none());
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn app_update_contract_tags_are_only_discovery_hints() {
+        let tags = ["v9.0.0-beta.1", "nightly", "v1.3", "v1.2.4", "v1.2.10"]
+            .into_iter().map(|name| GithubTag { name: name.into() }).collect();
+        let found = tag_only_info(tags).unwrap();
+        assert_eq!(found.tag, "v1.3");
+        assert_eq!(found.url, "https://github.com/othoryel/zhub/tags");
+        assert!(found.installable_tag.is_none());
+        assert!(tag_only_info(vec![GithubTag { name: "v9.0-rc.2".into() }]).is_none());
+    }
 
     #[tokio::test]
     async fn release_poll_uses_only_head_and_respects_rate_limits() {
@@ -3149,6 +3375,8 @@ mod tests {
         // Archive preference: Linux prefers .tar.gz, Windows prefers .zip
         let rel = GithubRelease {
             tag_name: "v72.13".to_string(),
+            draft: false,
+            prerelease: false,
             html_url: String::new(),
             body: None,
             assets: vec![

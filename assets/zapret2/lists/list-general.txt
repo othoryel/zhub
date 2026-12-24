@@ -58,3 +58,6 @@ localizeapi.com
 klipy.com
 live-video.net
 googlevideo.com
+web.telegram.org
+telegram.org
+t.me

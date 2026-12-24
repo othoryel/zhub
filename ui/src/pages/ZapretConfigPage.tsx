@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -285,6 +285,7 @@ function zapretUiCopy(lang: ResolvedLang, isLinux: boolean) {
         customDomainsLabel: 'Адреса ваших сайтов (по одному в строке или через запятую, без https://)',
         customDomainsPlaceholder: 'instagram.com\nx.com\nntc.party',
         invalidDomainsHint: 'Пропущены некорректные адреса:',
+        gamesDisabled: 'Игровые правила не будут работать. В настройках игр включите GameFilter и выберите активный режим IPSet.',
         noTargetsWarning: 'Отметьте хотя бы один пункт выше или впишите свой сайт.',
         step3Title: 'Шаг 3 — Как спрятать обманку от самого сайта',
         step3Hint: 'Обманка нужна только для фильтра провайдера. Настоящему сайту она может помешать — здесь выбирается способ, как сделать так, чтобы сайт её проигнорировал.',
@@ -495,6 +496,7 @@ function zapretUiCopy(lang: ResolvedLang, isLinux: boolean) {
         customDomainsLabel: 'Extra domains (one per line or comma-separated)',
         customDomainsPlaceholder: 'instagram.com\nx.com',
         invalidDomainsHint: 'Skipped invalid domains:',
+        gamesDisabled: 'Game rules are inactive. Enable GameFilter and select an active IPSet mode in game settings.',
         noTargetsWarning: 'Select at least one service or enter a valid custom domain.',
         step3Title: 'Step 3 — Decoy masking (Fooling)',
         step3Hint: 'Makes the destination server ignore the decoy packet while DPI accepts it.',
@@ -689,7 +691,7 @@ function describeRuleHuman(lang: ResolvedLang, rule: ZapretRule, isLinux: boolea
   return body ? `${prefix}${head} · ${body}` : `${prefix}${head}`;
 }
 
-function buildZapret2Preset(opts: BuilderState): string {
+export function buildZapret2Preset(opts: BuilderState): string {
   // Exact blob aliases verified from assets/zapret2/lua/blobs.lua
   const blobMap: Record<
     BuilderFakePacket,
@@ -778,12 +780,10 @@ function buildZapret2Preset(opts: BuilderState): string {
     }
   };
 
-  const wfTcp = opts.targets.discord
-    ? '80,443,2053,2083,2087,2096,8443,%GameFilterTCP%'
-    : '80,443,%GameFilterTCP%';
-  const wfUdp = opts.targets.discord
-    ? '443,19294-19344,50000-50100,%GameFilterUDP%'
-    : '443,%GameFilterUDP%';
+  const wfTcp = (opts.targets.discord ? '80,443,2053,2083,2087,2096,8443' : '80,443')
+    + (opts.targets.games ? ',%GameFilterTCP%' : '');
+  const wfUdp = (opts.targets.discord ? '443,19294-19344,50000-50100' : '443')
+    + (opts.targets.games ? ',%GameFilterUDP%' : '');
 
   const header: string[] = [
     `--wf-tcp-out=${wfTcp} --wf-udp-out=${wfUdp} ^`,
@@ -902,7 +902,7 @@ function buildZapret2Preset(opts: BuilderState): string {
   return bodyLines.join('\n');
 }
 
-function buildZapret1Config(opts: BuilderState): ZapretConfig {
+export function buildZapret1Config(opts: BuilderState): ZapretConfig {
   const v1FakeMap: Record<BuilderFakePacket, { tls: string; quic: string; udp: string }> = {
     tls_google: {
       tls: 'tls_clienthello_www_google_com.bin',
@@ -1116,6 +1116,12 @@ function buildZapret1Config(opts: BuilderState): ZapretConfig {
   };
 }
 
+// The importer reads asset basenames. Keep machine-specific paths (including spaces)
+// out of the strategy text and let the backend resolve them for the current OS.
+export function buildZapret1Import(cfg: ZapretConfig): string {
+  return generateLocalPreviews(cfg, '/opt/zapret').linux;
+}
+
 function resolveZapretBaseDir(installDir?: string): string {
   const cleaned = installDir?.trim().replace(/[\\/]+$/, '');
   return cleaned || '/var/lib/zhub/zapret';
@@ -1264,6 +1270,7 @@ export function ZapretConfigPage({
   initialStrategyId = null,
   onConsumedInitialStrategy,
 }: ZapretConfigPageProps = {}) {
+  const fieldPrefix = useId();
   const state = useZhubStore((s) => s.state);
   const lang = useZhubStore((s) => s.lang);
   const applyState = useZhubStore((s) => s.applyState);
@@ -1580,12 +1587,7 @@ export function ZapretConfigPage({
         nextState = await api.importStrategy(slug, z2Text, applyNow);
       } else {
         const cfg = buildZapret1Config(builder);
-        if (applyNow) {
-          const rendered = generateLocalPreviews(cfg, state?.zapret_install.install_dir).linux;
-          nextState = await api.importStrategy(slug, rendered, true);
-        } else {
-          nextState = await api.saveCustomStrategy(slug, cfg);
-        }
+        nextState = await api.importStrategy(slug, buildZapret1Import(cfg), applyNow);
       }
       applyState(nextState);
       showToast(applyNow ? ui.builderCreatedApplied : ui.builderSavedToList, 'ok');
@@ -2146,6 +2148,13 @@ export function ZapretConfigPage({
               </div>
             )}
 
+            {builder.engine === 'zapret2' && builder.targets.games &&
+              (state?.game_settings?.game_filter_mode === 'disabled' || state?.game_settings?.ipset_mode === 'none') && (
+                <div role="status" className="text-[12.5px] text-[var(--status-warn)] flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.6} />
+                  <span>{ui.gamesDisabled}</span>
+                </div>
+              )}
             {!builderHasAnyTarget && (
               <div className="text-[12.5px] text-[var(--status-warn)] flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.6} />
@@ -2475,10 +2484,10 @@ export function ZapretConfigPage({
                 {/* Primary cross-platform fields: Ports TCP, Ports UDP, Mode Filter */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                   <div>
-                    <label className="block text-[12px] font-medium text-[var(--text-primary)] mb-1.5">
+                    <label htmlFor={`${fieldPrefix}-tcp`} className="block text-[12px] font-medium text-[var(--text-primary)] mb-1.5">
                       {t(lang, 'zapret.portsTcp')}
                     </label>
-                    <input
+                    <input id={`${fieldPrefix}-tcp`}
                       type="text"
                       value={config.nfqws_ports_tcp}
                       onChange={(e) => updateField('nfqws_ports_tcp', e.target.value)}
@@ -2492,10 +2501,10 @@ export function ZapretConfigPage({
                   </div>
 
                   <div>
-                    <label className="block text-[12px] font-medium text-[var(--text-primary)] mb-1.5">
+                    <label htmlFor={`${fieldPrefix}-udp`} className="block text-[12px] font-medium text-[var(--text-primary)] mb-1.5">
                       {t(lang, 'zapret.portsUdp')}
                     </label>
-                    <input
+                    <input id={`${fieldPrefix}-udp`}
                       type="text"
                       value={config.nfqws_ports_udp}
                       onChange={(e) => updateField('nfqws_ports_udp', e.target.value)}
@@ -2546,10 +2555,10 @@ export function ZapretConfigPage({
                     ] as const
                   ).map(([field, labelKey, desc]) => (
                     <div key={field}>
-                      <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1.5">
+                      <label htmlFor={`${fieldPrefix}-${field}`} className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1.5">
                         {t(lang, labelKey)}
                       </label>
-                      <input
+                      <input id={`${fieldPrefix}-${field}`}
                         type="number"
                         min={0}
                         value={config[field]}
@@ -3006,10 +3015,10 @@ export function ZapretConfigPage({
                                 </div>
 
                                 <div>
-                                  <label className="block text-[12px] font-medium text-[var(--text-primary)] mb-1.5">
+                                  <label htmlFor={`${fieldPrefix}-rule-${idx}-ttl`} className="block text-[12px] font-medium text-[var(--text-primary)] mb-1.5">
                                     {t(lang, 'zapret.ttl')}
                                   </label>
-                                  <input
+                                  <input id={`${fieldPrefix}-rule-${idx}-ttl`}
                                     type="number"
                                     value={rule.ttl ?? ''}
                                     onChange={(e) =>

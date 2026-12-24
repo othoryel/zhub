@@ -6,6 +6,8 @@ ZapretHub (ZHub) runs Zapret 2 and a VPN on Windows and Arch Linux. Choose a rou
 
 [Windows 1.2.2](https://github.com/othoryel/zhub/releases/tag/v1.2.2) · [Linux 1.2.2](https://github.com/othoryel/zhub/releases/tag/v1.2.2) · [Changelog](CHANGELOG.md)
 
+The local 1.2.3 candidate is unpublished. The download links and checksums on this page refer to 1.2.2.
+
 **Updates since 1.1.** ZHub checks stable releases on startup and every two minutes (less often after network errors), downloads the package and verifies its SHA-256 against GitHub. Select Install in the notification or Update ZHub in Settings. Installation may interrupt connections. Windows uses Setup even from Portable. Linux requires a system installation in /usr/local/bin and pkexec. From 1.2.0, the Linux updater restarts the interface on success. Restart manually when upgrading from earlier builds. Upgrade from the original 1.1 build or earlier manually once.
 
 When updating from Portable, Setup launches the newly installed copy from `%LOCALAPPDATA%\Programs\ZHub` if “Launch ZHub” is selected and the Windows elevation prompt is accepted. The original portable folder is not replaced. If you start Setup separately (for example, from Explorer), quit the old portable copy from the tray first.
@@ -77,6 +79,8 @@ The dashboard shows session time and total tunnel traffic. These screenshots use
 
 ## Troubleshooting
 
+[How to open a VPN profile from a file and troubleshoot import errors](docs/vpn-file-import.en.md).
+
 | Problem | What to check |
 | --- | --- |
 | A site won't load | Open **Services** to check DNS, TCP and TLS. HTTP 404 means the server replied. ZHub checks separately for known ISP block pages. |
@@ -96,7 +100,7 @@ On iPhone, open the `https://t.me/proxy?...` link in Telegram and confirm the co
 <details>
 <summary>Back up your profiles and rules before updating</summary>
 
-Open **Settings → Backup → Create**, choose a password and download the `.zhub` file. You'll need both the file and the password to restore it. Restoring replaces your current settings and rules.
+Open **Settings → Backup → Create**, choose a password and download the `.zhub` file. You'll need both the file and the password to restore it. Restoring replaces your current settings and rules. If the backup includes a VPN profile list, it replaces your current list rather than merging with it. An empty list clears your existing profiles.
 
 The earlier Python app used a different version sequence. If you're running 2.0, [download ZHub 1.2.0 manually](https://github.com/othoryel/zhub/releases).
 

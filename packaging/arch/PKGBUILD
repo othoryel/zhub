@@ -1,6 +1,6 @@
 # Maintainer: othoryel <https://github.com/othoryel/zhub>
 pkgname=zhub
-pkgver=1.2.2
+pkgver=1.3.0
 pkgrel=1
 pkgdesc='Zapret 2, VPN & TG WS Proxy Controller'
 arch=('x86_64' 'aarch64')
@@ -88,6 +88,13 @@ package() {
     "${pkgdir}/usr/share/applications/zhub.desktop"
   install -Dm644 assets/zhub.svg \
     "${pkgdir}/usr/share/icons/hicolor/scalable/apps/zhub.svg"
+
+  # Keep the relative paths mentioned by the top-level third-party notice.
+  local notice
+  for notice in THIRD_PARTY_NOTICES.md assets/zapret2/licenses/Flowseal-LICENSE.txt assets/zapret2/licenses/Zapret2-LICENSE.txt; do
+    [[ -s "$notice" ]] || { printf 'Missing or empty license notice: %s\n' "$notice" >&2; return 1; }
+    install -Dm644 "$notice" "${pkgdir}/usr/share/licenses/${pkgname}/$notice" || return 1
+  done
 
   if [[ -f LICENSE ]]; then
     install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"

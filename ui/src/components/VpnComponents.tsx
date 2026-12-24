@@ -25,25 +25,12 @@ export function VpnComponents() {
   const items = [
     {
       id: 'singbox',
-      name: 'sing-box',
-      repo: 'SagerNet/sing-box',
+      name: 'sing-box-lx',
+      repo: 'Leadaxe/sing-box-lx',
       present: state?.capabilities.singbox_found,
       note: ru
-        ? 'Для подписок, WireGuard и маршрутизации приложений. Загрузка с GitHub с проверкой SHA-256.'
-        : 'Subscriptions, WireGuard and app routing. Verified GitHub download.',
-    },
-    {
-      id: 'amneziawg',
-      name: 'AmneziaWG',
-      repo: linux ? 'amnezia-vpn/amneziawg-tools' : 'amnezia-vpn/amneziawg-windows-client',
-      present: state?.capabilities.amneziawg_found,
-      note: linux
-        ? ru
-          ? 'Для профилей AmneziaWG. Фоновая установка из репозитория. Сборку AUR нужно подтвердить в терминале.'
-          : 'AmneziaWG profiles. Background repository install. Review AUR builds in a terminal.'
-        : ru
-          ? 'Для профилей AmneziaWG. Установка в фоне после проверки SHA-256.'
-          : 'AmneziaWG profiles. Installs in the background after SHA-256 verification.',
+        ? 'Для подписок, нативного AmneziaWG (1.0–3.x), WireGuard, Xray и маршрутизации приложений. Загрузка с GitHub с проверкой SHA-256.'
+        : 'Subscriptions, native AmneziaWG (1.0–3.x), WireGuard, Xray and app routing. Verified GitHub download.',
     },
     {
       id: 'openvpn',

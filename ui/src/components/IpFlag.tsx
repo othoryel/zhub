@@ -6,7 +6,7 @@ import { Tooltip } from './ui';
 
 const icons = import.meta.glob<string>('../../node_modules/country-flag-icons/3x2/*.svg', {
   eager: true,
-  query: '?inline',
+  query: '?url&no-inline',
   import: 'default',
 });
 

@@ -1,4 +1,7 @@
+export type AppUpdateMethod = 'native' | 'package_manager' | 'manual' | 'missing_pkexec';
+
 export interface Capabilities {
+  app_update_method?: AppUpdateMethod;
   zapret: boolean;
   vpn: boolean;
   is_admin: boolean;
@@ -80,6 +83,8 @@ export interface DownloadProgress {
 }
 
 export interface PingResult {
+  target?: string;
+  method?: string;
   ok: boolean;
   ms: number | null;
   error: string;
@@ -96,6 +101,7 @@ export interface VpnProfileSummary {
   source_group?: string | null;
   subscription_id?: string | null;
   source_host?: string | null;
+  native_only?: boolean | null;
 }
 
 export interface AppRouteRule {
@@ -231,6 +237,7 @@ export interface UpdateStatus {
   zhub_current: string;
   zhub_latest: string | null;
   zhub_update_available: boolean;
+  zhub_installable_tag?: string | null;
   zhub_release_url: string;
   zhub_release_notes: string;
   zapret_installed: string | null;
@@ -382,12 +389,20 @@ export interface UiPrefsPatch {
   effect_mode?: string;
 }
 
+export interface ConflictTarget {
+  name: string;
+  pid?: number | null;
+  service?: string | null;
+  process?: string;
+}
+
 export interface DiagnosticItem {
   id: string;
   label: string;
   ok: boolean;
   detail: string;
   severity: 'ok' | 'warn' | 'error' | 'info' | string;
+  targets?: ConflictTarget[];
 }
 
 export interface DiagnosticReport {
@@ -518,6 +533,8 @@ export interface GameTestReport {
   items: GameProbeItem[];
 }
 
+export type TgProxyCfMode = 'fallback' | 'priority' | 'only';
+
 export interface TgProxySettings {
   enabled: boolean;
   host: string;
@@ -525,6 +542,11 @@ export interface TgProxySettings {
   secret: string;
   fallback_cfproxy: boolean;
   custom_cf_domains: string[];
+  cf_mode: TgProxyCfMode | string;
+  media_via_cf: boolean;
+  cf_no_secure: boolean;
+  cf_worker_domains: string[];
+  disable_tcp_fallback: boolean;
   tele2drive_bridge: boolean;
 }
 
@@ -542,6 +564,11 @@ export interface TgProxySettingsPatch {
   secret?: string;
   fallback_cfproxy?: boolean;
   custom_cf_domains?: string[];
+  cf_mode?: TgProxyCfMode | string;
+  media_via_cf?: boolean;
+  cf_no_secure?: boolean;
+  cf_worker_domains?: string[];
+  disable_tcp_fallback?: boolean;
   tele2drive_bridge?: boolean;
 }
 
@@ -590,6 +617,60 @@ export interface AutostartReport {
   detail: string;
 }
 
+export interface SubProxyEntryView {
+  id: string;
+  name: string;
+  source_host: string;
+  hwid: string;
+  local_url: string;
+  lan_url: string | null;
+  created_at: number;
+  request_count: number;
+}
+
+export interface DeviceIdentity {
+  label: string;
+  hwid: string;
+  user_agent: string;
+  device_os: string;
+  ver_os: string;
+  device_model: string;
+  extra_headers: Record<string, string>;
+  captured_at: number;
+  source_ip: string | null;
+}
+
+export interface CaptureSessionStatus {
+  active: boolean;
+  capture_url: string | null;
+  lan_ip: string | null;
+  port: number | null;
+  expires_at: number | null;
+  captured: DeviceIdentity | null;
+  last_browser_hit: string | null;
+}
+
+export interface SubProxyStatus {
+  running: boolean;
+  port: number;
+  allow_lan: boolean;
+  lan_ip: string | null;
+  entries: SubProxyEntryView[];
+  spoof_enabled: boolean;
+  spoof_identity: DeviceIdentity | null;
+}
+
+export interface SubProxyCreateResult {
+  entry: SubProxyEntryView;
+  status: SubProxyStatus;
+}
+
+export interface SubProxySyncPayload {
+  sync_uri: string;
+  name: string;
+  hwid: string;
+}
+
 export interface AppState {
   version: string;
   platform: 'windows' | 'linux' | string;
@@ -632,6 +713,7 @@ export interface AppState {
   ratings: Record<string, StrategyRating>;
   scan: ScanProgress;
   profiles: VpnProfileSummary[];
+  masque_status?: 'h3' | 'h2' | 'reconnecting' | null;
   active_profile: string | null;
   rules: AppRouteRule[];
   default_route: 'vpn' | 'direct' | string;
@@ -654,6 +736,19 @@ export interface AppState {
   game_fixes_catalog: GameFixPreset[];
   available_fakes: string[];
   tg_proxy: TgProxyStatus;
+}
+
+/** Secret-free local format metadata, not proof of a working connection. */
+export interface LocalProfilePreview {
+  format: 'wireguard' | 'amneziawg';
+  engine: 'sing-box' | 'AmneziaWG';
+  combined_eligible: boolean;
+  address_count: number;
+  route_count: number;
+  default_ipv4: boolean;
+  default_ipv6: boolean;
+  dns_explicit: boolean;
+  mtu: number | null;
 }
 
 export interface ImportVpnResult {
@@ -714,4 +809,15 @@ export interface CustomEndpointProbeResult {
   udp_detail: string;
   failure_stage: string;
   summary: string;
+}
+
+export interface WarpGeneratorOptions {
+  variant?: 'awg1' | 'awg2' | 'awg3' | 'wireguard';
+  server?: 'def' | 'FL' | 'NL' | 'PL' | 'LV' | 'DE' | 'EE' | 'RU' | 'lteFL' | 'ltePL' | 'lteDE';
+  dns?: 'cf' | 'malw' | 'bezmezhau' | 'geohide' | 'geodema' | 'google';
+  mtu?: number;
+  ipv6?: boolean;
+  keepalive?: number;
+  custom_sni?: string;
+  custom_i1?: string;
 }

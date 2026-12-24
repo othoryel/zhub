@@ -127,6 +127,8 @@ export function TelegramPage() {
   const [switchingBind, setSwitchingBind] = useState(false);
   const [saving, setSaving] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
+  const [firewallRuleActive, setFirewallRuleActive] = useState<boolean | null>(null);
+  const [firewallBusy, setFirewallBusy] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const copy = useMemo(() => telegramCopy(lang), [lang]);
@@ -135,19 +137,42 @@ export function TelegramPage() {
   const [cfFallbackDraft, setCfFallbackDraft] = useState<boolean>(
     tg?.settings.fallback_cfproxy ?? true,
   );
+  const [cfModeDraft, setCfModeDraft] = useState<string>(tg?.settings.cf_mode ?? 'fallback');
+  const [mediaViaCfDraft, setMediaViaCfDraft] = useState<boolean>(
+    tg?.settings.media_via_cf ?? true,
+  );
+  const [cfNoSecureDraft, setCfNoSecureDraft] = useState<boolean>(
+    tg?.settings.cf_no_secure ?? false,
+  );
+  const [disableTcpDraft, setDisableTcpDraft] = useState<boolean>(
+    tg?.settings.disable_tcp_fallback ?? false,
+  );
   const [cfDomainsDraft, setCfDomainsDraft] = useState<string>(
     (tg?.settings.custom_cf_domains ?? []).join(', '),
+  );
+  const [cfWorkersDraft, setCfWorkersDraft] = useState<string>(
+    (tg?.settings.cf_worker_domains ?? []).join(', '),
   );
 
   useEffect(() => {
     if (!tg) return;
     setPortDraft(String(tg.settings.port));
     setCfFallbackDraft(tg.settings.fallback_cfproxy);
+    setCfModeDraft(tg.settings.cf_mode || 'fallback');
+    setMediaViaCfDraft(tg.settings.media_via_cf ?? true);
+    setCfNoSecureDraft(tg.settings.cf_no_secure ?? false);
+    setDisableTcpDraft(tg.settings.disable_tcp_fallback ?? false);
     setCfDomainsDraft(tg.settings.custom_cf_domains.join(', '));
+    setCfWorkersDraft((tg.settings.cf_worker_domains ?? []).join(', '));
   }, [
     tg?.settings.port,
     tg?.settings.fallback_cfproxy,
+    tg?.settings.cf_mode,
+    tg?.settings.media_via_cf,
+    tg?.settings.cf_no_secure,
+    tg?.settings.disable_tcp_fallback,
     tg?.settings.custom_cf_domains.join(','),
+    (tg?.settings.cf_worker_domains ?? []).join(','),
   ]);
 
   useEffect(() => {
@@ -156,23 +181,50 @@ export function TelegramPage() {
     };
   }, []);
 
+  const isLanModeEarly = tg?.host === '0.0.0.0' || tg?.host === '::';
+  useEffect(() => {
+    if (state?.platform !== 'windows' || !isLanModeEarly) return;
+    let cancelled = false;
+    void api
+      .phoneProxyRuleStatus()
+      .then((active) => {
+        if (!cancelled) setFirewallRuleActive(active);
+      })
+      .catch(() => {
+        if (!cancelled) setFirewallRuleActive(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [state?.platform, isLanModeEarly, tg?.running, tg?.port]);
+
   if (!state || !tg) return null;
 
   const configureFirewall = async (allow: boolean) => {
+    if (firewallBusy) return;
+    setFirewallBusy(true);
     try {
       await api.phoneProxyRule(allow);
+      const active = await api.phoneProxyRuleStatus().catch(() => allow);
+      setFirewallRuleActive(active);
       showToast(
         allow
           ? ru
-            ? 'Разрешено только в частной сети Windows'
-            : 'Allowed on private Windows networks only'
+            ? 'Правило брандмауэра добавлено (только частная сеть)'
+            : 'Firewall rule added (private network only)'
           : ru
-            ? 'Правило удалено'
-            : 'Rule removed',
+            ? 'Правило брандмауэра удалено'
+            : 'Firewall rule removed',
         'ok',
       );
     } catch (e) {
+      void api
+        .phoneProxyRuleStatus()
+        .then(setFirewallRuleActive)
+        .catch(() => {});
       showToast(String(e), 'error');
+    } finally {
+      setFirewallBusy(false);
     }
   };
 
@@ -190,11 +242,20 @@ export function TelegramPage() {
     .split(/[\s,;]+/)
     .map((d) => d.trim().toLowerCase())
     .filter(Boolean);
+  const normalizedWorkers = cfWorkersDraft
+    .split(/[\s,;]+/)
+    .map((d) => d.trim().toLowerCase())
+    .filter(Boolean);
 
   const isDirty =
     parsedPort !== tg.settings.port ||
     cfFallbackDraft !== tg.settings.fallback_cfproxy ||
-    normalizedDomains.join(',') !== tg.settings.custom_cf_domains.join(',');
+    cfModeDraft !== (tg.settings.cf_mode || 'fallback') ||
+    mediaViaCfDraft !== (tg.settings.media_via_cf ?? true) ||
+    cfNoSecureDraft !== (tg.settings.cf_no_secure ?? false) ||
+    disableTcpDraft !== (tg.settings.disable_tcp_fallback ?? false) ||
+    normalizedDomains.join(',') !== tg.settings.custom_cf_domains.join(',') ||
+    normalizedWorkers.join(',') !== (tg.settings.cf_worker_domains ?? []).join(',');
 
   const handleSwitchBindHost = async (nextHost: '0.0.0.0' | '127.0.0.1') => {
     if (switchingBind || tg.settings.host === nextHost) return;
@@ -245,7 +306,12 @@ export function TelegramPage() {
       await updateTgProxySettings({
         port: parsedPort,
         fallback_cfproxy: cfFallbackDraft,
+        cf_mode: cfModeDraft,
+        media_via_cf: mediaViaCfDraft,
+        cf_no_secure: cfNoSecureDraft,
+        disable_tcp_fallback: disableTcpDraft,
         custom_cf_domains: normalizedDomains,
+        cf_worker_domains: normalizedWorkers,
       });
     } finally {
       setSaving(false);
@@ -360,8 +426,22 @@ export function TelegramPage() {
               <div className="flex items-start gap-2.5 min-w-0 flex-1">
                 <Shield className="w-4 h-4 text-[var(--text-tertiary)] shrink-0 mt-0.5" strokeWidth={1.6} aria-hidden="true" />
                 <div className="min-w-0">
-                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                    {copy.firewallTitle}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                      {copy.firewallTitle}
+                    </span>
+                    {firewallRuleActive === true ? (
+                      <StatusBadge
+                        tone="ok"
+                        dot
+                        label={ru ? 'Правило активно' : 'Rule active'}
+                      />
+                    ) : firewallRuleActive === false ? (
+                      <StatusBadge
+                        tone="muted"
+                        label={ru ? 'Не добавлено' : 'Not added'}
+                      />
+                    ) : null}
                   </div>
                   <p className="text-[12px] text-[var(--text-tertiary)] mt-0.5 leading-snug">
                     {copy.firewallDesc}
@@ -369,17 +449,38 @@ export function TelegramPage() {
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={!running || !lanIp}
-                  onClick={() => void configureFirewall(true)}
-                >
-                  {copy.firewallAllow}
-                </Button>
+                {!running ? (
+                  <Tooltip
+                    content={
+                      ru
+                        ? 'Сначала включите Telegram WS Proxy'
+                        : 'Start Telegram WS Proxy first'
+                    }
+                  >
+                    <span>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled
+                      >
+                        {copy.firewallAllow}
+                      </Button>
+                    </span>
+                  </Tooltip>
+                ) : (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={firewallBusy || !lanIp}
+                    onClick={() => void configureFirewall(true)}
+                  >
+                    {copy.firewallAllow}
+                  </Button>
+                )}
                 <Button
                   variant="ghost"
                   size="sm"
+                  disabled={firewallBusy || firewallRuleActive === false}
                   onClick={() => void configureFirewall(false)}
                 >
                   {copy.firewallRemove}
@@ -492,7 +593,156 @@ export function TelegramPage() {
         </div>
       </SectionCard>
 
-      {/* Card 2: Clean Connection Setup & Unblurred Parameters */}
+      {/* Card 2: TSPU & Cloudflare Bypass Settings */}
+      <Disclosure
+        variant="card"
+        icon={<Sliders className="w-4 h-4 text-[var(--accent)]" strokeWidth={1.6} aria-hidden="true" />}
+        title={ru ? 'Обход ТСПУ и Cloudflare' : 'TSPU Bypass & Cloudflare'}
+        subtitle={
+          ru
+            ? `Режим: ${cfModeDraft === 'only' ? 'Только CF' : cfModeDraft === 'priority' ? 'Приоритет CF' : 'Авто'}${mediaViaCfDraft ? ' · Медиа через CF' : ''} — маршрутизация, фикс картинок и Worker-домены.`
+            : `Mode: ${cfModeDraft === 'only' ? 'CF Only' : cfModeDraft === 'priority' ? 'CF Priority' : 'Auto'}${mediaViaCfDraft ? ' · Media via CF' : ''} — routing, media fix, and Worker domains.`
+        }
+      >
+        <div className="divide-y divide-[var(--border-subtle)]">
+          {/* Routing mode */}
+          <div className="px-4 py-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                  {ru ? 'Режим маршрутизации Cloudflare' : 'Cloudflare routing mode'}
+                </div>
+                <p className="text-[12px] text-[var(--text-tertiary)] mt-0.5 leading-snug">
+                  {ru
+                    ? 'Если провайдер блокирует прямой WebSocket Telegram — переключите на «Приоритет CF» или «Только CF».'
+                    : 'If your ISP blocks direct Telegram WebSocket, switch to CF Priority or CF Only.'}
+                </p>
+              </div>
+              <Tabs
+                variant="segmented"
+                size="sm"
+                ariaLabel={ru ? 'Режим маршрутизации Cloudflare' : 'Cloudflare routing mode'}
+                value={cfModeDraft}
+                onChange={setCfModeDraft}
+                items={[
+                  { id: 'fallback', label: ru ? 'Авто' : 'Auto' },
+                  { id: 'priority', label: ru ? 'Приоритет CF' : 'CF Priority' },
+                  { id: 'only', label: ru ? 'Только CF' : 'CF Only' },
+                ]}
+              />
+            </div>
+          </div>
+
+          {/* 2x2 grouped toggle cards */}
+          <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/45 p-3">
+              <Switch
+                checked={mediaViaCfDraft}
+                onChange={setMediaViaCfDraft}
+                ariaLabel={ru ? 'Картинки и медиа через Cloudflare' : 'Route media via Cloudflare'}
+                label={ru ? 'Медиа и фото через CF (фикс ТСПУ)' : 'Media & photos via CF (TSPU fix)'}
+                description={
+                  ru
+                    ? 'Фото, видео и стикеры идут сразу через Cloudflare, чтобы не зависали под ТСПУ.'
+                    : 'Routes photos, videos, and stickers via Cloudflare so media loads under DPI.'
+                }
+              />
+            </div>
+            <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/45 p-3">
+              <Switch
+                checked={cfFallbackDraft}
+                onChange={setCfFallbackDraft}
+                ariaLabel={t(lang, 'tg.cfFallback')}
+                label={t(lang, 'tg.cfFallback')}
+                description={t(lang, 'tg.cfFallbackDesc')}
+              />
+            </div>
+            <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/45 p-3">
+              <Switch
+                checked={cfNoSecureDraft}
+                onChange={setCfNoSecureDraft}
+                ariaLabel={ru ? 'HTTP порт 80 для Cloudflare (--no-secure)' : 'HTTP port 80 for Cloudflare (--no-secure)'}
+                label={ru ? 'HTTP порт 80 (--no-secure)' : 'HTTP port 80 (--no-secure)'}
+                description={
+                  ru
+                    ? 'Подключение к Cloudflare по порту 80 без TLS (MTProto остаётся зашифрован). Помогает при блокировке TLS 443.'
+                    : 'Connects to Cloudflare over port 80 without TLS (MTProto stays encrypted). Helps if TLS 443 is blocked.'
+                }
+              />
+            </div>
+            <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/45 p-3">
+              <Switch
+                checked={disableTcpDraft}
+                onChange={setDisableTcpDraft}
+                ariaLabel={ru ? 'Отключить прямой TCP fallback' : 'Disable direct TCP fallback'}
+                label={ru ? 'Отключить прямой TCP fallback' : 'Disable direct TCP fallback'}
+                description={
+                  ru
+                    ? 'Не откатываться на прямой TCP к серверам Telegram, если провайдер его замедляет или режет.'
+                    : 'Prevents falling back to raw Telegram TCP when your ISP throttles or blocks it.'
+                }
+              />
+            </div>
+          </div>
+
+          {/* Custom Worker & CF Domains side-by-side */}
+          <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            <div className="space-y-1.5">
+              <label htmlFor="tg-cf-workers" className="block text-[12.5px] font-medium text-[var(--text-primary)]">
+                {ru ? 'Домены Cloudflare Worker (/apiws)' : 'Cloudflare Worker domains (/apiws)'}
+              </label>
+              <input
+                id="tg-cf-workers"
+                type="text"
+                spellCheck={false}
+                value={cfWorkersDraft}
+                onChange={(e) => setCfWorkersDraft(e.target.value)}
+                placeholder="my-proxy.username.workers.dev"
+                className="input-field font-mono text-[12.5px]"
+              />
+              <p className="text-[11.5px] text-[var(--text-tertiary)] leading-snug">
+                {ru
+                  ? 'Необязательно. Через запятую — формат /apiws?dst=<DC_IP> из Flowseal tg-ws-proxy.'
+                  : 'Optional. Comma-separated — uses Flowseal tg-ws-proxy /apiws?dst=<DC_IP>.'}
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="tg-cf-domains" className="block text-[12.5px] font-medium text-[var(--text-primary)]">
+                {t(lang, 'tg.customCfDomains')}
+              </label>
+              <input
+                id="tg-cf-domains"
+                type="text"
+                spellCheck={false}
+                value={cfDomainsDraft}
+                onChange={(e) => setCfDomainsDraft(e.target.value)}
+                placeholder={t(lang, 'tg.customCfDomainsPlaceholder')}
+                className="input-field font-mono text-[12.5px]"
+              />
+              <p className="text-[11.5px] text-[var(--text-tertiary)] leading-snug">
+                {ru
+                  ? 'Необязательно. Свои резервные домены за Cloudflare через запятую.'
+                  : 'Optional. Custom Cloudflare-proxied fallback domains, comma-separated.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="px-4 py-3 flex items-center justify-end gap-2">
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!isDirty || !portValid || saving}
+              loading={saving}
+              onClick={() => void handleSaveAdvanced()}
+            >
+              <span>{t(lang, 'tg.saveSettings')}</span>
+            </Button>
+          </div>
+        </div>
+      </Disclosure>
+
+      {/* Card 3: Clean Connection Setup & Unblurred Parameters */}
       <SectionCard
         title={t(lang, 'tg.guideTitle')}
         subtitle={copy.setupSubtitle}
@@ -654,7 +904,7 @@ export function TelegramPage() {
         </div>
       </SectionCard>
 
-      {/* Card 3: TeleDrive */}
+      {/* Card 4: TeleDrive */}
       <Tele2DrivePanel
         tg={tg}
         linux={state.platform === 'linux'}
@@ -662,91 +912,73 @@ export function TelegramPage() {
         onCopy={() => void handleCopy('drive-link', tg.tme_link)}
       />
 
-      {/* Card 4: Advanced Settings */}
+      {/* Card 5: Local Proxy Port & Secret (rarely needed — at bottom & collapsed by default) */}
       <Disclosure
         variant="card"
-        icon={<Sliders className="w-4 h-4" strokeWidth={1.6} aria-hidden="true" />}
-        title={t(lang, 'tg.advancedTitle')}
-        subtitle={t(lang, 'tg.advancedDesc')}
+        icon={<Shield className="w-4 h-4 text-[var(--text-tertiary)]" strokeWidth={1.6} aria-hidden="true" />}
+        title={ru ? `Порт и секрет локального прокси (:${tg.port})` : `Local proxy port & secret (:${tg.port})`}
+        subtitle={
+          ru
+            ? 'Обычно менять не нужно. Используйте только если порт занят или нужен новый ключ.'
+            : 'Usually no need to change. Only adjust if the port is busy or you want to rotate the secret.'
+        }
       >
-        <div className="divide-y divide-[var(--border-subtle)]">
-          <div className="px-4 py-3.5 max-w-[260px] space-y-1.5">
-            <label htmlFor="tg-proxy-port" className="block text-[13px] font-medium text-[var(--text-primary)]">
-              {t(lang, 'tg.port')}
-            </label>
-            <input
-              id="tg-proxy-port"
-              type="number"
-              min={1024}
-              max={65535}
-              spellCheck={false}
-              value={portDraft}
-              onChange={(e) => setPortDraft(e.target.value)}
-              className={`input-field font-mono tabular-nums ${!portValid ? '!border-[var(--status-err)]' : ''}`}
-            />
-          </div>
-
-          <div className="px-4 py-3.5 flex flex-wrap items-end justify-between gap-3">
-            <div className="flex-1 min-w-[220px] space-y-1.5">
-              <label htmlFor="tg-proxy-secret" className="block text-[13px] font-medium text-[var(--text-primary)]">
-                {t(lang, 'tg.secret')}
+        <div className="p-4 space-y-3.5">
+          <div className="grid grid-cols-1 md:grid-cols-[160px_1fr] gap-3.5 items-end">
+            <div className="space-y-1.5">
+              <label htmlFor="tg-proxy-port" className="block text-[12.5px] font-medium text-[var(--text-primary)]">
+                {t(lang, 'tg.port')}
               </label>
               <input
-                id="tg-proxy-secret"
-                type="text"
-                readOnly
+                id="tg-proxy-port"
+                type="number"
+                min={1024}
+                max={65535}
                 spellCheck={false}
-                value={ddSecret}
-                onFocus={(e) => e.currentTarget.select()}
-                className="input-field font-mono text-[12.5px] text-[var(--text-secondary)]"
+                value={portDraft}
+                onChange={(e) => setPortDraft(e.target.value)}
+                className={`input-field font-mono tabular-nums ${!portValid ? '!border-[var(--status-err)]' : ''}`}
               />
             </div>
 
-            <Button variant="secondary" size="sm" disabled={regenerating} onClick={() => void handleRegenerate()}>
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${regenerating ? 'animate-spin text-[var(--accent)]' : ''}`}
-                strokeWidth={1.6}
-              />
-              <span>{t(lang, 'tg.regenerateSecret')}</span>
-            </Button>
+            <div className="flex flex-wrap items-end gap-2.5">
+              <div className="flex-1 min-w-[200px] space-y-1.5">
+                <label htmlFor="tg-proxy-secret" className="block text-[12.5px] font-medium text-[var(--text-primary)]">
+                  {t(lang, 'tg.secret')}
+                </label>
+                <input
+                  id="tg-proxy-secret"
+                  type="text"
+                  readOnly
+                  spellCheck={false}
+                  value={ddSecret}
+                  onFocus={(e) => e.currentTarget.select()}
+                  className="input-field font-mono text-[12.5px] text-[var(--text-secondary)]"
+                />
+              </div>
+              <Button variant="secondary" size="sm" disabled={regenerating} onClick={() => void handleRegenerate()}>
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${regenerating ? 'animate-spin text-[var(--accent)]' : ''}`}
+                  strokeWidth={1.6}
+                />
+                <span>{t(lang, 'tg.regenerateSecret')}</span>
+              </Button>
+            </div>
           </div>
 
-          <div className="px-4 py-3.5">
-            <Switch
-              checked={cfFallbackDraft}
-              onChange={setCfFallbackDraft}
-              ariaLabel={t(lang, 'tg.cfFallback')}
-              label={t(lang, 'tg.cfFallback')}
-              description={t(lang, 'tg.cfFallbackDesc')}
-            />
-          </div>
-
-          <div className="px-4 py-3.5 space-y-1.5">
-            <label htmlFor="tg-cf-domains" className="block text-[13px] font-medium text-[var(--text-primary)]">
-              {t(lang, 'tg.customCfDomains')}
-            </label>
-            <input
-              id="tg-cf-domains"
-              type="text"
-              spellCheck={false}
-              value={cfDomainsDraft}
-              onChange={(e) => setCfDomainsDraft(e.target.value)}
-              placeholder={t(lang, 'tg.customCfDomainsPlaceholder')}
-              className="input-field font-mono text-[13px]"
-            />
-          </div>
-
-          <div className="px-4 py-3 flex items-center justify-end gap-2">
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={!isDirty || !portValid || saving}
-              loading={saving}
-              onClick={() => void handleSaveAdvanced()}
-            >
-              <span>{t(lang, 'tg.saveSettings')}</span>
-            </Button>
-          </div>
+          {parsedPort !== tg.port ? (
+            <div className="flex items-center justify-end pt-1 border-t border-[var(--border-subtle)]">
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={!portValid || saving}
+                loading={saving}
+                onClick={() => void handleSaveAdvanced()}
+              >
+                <span>{t(lang, 'tg.saveSettings')}</span>
+              </Button>
+            </div>
+          ) : null}
         </div>
       </Disclosure>
     </div>

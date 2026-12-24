@@ -180,6 +180,20 @@ pub(crate) struct CaptureScope {
     bypass: Option<std::sync::Arc<crate::direct_relay::Relay>>,
 }
 
+impl CaptureScope {
+    #[cfg(windows)]
+    pub(crate) fn add_peers(&mut self, extra: impl IntoIterator<Item = std::net::IpAddr>) {
+        for ip in extra {
+            if !self.peers.contains(&ip) {
+                self.peers.push(ip);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn add_peers(&mut self, _extra: impl IntoIterator<Item = std::net::IpAddr>) {}
+}
+
 #[cfg(windows)]
 impl CaptureScope {
     // WinDivert's network layer has no process identity. Keep both sides of the
@@ -230,16 +244,30 @@ impl CaptureScope {
                 ips.insert(ip);
                 continue;
             }
-            let addrs: BTreeSet<_> =
-                tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((host, 0)))
-                    .await
-                    .map_err(|_| ZhubError::Network("VPN server DNS lookup timed out".into()))??
-                    .map(|s| s.ip())
-                    .take(8)
-                    .collect();
+            let mut addrs: BTreeSet<IpAddr> = BTreeSet::new();
+            if let Ok(Ok(resolved)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::net::lookup_host((host, 0)),
+            )
+            .await
+            {
+                addrs.extend(resolved.map(|s| s.ip()).take(8));
+            }
+            if addrs.is_empty() {
+                // When zh-tun is already active, OS lookup_host can stall inside the
+                // old tunnel. Query public DNS directly via the physical interface.
+                addrs.extend(resolve_host_direct_udp(host).await.into_iter().take(8));
+            }
+            if addrs.is_empty() {
+                if let Some(cached) = cached_peer_ips(host) {
+                    addrs.extend(cached);
+                }
+            } else {
+                store_cached_peer_ips(host, &addrs);
+            }
             if addrs.is_empty() {
                 return Err(ZhubError::Network(
-                    "No addresses found for VPN server".into(),
+                    "VPN server DNS lookup timed out".into(),
                 ));
             }
             ips.extend(&addrs);
@@ -261,6 +289,144 @@ impl CaptureScope {
             bypass: None,
         })
     }
+}
+
+fn peer_ip_cache() -> &'static std::sync::RwLock<std::collections::HashMap<String, Vec<std::net::IpAddr>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<String, Vec<std::net::IpAddr>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn cached_peer_ips(host: &str) -> Option<Vec<std::net::IpAddr>> {
+    let guard = peer_ip_cache().read().ok()?;
+    let list = guard.get(&host.to_ascii_lowercase())?;
+    if list.is_empty() {
+        None
+    } else {
+        Some(list.clone())
+    }
+}
+
+fn store_cached_peer_ips(host: &str, ips: &std::collections::BTreeSet<std::net::IpAddr>) {
+    if ips.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = peer_ip_cache().write() {
+        guard.insert(host.to_ascii_lowercase(), ips.iter().copied().collect());
+    }
+}
+
+fn build_dns_a_query(host: &str, tx_id: u16) -> Option<Vec<u8>> {
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&tx_id.to_be_bytes());
+    pkt.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in host.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+    Some(pkt)
+}
+
+fn parse_dns_a_response(buf: &[u8], expected_tx: u16) -> Vec<std::net::IpAddr> {
+    let mut out = Vec::new();
+    if buf.len() < 12 || u16::from_be_bytes([buf[0], buf[1]]) != expected_tx {
+        return out;
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let mut pos = 12usize;
+    let skip_name = |p: &mut usize| -> bool {
+        let mut jumps = 0usize;
+        while *p < buf.len() && jumps < 64 {
+            let b = buf[*p];
+            if b == 0 {
+                *p += 1;
+                return true;
+            }
+            if (b & 0xC0) == 0xC0 {
+                if *p + 2 > buf.len() {
+                    return false;
+                }
+                *p += 2;
+                return true;
+            }
+            let len = b as usize;
+            if *p + 1 + len > buf.len() {
+                return false;
+            }
+            *p += 1 + len;
+            jumps += 1;
+        }
+        false
+    };
+    for _ in 0..qdcount {
+        if !skip_name(&mut pos) || pos + 4 > buf.len() {
+            return out;
+        }
+        pos += 4;
+    }
+    for _ in 0..ancount {
+        if !skip_name(&mut pos) || pos + 10 > buf.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        let rdlen = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > buf.len() {
+            break;
+        }
+        if rtype == 1 && rdlen == 4 {
+            out.push(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                buf[pos],
+                buf[pos + 1],
+                buf[pos + 2],
+                buf[pos + 3],
+            )));
+        }
+        pos += rdlen;
+    }
+    out
+}
+
+async fn resolve_host_direct_udp(host: &str) -> Vec<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+    let tx_id: u16 = rand::random();
+    let Some(query) = build_dns_a_query(host, tx_id) else {
+        return Vec::new();
+    };
+    let servers = [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 53),
+    ];
+    for server in servers {
+        let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await else {
+            continue;
+        };
+        #[cfg(windows)]
+        {
+            crate::direct_relay::disable_udp_connreset(&sock);
+            let _ = crate::direct_relay::pin(&sock, server.ip());
+        }
+        if sock.send_to(&query, server).await.is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 512];
+        if let Ok(Ok((n, _))) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf)).await {
+            let ips = parse_dns_a_response(&buf[..n], tx_id);
+            if !ips.is_empty() {
+                return ips;
+            }
+        }
+    }
+    Vec::new()
 }
 
 pub(crate) fn local_profile() -> VpnProfileSecret {
@@ -508,6 +674,7 @@ pub(crate) async fn prepare(
     // Reserve the direct output before starting capture: a later edit must not restart WinWS.
     let mut cfg = vpn::build_singbox_config(profile, &[], None, "direct")?;
     cfg["route"]["final"] = json!(output(default_route));
+    cfg["dns"]["final"] = json!(if default_route == "vpn" { "dns" } else { "bootstrap" });
     cfg["outbounds"]
         .as_array_mut()
         .unwrap()

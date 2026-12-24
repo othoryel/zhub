@@ -222,9 +222,17 @@ pub async fn version_info(online: bool) -> Result<Tele2DriveVersionInfo, &'stati
     .await
     .map_err(|_| "storage")?;
     #[cfg(not(windows))]
-    let (is_installed, current) = tokio::task::spawn_blocking(|| (installed(), None::<String>))
-        .await
-        .map_err(|_| "storage")?;
+    let (is_installed, current) = tokio::task::spawn_blocking(|| {
+        let current = destination().ok().and_then(|path| {
+            std::fs::read_to_string(path.with_extension("version"))
+                .ok()
+                .map(|version| version.trim().to_string())
+                .filter(|version| !version.is_empty())
+        });
+        (installed(), current)
+    })
+    .await
+    .map_err(|_| "storage")?;
 
     if !online {
         return Ok(Tele2DriveVersionInfo {
@@ -353,6 +361,15 @@ pub async fn install(progress: impl Fn(u8)) -> Result<bool, &'static str> {
         == Some(asset.hash()?)
         && matches_digest(&target, asset.hash()?)
     {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(version) = asset_version(&asset.name) {
+                let _ = std::fs::write(target.with_extension("version"), version);
+            }
+            // Already current: repair menu/autostart integration without
+            // re-extracting the icon from the unchanged AppImage.
+            ensure_linux_integration(&target, false, false)?;
+        }
         return Ok(false);
     }
     download(&asset, &path, progress).await?;
@@ -374,8 +391,15 @@ pub async fn install(progress: impl Fn(u8)) -> Result<bool, &'static str> {
             .map_err(|_| "storage")?;
         let digest = tmp.path().join("sha256");
         std::fs::write(&digest, asset.hash()?).map_err(|_| "storage")?;
+        std::fs::rename(path, &target).map_err(|_| "storage")?;
         std::fs::rename(digest, target.with_extension("sha256")).map_err(|_| "storage")?;
-        std::fs::rename(path, target).map_err(|_| "storage")?;
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(version) = asset_version(&asset.name) {
+                let _ = std::fs::write(target.with_extension("version"), version);
+            }
+            ensure_linux_integration(&target, true, true)?;
+        }
     }
     Ok(true)
 }
@@ -467,16 +491,351 @@ fn repair_entry(entry: &Path, path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn watch_autostart() {
-    // TeleDrive rewrites its entry on startup and whenever the user toggles it.
-    std::thread::spawn(|| {
-        let (Some(root), Ok(path)) = (dirs::config_dir(), destination()) else {
+#[derive(Clone)]
+struct LinuxIntegrationPaths {
+    applications: PathBuf,
+    icon: PathBuf,
+    autostart: PathBuf,
+    unit: PathBuf,
+    wants: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_integration_paths() -> Option<LinuxIntegrationPaths> {
+    let data = dirs::data_dir()?;
+    let config = dirs::config_dir()?;
+    Some(LinuxIntegrationPaths {
+        applications: data.join("applications/teledrive.desktop"),
+        icon: data.join("icons/hicolor/512x512/apps/teledrive.png"),
+        autostart: config.join("autostart/teledrive.desktop"),
+        unit: config.join("systemd/user/teledrive.service"),
+        wants: config.join("systemd/user/graphical-session.target.wants/teledrive.service"),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn exec_arg(path: &Path) -> Option<String> {
+    let value = path.to_str()?;
+    if !path.is_absolute() || value.contains(['\n', '\r']) {
+        return None;
+    }
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('`', "\\`")
+        .replace('%', "%%");
+    Some(format!("\"{escaped}\""))
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_exec_arg(path: &Path) -> Option<String> {
+    let value = path.to_str()?;
+    if !path.is_absolute() || value.contains(['\n', '\r']) {
+        return None;
+    }
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%")
+        .replace('$', "$$");
+    Some(format!("\"{escaped}\""))
+}
+
+#[cfg(target_os = "linux")]
+fn write_bytes_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    if std::fs::read(path).is_ok_and(|old| old == bytes) {
+        return Ok(false);
+    }
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    use std::io::Write as _;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o644))?;
+    }
+    tmp.persist(path).map_err(|err| err.error)?;
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_entry(appimage: &Path) -> Option<String> {
+    let exec = exec_arg(appimage)?;
+    Some(format!(
+        "[Desktop Entry]\nType=Application\nVersion=1.0\nName=TeleDrive\nComment=Cloud storage backed by your Telegram account\nExec={exec}\nIcon=teledrive\nTerminal=false\nCategories=Network;FileTransfer;\n"
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn autostart_entry(appimage: &Path) -> Option<String> {
+    let exec = exec_arg(appimage)?;
+    Some(format!(
+        "[Desktop Entry]\nType=Application\nVersion=1.0\nName=TeleDrive\nComment=Cloud storage backed by your Telegram account\nExec={exec} --background\nIcon=teledrive\nTerminal=false\nCategories=Network;FileTransfer;\nX-GNOME-Autostart-enabled=true\n"
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn autostart_enabled(content: &str) -> bool {
+    let mut exec = None;
+    let mut enabled = true;
+    let mut hidden = false;
+    for line in content.lines() {
+        if let Some(value) = line.strip_prefix("Exec=") {
+            exec = Some(value);
+        } else if line == "X-GNOME-Autostart-enabled=false" {
+            enabled = false;
+        } else if line == "Hidden=true" {
+            hidden = true;
+        }
+    }
+    enabled
+        && !hidden
+        && exec.is_some_and(|value| {
+            value.contains("TeleDrive.AppImage")
+                || (value.contains("/tmp/.mount_") && value.contains("/bin/TeleDrive"))
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn extract_icon(appimage: &Path, icon: &Path, force: bool) -> bool {
+    if !force && icon.is_file() && std::fs::metadata(icon).is_ok_and(|meta| meta.len() > 0) {
+        return false;
+    }
+    let Ok(tmp) = tempfile::tempdir() else {
+        return false;
+    };
+    let Ok(mut child) = std::process::Command::new(appimage)
+        .args(["--appimage-extract", ".DirIcon"])
+        .current_dir(tmp.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return false,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+    let candidate = tmp.path().join("squashfs-root/.DirIcon");
+    let Ok(bytes) = std::fs::read(candidate) else {
+        return false;
+    };
+    if bytes.len() > 2 * 1024 * 1024 || !bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        return false;
+    }
+    write_bytes_if_changed(icon, &bytes).unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn needs_systemd_autostart() -> bool {
+    let desktop = format!(
+        "{} {}",
+        std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+        std::env::var("XDG_SESSION_DESKTOP").unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+    if ["gnome", "kde", "plasma", "xfce", "mate", "cinnamon"]
+        .iter()
+        .any(|name| desktop.contains(name))
+    {
+        return false;
+    }
+    let env_nonempty = |key: &str| {
+        std::env::var_os(key).is_some_and(|value| !value.is_empty())
+    };
+    if env_nonempty("HYPRLAND_INSTANCE_SIGNATURE")
+        || env_nonempty("SWAYSOCK")
+        || env_nonempty("NIRI_SOCKET")
+        || ["hyprland", "sway", "niri", "labwc"]
+            .iter()
+            .any(|name| desktop.contains(name))
+    {
+        return true;
+    }
+    std::process::Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "graphical-session.target"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(target_os = "linux")]
+fn sync_systemd_autostart(
+    paths: &LinuxIntegrationPaths,
+    appimage: &Path,
+    enabled: bool,
+    use_systemd: bool,
+) {
+    const MARKER: &str = "# Managed by ZHub TeleDrive integration";
+    let mut changed = false;
+    if enabled && use_systemd {
+        let Some(exec) = systemd_exec_arg(appimage) else {
             return;
         };
-        let entry = root.join("autostart/teledrive.desktop");
+        let unit = format!(
+            "{MARKER}\n[Unit]\nDescription=TeleDrive\nAfter=graphical-session.target\nPartOf=graphical-session.target\n\n[Service]\nType=simple\nExecStart={exec} --background\nRestart=no\n\n[Install]\nWantedBy=graphical-session.target\n"
+        );
+        // Never clobber a unit the user wrote themselves.
+        if std::fs::read_to_string(&paths.unit)
+            .is_ok_and(|existing| !existing.starts_with(MARKER))
+        {
+            return;
+        }
+        changed |= write_bytes_if_changed(&paths.unit, unit.as_bytes()).unwrap_or(false);
+        if let Some(parent) = paths.wants.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let target = Path::new("../teledrive.service");
+        if std::fs::read_link(&paths.wants).ok().as_deref() != Some(target) {
+            if paths.wants.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink()) {
+                let _ = std::fs::remove_file(&paths.wants);
+            }
+            if !paths.wants.exists() {
+                changed |= std::os::unix::fs::symlink(target, &paths.wants).is_ok();
+            }
+        }
+    } else {
+        if std::fs::read_link(&paths.wants)
+            .is_ok_and(|target| target == Path::new("../teledrive.service") || target == paths.unit)
+        {
+            changed |= std::fs::remove_file(&paths.wants).is_ok();
+        }
+        if std::fs::read_to_string(&paths.unit).is_ok_and(|unit| unit.starts_with(MARKER)) {
+            changed |= std::fs::remove_file(&paths.unit).is_ok();
+        }
+    }
+    if changed {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_linux_integration_with_paths(
+    appimage: &Path,
+    paths: &LinuxIntegrationPaths,
+    force_icon: bool,
+    use_systemd: bool,
+    create_autostart: bool,
+) -> Result<(), &'static str> {
+    let entry = desktop_entry(appimage).ok_or("desktop")?;
+    let desktop_changed =
+        write_bytes_if_changed(&paths.applications, entry.as_bytes()).map_err(|_| "desktop")?;
+    if desktop_changed {
+        if let Some(parent) = paths.applications.parent() {
+            let _ = std::process::Command::new("update-desktop-database")
+                .arg(parent)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    if extract_icon(appimage, &paths.icon, force_icon) {
+        if let Some(theme) = paths.icon.ancestors().nth(3) {
+            let _ = std::process::Command::new("gtk-update-icon-cache")
+                .args(["-f", "-t"])
+                .arg(theme)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    let mut content = std::fs::read_to_string(&paths.autostart).unwrap_or_default();
+    if content.is_empty() && create_autostart {
+        // Fresh download: TeleDrive has not created its own entry yet, so
+        // ZHub creates an enabled one. The watcher passes false here, so a
+        // later manual deletion is respected instead of resurrected.
+        let entry = autostart_entry(appimage).ok_or("desktop")?;
+        write_bytes_if_changed(&paths.autostart, entry.as_bytes()).map_err(|_| "desktop")?;
+        content = entry;
+    }
+    if !content.is_empty() {
+        let _ = repair_entry(&paths.autostart, appimage);
+    }
+    sync_systemd_autostart(paths, appimage, autostart_enabled(&content), use_systemd);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_linux_integration(
+    appimage: &Path,
+    force_icon: bool,
+    create_autostart: bool,
+) -> Result<(), &'static str> {
+    let paths = linux_integration_paths().ok_or("desktop")?;
+    ensure_linux_integration_with_paths(
+        appimage,
+        &paths,
+        force_icon,
+        needs_systemd_autostart(),
+        create_autostart,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn watch_autostart() {
+    // TeleDrive rewrites its XDG entry on startup and whenever the user
+    // toggles autostart. ZHub repairs that entry, keeps the app-menu entry
+    // present, and mirrors enabled autostart into a systemd user service on
+    // sessions without an XDG autostart manager (Hyprland/Ryoku, Sway, niri).
+    std::thread::spawn(|| {
+        let (Some(paths), Ok(path)) = (linux_integration_paths(), destination()) else {
+            return;
+        };
+        let mut ensured = false;
+        let mut last_stamp = None;
+        let mut last_unit_check = std::time::Instant::now() - std::time::Duration::from_secs(61);
         loop {
-            if path.is_file() && entry.is_file() {
-                let _ = repair_entry(&entry, &path);
+            if path.is_file() {
+                let content = std::fs::read_to_string(&paths.autostart).unwrap_or_default();
+                let stamp = std::fs::metadata(&paths.autostart)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok().map(|time| (time, meta.len())));
+                let unit_missing = autostart_enabled(&content) && !paths.unit.is_file();
+                if !ensured
+                    || stamp != last_stamp
+                    || !paths.applications.is_file()
+                    || (unit_missing && last_unit_check.elapsed() >= std::time::Duration::from_secs(60))
+                {
+                    let _ = ensure_linux_integration_with_paths(
+                        &path,
+                        &paths,
+                        false,
+                        needs_systemd_autostart(),
+                        false,
+                    );
+                    ensured = true;
+                    last_unit_check = std::time::Instant::now();
+                    last_stamp = std::fs::metadata(&paths.autostart)
+                        .ok()
+                        .and_then(|meta| meta.modified().ok().map(|time| (time, meta.len())));
+                }
             }
             std::thread::sleep(std::time::Duration::from_secs(15));
         }
@@ -485,7 +844,12 @@ pub fn watch_autostart() {
 
 #[cfg(not(windows))]
 pub fn open() -> Result<(), &'static str> {
-    launch(&destination()?)
+    let path = destination()?;
+    #[cfg(target_os = "linux")]
+    {
+        let _ = ensure_linux_integration(&path, false, false);
+    }
+    launch(&path)
 }
 
 #[cfg(not(windows))]
@@ -582,6 +946,70 @@ mod tests {
             .unwrap()
             .try_lock()
             .is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_integration_creates_menu_entry_and_session_autostart() {
+        let root = tempfile::tempdir().unwrap();
+        let appimage = root.path().join("TeleDrive.AppImage");
+        std::fs::write(&appimage, b"fake-appimage").unwrap();
+        let hash = hex::encode(Sha256::digest(std::fs::read(&appimage).unwrap()));
+        std::fs::write(appimage.with_extension("sha256"), hash).unwrap();
+        let paths = LinuxIntegrationPaths {
+            applications: root.path().join("applications/teledrive.desktop"),
+            icon: root.path().join("icons/hicolor/512x512/apps/teledrive.png"),
+            autostart: root.path().join("autostart/teledrive.desktop"),
+            unit: root.path().join("systemd/user/teledrive.service"),
+            wants: root
+                .path()
+                .join("systemd/user/graphical-session.target.wants/teledrive.service"),
+        };
+        std::fs::create_dir_all(paths.autostart.parent().unwrap()).unwrap();
+        std::fs::write(
+            &paths.autostart,
+            "[Desktop Entry]\nType=Application\nName=TeleDrive\nExec=\"/tmp/.mount_TeleDrXYZ/bin/TeleDrive\" --background\nX-GNOME-Autostart-enabled=true\n",
+        )
+        .unwrap();
+        ensure_linux_integration_with_paths(&appimage, &paths, false, true, false).unwrap();
+        let menu = std::fs::read_to_string(&paths.applications).unwrap();
+        assert!(menu.contains("Name=TeleDrive"));
+        assert!(menu.contains(&format!("Exec=\"{}\"", appimage.display())));
+        assert!(menu.contains("Icon=teledrive"));
+        let autostart = std::fs::read_to_string(&paths.autostart).unwrap();
+        assert!(autostart.contains(&format!("Exec=\"{}\" --background", appimage.display())));
+        let unit = std::fs::read_to_string(&paths.unit).unwrap();
+        assert!(unit.contains("# Managed by ZHub TeleDrive integration"));
+        assert!(unit.contains(&format!("ExecStart=\"{}\" --background", appimage.display())));
+        assert_eq!(
+            std::fs::read_link(&paths.wants).unwrap(),
+            Path::new("../teledrive.service")
+        );
+        std::fs::write(
+            &paths.autostart,
+            format!(
+                "[Desktop Entry]\nType=Application\nName=TeleDrive\nExec=\"{}\" --background\nX-GNOME-Autostart-enabled=false\n",
+                appimage.display()
+            ),
+        )
+        .unwrap();
+        ensure_linux_integration_with_paths(&appimage, &paths, false, true, false).unwrap();
+        assert!(!paths.unit.exists());
+        assert!(paths.wants.symlink_metadata().is_err());
+        // Fresh download with no entry at all: ZHub creates an enabled
+        // autostart entry and mirrors it into the systemd user service.
+        std::fs::remove_file(&paths.autostart).unwrap();
+        ensure_linux_integration_with_paths(&appimage, &paths, false, true, true).unwrap();
+        let created = std::fs::read_to_string(&paths.autostart).unwrap();
+        assert!(created.contains(&format!("Exec=\"{}\" --background", appimage.display())));
+        assert!(created.contains("X-GNOME-Autostart-enabled=true"));
+        assert!(paths.unit.exists());
+        assert!(paths.wants.symlink_metadata().is_ok());
+        // But the watcher must not resurrect an entry the user deleted.
+        std::fs::remove_file(&paths.autostart).unwrap();
+        ensure_linux_integration_with_paths(&appimage, &paths, false, true, false).unwrap();
+        assert!(!paths.autostart.exists());
+        assert!(!paths.unit.exists());
     }
 
     use super::*;

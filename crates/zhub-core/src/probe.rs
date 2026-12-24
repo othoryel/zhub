@@ -2490,7 +2490,7 @@ mod tests {
             let server = tokio::spawn(async move {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = [0; 1024];
-                sock.read(&mut buf).await.unwrap();
+                assert!(sock.read(&mut buf).await.unwrap() > 0, "client closed before sending its request");
                 if code != 0 {
                     let msg = format!("HTTP/1.1 {code} Test\r\nContent-Length: 0\r\n\r\n");
                     sock.write_all(msg.as_bytes()).await.unwrap();
@@ -2895,7 +2895,7 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                sock.read(&mut [0; 1024]).await.unwrap();
+                assert!(sock.read(&mut [0; 1024]).await.unwrap() > 0, "client closed before sending its request");
                 sock.write_all(response.as_bytes()).await.unwrap();
             });
             let result = probe_custom_endpoint(&format!("http://{addr}"), None).await.unwrap();

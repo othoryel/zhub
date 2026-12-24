@@ -52,7 +52,7 @@ fn sets(mode: &str, fallback: &str, rules: &[AppRouteRule]) -> ZhubResult<Vec<Se
 }
 
 impl LiveRoutes {
-    pub(crate) fn prepare(
+    pub(crate) async fn prepare(
         paths: &platform::AppPaths, mode: &str, default: &str, rules: &[AppRouteRule],
         domain_count: usize, cfg: &mut Value,
     ) -> ZhubResult<Self> {
@@ -78,11 +78,11 @@ impl LiveRoutes {
         cfg["route"]["rule_set"] = Value::Array(sources);
         cfg["route"]["find_process"] = json!(true);
         #[cfg(not(test))]
-        platform::check_singbox(paths, &serde_json::to_vec(cfg)?)?;
+        platform::check_singbox(paths, &serde_json::to_vec(cfg)?).await?;
         Ok(Self { dir, mode: mode.into() })
     }
 
-    pub(crate) fn stage(
+    pub(crate) async fn stage(
         &self, paths: &platform::AppPaths, config: &[u8], default: &str, rules: &[AppRouteRule],
     ) -> ZhubResult<Update> {
         let mut cfg: Value = serde_json::from_slice(config)?;
@@ -99,7 +99,7 @@ impl LiveRoutes {
         }
         #[cfg(not(test))]
         if !changes.is_empty() {
-            platform::check_singbox(paths, &serde_json::to_vec(&cfg)?)?;
+            platform::check_singbox(paths, &serde_json::to_vec(&cfg)?).await?;
         }
         Ok(Update(changes))
     }
@@ -115,8 +115,24 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> ZhubResult<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    file.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    let mut pending = Some(file);
+    for attempt in 0..6 {
+        let current = pending.take().expect("pending temp file");
+        match current.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                let retryable = e.error.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(e.error.raw_os_error(), Some(5) | Some(32));
+                if retryable && attempt < 5 {
+                    pending = Some(e.file);
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    continue;
+                }
+                return Err(e.error.into());
+            }
+        }
+    }
+    unreachable!("retry loop always returns on final attempt")
 }
 
 impl Update {

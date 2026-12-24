@@ -6,9 +6,12 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use std::os::unix::io::AsRawFd;
+
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsConnector;
 
@@ -157,8 +160,13 @@ const GEOHIDE_REMOTE_SOURCES: &[(&str, &str)] = &[
 
 const MAX_REMOTE_HOSTS_BYTES: usize = 512 * 1024;
 const MAX_REMOTE_CANDIDATES: usize = 16;
-const TCP_CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(3000);
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_millis(4000);
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(5000);
+/// TLS handshakes to public SNI proxies are flaky when ZHub's own Zapret
+/// desync touches the probe connection, so a single failed handshake must
+/// not condemn an otherwise working proxy. TCP failures are not retried:
+/// a dead candidate stays dead and retrying only stalls selection.
+const TLS_PROBE_ATTEMPTS: usize = 3;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -465,30 +473,78 @@ pub fn flush_dns_cache() {
     }
 }
 
-fn build_tls_connector() -> TlsConnector {
+fn tls_client_config() -> ClientConfig {
     crate::init_crypto_provider();
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = ClientConfig::builder()
+    let mut config = ClientConfig::builder()
         .with_root_certificates(root_store)
         .with_no_client_auth();
-    TlsConnector::from(Arc::new(config))
+    // Browsers always offer ALPN; some SNI proxies stall or reset
+    // handshakes without it, which used to fail working candidates.
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config
+}
+
+fn build_tls_connector() -> TlsConnector {
+    TlsConnector::from(Arc::new(tls_client_config()))
+}
+
+/// Connect to a candidate SNI proxy without letting ZHub's own Zapret
+/// desync mangle the probe. On Linux the socket is marked with the desync
+/// fwmark, which the nftables rules accept before queueing to NFQUEUE.
+/// Marking needs privileges; when it fails (unprivileged GUI) the probe
+/// simply proceeds unmarked instead of failing outright.
+async fn connect_sni_candidate(ip: IpAddr) -> std::io::Result<TcpStream> {
+    let socket = if ip.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let mark = crate::linux_fw::DEFAULT_DESYNC_FWMARK;
+        unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                &mark as *const u32 as *const libc::c_void,
+                std::mem::size_of::<u32>() as libc::socklen_t,
+            );
+        }
+    }
+    socket.connect(SocketAddr::new(ip, 443)).await
 }
 
 async fn probe_single_sni(connector: &TlsConnector, ip: IpAddr, domain: &'static str) -> Result<u32, String> {
-    let addr = SocketAddr::new(ip, 443);
     let server_name = ServerName::try_from(domain)
         .map_err(|_| format!("invalid SNI domain: {domain}"))?;
-    let started = Instant::now();
-    let tcp = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr))
+    let mut last_err = String::new();
+    for attempt in 0..TLS_PROBE_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(250 * attempt as u64)).await;
+        }
+        let started = Instant::now();
+        let tcp = match tokio::time::timeout(TCP_CONNECT_TIMEOUT, connect_sni_candidate(ip)).await {
+            Ok(Ok(tcp)) => tcp,
+            Ok(Err(e)) => return Err(format!("{domain}: TCP error ({e})" )),
+            Err(_) => return Err(format!("{domain}: TCP timeout")),
+        };
+        match tokio::time::timeout(
+            TLS_HANDSHAKE_TIMEOUT,
+            connector.connect(server_name.clone(), tcp),
+        )
         .await
-        .map_err(|_| format!("{domain}: TCP timeout"))?
-        .map_err(|e| format!("{domain}: TCP error ({e})"))?;
-    tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, connector.connect(server_name, tcp))
-        .await
-        .map_err(|_| format!("{domain}: TLS timeout"))?
-        .map_err(|e| format!("{domain}: TLS verification failed ({e})"))?;
-    Ok(started.elapsed().as_millis().min(u32::MAX as u128) as u32)
+        {
+            Ok(Ok(_)) => {
+                return Ok(started.elapsed().as_millis().min(u32::MAX as u128) as u32);
+            }
+            Ok(Err(e)) => last_err = format!("{domain}: TLS verification failed ({e})"),
+            Err(_) => last_err = format!("{domain}: TLS timeout"),
+        }
+    }
+    Err(last_err)
 }
 
 pub async fn probe_sni_proxy_for_domains(
@@ -519,7 +575,13 @@ pub async fn probe_sni_proxy_for_domains(
                 } else if domain == "gql.twitch.tv" {
                     gql_ok = false;
                 }
+                // A TCP-level failure means the candidate itself is dead;
+                // probing the remaining domains only multiplies timeouts.
+                let tcp_dead = e.contains(": TCP ");
                 errs.push(e);
+                if tcp_dead {
+                    break;
+                }
             }
         }
     }
@@ -543,12 +605,21 @@ pub async fn probe_sni_proxy(ip: IpAddr, region: &str) -> TwitchSniProbeResult {
     probe_sni_proxy_for_domains(ip, region, TWITCH_GEO_DOMAINS).await
 }
 
+fn format_probe_failures(failures: &[TwitchSniProbeResult]) -> String {
+    failures
+        .iter()
+        .take(6)
+        .map(|res| format!("{} ({}): {}", res.ip, res.region, res.detail))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 async fn probe_candidates_for_domains(
     candidates: Vec<(IpAddr, String)>,
     domains: Vec<&'static str>,
-) -> Option<TwitchSniProbeResult> {
+) -> (Option<TwitchSniProbeResult>, Vec<TwitchSniProbeResult>) {
     if candidates.is_empty() {
-        return None;
+        return (None, Vec::new());
     }
     let sem = Arc::new(Semaphore::new(6));
     let mut handles = Vec::with_capacity(candidates.len());
@@ -561,11 +632,13 @@ async fn probe_candidates_for_domains(
         }));
     }
     let mut best: Option<TwitchSniProbeResult> = None;
+    let mut failures: Vec<TwitchSniProbeResult> = Vec::new();
     for handle in handles {
         let Ok(Some(res)) = handle.await else {
             continue;
         };
         if !res.ok {
+            failures.push(res);
             continue;
         }
         match &best {
@@ -574,7 +647,7 @@ async fn probe_candidates_for_domains(
             _ => {}
         }
     }
-    best
+    (best, failures)
 }
 
 async fn fetch_remote_candidates(already_tried: &HashSet<IpAddr>) -> Vec<(IpAddr, String)> {
@@ -638,18 +711,25 @@ pub async fn find_best_sni_proxy_for_domains(
         })
         .collect();
 
-    if let Some(best) = probe_candidates_for_domains(builtins, check_domains.clone()).await {
+    let (best, mut failures) =
+        probe_candidates_for_domains(builtins, check_domains.clone()).await;
+    if let Some(best) = best {
         return Ok(best);
     }
 
     let remote = fetch_remote_candidates(&tried).await;
-    if let Some(best) = probe_candidates_for_domains(remote, check_domains).await {
+    let (best, remote_failures) = probe_candidates_for_domains(remote, check_domains).await;
+    if let Some(best) = best {
         return Ok(best);
     }
+    failures.extend(remote_failures);
 
-    Err(ZhubError::Network(
-        "No working SNI proxy passed TLS verification for selected domains".to_string(),
-    ))
+    // Name the per-candidate failures: a bare "no working proxy" hid
+    // whether candidates were dead, blocked, or failed TLS verification.
+    Err(ZhubError::Network(format!(
+        "No working SNI proxy passed TLS verification for selected domains: {}",
+        format_probe_failures(&failures)
+    )))
 }
 
 pub async fn find_best_sni_proxy(custom_ip: Option<&str>) -> ZhubResult<TwitchSniProbeResult> {
@@ -673,6 +753,27 @@ mod tests {
         assert!(patched.starts_with(&raw));
         let restored = strip_managed_hosts_bytes(&patched);
         assert_eq!(restored, raw);
+    }
+
+    #[test]
+    fn sni_probe_offers_browser_alpn_and_reports_candidate_failures() {
+        assert_eq!(
+            tls_client_config().alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        let failures = vec![TwitchSniProbeResult {
+            ip: "192.0.2.1".to_string(),
+            region: "EU".to_string(),
+            ok: false,
+            usher_ok: false,
+            gql_ok: true,
+            ms: 0,
+            detail: "usher.ttvnw.net: TLS timeout".to_string(),
+        }];
+        assert_eq!(
+            format_probe_failures(&failures),
+            "192.0.2.1 (EU): usher.ttvnw.net: TLS timeout"
+        );
     }
 
     #[test]

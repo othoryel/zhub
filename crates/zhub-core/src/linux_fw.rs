@@ -12,6 +12,72 @@ pub(crate) const COMBINED_MARK: u32 = 0x2000_0000;
 pub const DEFAULT_NFQUEUE_NUM: u16 = 200;
 pub const DEFAULT_DESYNC_FWMARK: u32 = 0x4000_0000;
 
+/// Return the netlink port ID bound to an NFQUEUE, when the kernel
+/// exposes it. The second proc column is a port ID, not a guaranteed PID,
+/// so it is never reported to the user as one.
+///
+/// A queue number can be served by exactly one userspace process. If another
+/// process already holds the queue ZHub is about to use, starting nfqws or
+/// nfqws2 would either die with a misleading `Operation not permitted` or,
+/// if ZHub silently moved to another queue, run a second Zapret alongside
+/// the first. ZHub therefore treats an occupied queue as a hard conflict.
+///
+/// Fail closed: a missing proc file means the queue subsystem has no bound
+/// queues, but an unreadable one means occupancy cannot be verified, and
+/// starting anyway could put a second Zapret on the wire.
+#[allow(unreachable_code)]
+fn nfqueue_holder_checked(qnum: u16) -> ZhubResult<Option<u32>> {
+    #[cfg(test)]
+    {
+        let _ = qnum;
+        return Ok(None);
+    }
+    #[cfg(not(windows))]
+    {
+        return match std::fs::read_to_string("/proc/net/netfilter/nfnetlink_queue") {
+            Ok(proc_text) => Ok(parse_nfqueue_holder(&proc_text, qnum)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(ZhubError::ZapretConflict(format!(
+                "Cannot verify whether NFQUEUE {qnum} is free ({err}); refusing to start Zapret in ZHub because another Zapret may already be running."
+            ))),
+        };
+    }
+    let _ = qnum;
+    Ok(None)
+}
+
+#[cfg(any(not(windows), test))]
+fn parse_nfqueue_holder(proc_text: &str, qnum: u16) -> Option<u32> {
+    // /proc/net/netfilter/nfnetlink_queue: one bound queue per line,
+    // queue number in the first column, holder netlink port ID second.
+    proc_text.lines().find_map(|line| {
+        let mut columns = line.split_whitespace();
+        let queue = columns.next()?.parse::<u16>().ok()?;
+        let port_id = columns.next()?.parse::<u32>().ok()?;
+        (queue == qnum).then_some(port_id)
+    })
+}
+
+pub fn ensure_nfqueue_free(qnum: u16) -> ZhubResult<()> {
+    if let Some(port_id) = nfqueue_holder_checked(qnum)? {
+        return Err(ZhubError::ZapretConflict(format!(
+            "NFQUEUE {qnum} is already bound by another process (netlink port ID {port_id}); stop the other Zapret service/process before enabling Zapret in ZHub. ZHub will not run a second copy."
+        )));
+    }
+    Ok(())
+}
+
+pub fn ensure_nfqueue_owned_by(qnum: u16, owner_pid: u32) -> ZhubResult<()> {
+    if let Some(port_id) = nfqueue_holder_checked(qnum)? {
+        if port_id != owner_pid {
+            return Err(ZhubError::ZapretConflict(format!(
+                "NFQUEUE {qnum} is bound by another process (netlink port ID {port_id}), not by ZHub's Zapret; stop the other Zapret service/process before enabling Zapret in ZHub. ZHub will not run a second copy."
+            )));
+        }
+    }
+    Ok(())
+}
+
 const NFT_TABLE_NAME: &str = "zhub_zapret";
 const IPT_CHAIN_RAW: &str = "ZHUB_ZAPRET_RAW";
 const IPT_CHAIN_OUT: &str = "ZHUB_ZAPRET_OUT";
@@ -1238,6 +1304,14 @@ mod tests {
             script.contains("udp dport { 443, 1024-65535 }"),
             "UDP set not coalesced:\n{script}"
         );
+    }
+
+    #[test]
+    fn parse_nfqueue_holder_reads_queue_and_pid_columns() {
+        let proc_text = "  200     1083     0 2 65535     0     0        1  1\n  201     4242     0 2 65535     0     0        1  1\ngarbage line\n";
+        assert_eq!(parse_nfqueue_holder(proc_text, 200), Some(1083));
+        assert_eq!(parse_nfqueue_holder(proc_text, 201), Some(4242));
+        assert_eq!(parse_nfqueue_holder(proc_text, 202), None);
     }
 
     #[test]

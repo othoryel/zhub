@@ -4,6 +4,6 @@ Name=zhub
 Comment=Zapret 2, VPN & TG WS Proxy Controller
 Exec=zhub
 Icon=zhub
-Categories=Network;System;
+Categories=Network;
 StartupWMClass=zhub
 Terminal=false

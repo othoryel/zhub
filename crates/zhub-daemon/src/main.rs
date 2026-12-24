@@ -9,7 +9,7 @@ use zhub_core::{
     TgProxySettingsPatch, UiPrefsPatch, ZapretConfig, ZHUB_VERSION,
 };
 
-const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
+use zhub_core::DAEMON_RPC_MAX_REQUEST_BYTES as MAX_LINE_BYTES;
 const MAX_CONCURRENT_REQUESTS: usize = 16;
 const HTTP_PREFIXES: &[&[u8]] = &[
     b"GET ",
@@ -75,6 +75,18 @@ fn param_str(params: &Value, key: &str) -> Option<String> {
         .get(key)
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
+}
+
+fn warp_format_param(params: &Value) -> Result<Option<&str>, &'static str> {
+    if params.is_null() {
+        return Ok(None);
+    }
+    let fields = params.as_object().ok_or("expected an object for generate_warp_profile params")?;
+    match fields.get("format") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err("WARP profile format must be a string or null"),
+    }
 }
 
 fn param_bool(params: &Value, key: &str) -> Option<bool> {
@@ -400,6 +412,82 @@ async fn dispatch_rpc(manager: &Arc<AppManager>, req: RpcRequest) -> RpcResponse
             }
             None => RpcResponse::err(id, "missing required string parameter 'subscription_id'"),
         },
+        "sub_proxy_status" => {
+            RpcResponse::from_result(id, Ok::<_, String>(manager.sub_proxy_status().await))
+        }
+        "sub_proxy_create" => match param_str(&params, "url") {
+            Some(url) => {
+                let custom_hwid = param_str(&params, "custom_hwid");
+                let name = param_str(&params, "name");
+                RpcResponse::from_result(
+                    id,
+                    manager.sub_proxy_create(url, custom_hwid, name).await,
+                )
+            }
+            None => RpcResponse::err(id, "missing required string parameter 'url'"),
+        },
+        "sub_proxy_update_hwid" => match param_str(&params, "id") {
+            Some(proxy_id) => {
+                let custom_hwid = param_str(&params, "custom_hwid");
+                RpcResponse::from_result(
+                    id,
+                    manager.sub_proxy_update_hwid(proxy_id, custom_hwid).await,
+                )
+            }
+            None => RpcResponse::err(id, "missing required string parameter 'id'"),
+        },
+        "sub_proxy_delete" => match param_str(&params, "id") {
+            Some(proxy_id) => RpcResponse::from_result(id, manager.sub_proxy_delete(proxy_id).await),
+            None => RpcResponse::err(id, "missing required string parameter 'id'"),
+        },
+        "sub_proxy_set_allow_lan" => match param_bool(&params, "allow_lan") {
+            Some(allow_lan) => {
+                RpcResponse::from_result(id, manager.sub_proxy_set_allow_lan(allow_lan).await)
+            }
+            None => RpcResponse::err(id, "missing required bool parameter 'allow_lan'"),
+        },
+        "sub_proxy_sync_payload" => match param_str(&params, "id") {
+            Some(proxy_id) => {
+                RpcResponse::from_result(id, manager.sub_proxy_sync_payload(proxy_id).await)
+            }
+            None => RpcResponse::err(id, "missing required string parameter 'id'"),
+        },
+        "sub_proxy_start_capture" => {
+            RpcResponse::from_result(id, manager.sub_proxy_start_capture().await)
+        }
+        "sub_proxy_capture_status" => {
+            RpcResponse::from_result(id, Ok::<_, String>(manager.sub_proxy_capture_status().await))
+        }
+        "sub_proxy_stop_capture" => {
+            RpcResponse::from_result(id, Ok::<_, String>(manager.sub_proxy_stop_capture().await))
+        }
+        "sub_proxy_set_spoof_identity" => {
+            let identity = params
+                .get("identity")
+                .cloned()
+                .ok_or_else(|| "missing required parameter 'identity'".to_string())
+                .and_then(|v| {
+                    serde_json::from_value::<zhub_core::sub_proxy::DeviceIdentity>(v)
+                        .map_err(|e| format!("invalid 'identity' parameter: {e}"))
+                });
+            let enabled = param_bool(&params, "enabled").unwrap_or(true);
+            match identity {
+                Ok(ident) => RpcResponse::from_result(
+                    id,
+                    manager.sub_proxy_set_spoof_identity(ident, enabled).await,
+                ),
+                Err(e) => RpcResponse::err(id, e),
+            }
+        }
+        "sub_proxy_set_spoof_enabled" => match param_bool(&params, "enabled") {
+            Some(enabled) => {
+                RpcResponse::from_result(id, manager.sub_proxy_set_spoof_enabled(enabled).await)
+            }
+            None => RpcResponse::err(id, "missing required bool parameter 'enabled'"),
+        },
+        "sub_proxy_clear_spoof_identity" => {
+            RpcResponse::from_result(id, manager.sub_proxy_clear_spoof_identity().await)
+        }
         "delete_vpn_group" => match param_str(&params, "group_key") {
             Some(gk) => RpcResponse::from_result(id, manager.delete_vpn_group(gk).await),
             None => RpcResponse::err(id, "missing required string parameter 'group_key'"),
@@ -580,15 +668,24 @@ async fn dispatch_rpc(manager: &Arc<AppManager>, req: RpcRequest) -> RpcResponse
             let custom_ip = param_str(&params, "custom_ip");
             RpcResponse::from_result(id, manager.check_twitch_sni(custom_ip).await)
         }
-        "check_network_conflicts" => RpcResponse::from_result(
-            id,
-            Ok::<_, String>(manager.check_network_conflicts()),
-        ),
+        "check_network_conflicts" => {
+            let mgr = Arc::clone(manager);
+            let result = tokio::task::spawn_blocking(move || mgr.check_network_conflicts())
+                .await
+                .map_err(|_| "Conflict check unavailable".to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            RpcResponse::from_result(id, result)
+        },
         "test_youtube_cdn" => RpcResponse::from_result(id, manager.test_youtube_cdn().await),
-        "generate_warp_profile" => {
-            let format = param_str(&params, "format");
-            RpcResponse::from_result(id, manager.generate_warp_profile(format.as_deref()).await)
-        }
+        "generate_warp_profile" => match warp_format_param(&params) {
+            Ok(format) => {
+                let options: Option<zhub_core::types::WarpGeneratorOptions> = params
+                    .get("options")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                RpcResponse::from_result(id, manager.generate_warp_profile(format, options).await)
+            }
+            Err(message) => RpcResponse::err(id, message),
+        },
         "run_targeted_scan" => {
             let favorites_only = params
                 .get("favorites_only")
@@ -1328,6 +1425,19 @@ async fn main() {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn warp_preflight_rpc_distinguishes_omitted_format_from_wrong_type() {
+        for params in [Value::Null, json!({}), json!({"format":null})] {
+            assert_eq!(warp_format_param(&params), Ok(None));
+        }
+        let params = json!({"format":"wireguard"});
+        assert_eq!(warp_format_param(&params), Ok(Some("wireguard")));
+        for params in [json!({"format": 12}), json!({"format": false}), json!({"format": []}),
+                       json!({"format": {}}), json!([])] {
+            assert!(warp_format_param(&params).is_err(), "invalid format input must never select the default");
+        }
+    }
 
     fn test_paths(root: &Path) -> AppPaths {
         AppPaths {
