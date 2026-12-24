@@ -327,12 +327,12 @@ test('StrategiesPage renders safely with null state before hydrating', async () 
   assert.ok(full.includes('Автопроверка и автоподбор стратегии'));
 });
 
-test('VpnPage renders single WARP (AmneziaWG) button without free labels in ru and en', async () => {
+test('VpnPage renders single WARP Generator button without free labels in ru and en', async () => {
   for (const lang of ['ru', 'en']) {
     const state = structuredClone(sample);
     state.ui_prefs.language = lang;
     const html = await render('Vpn', lang, state);
-    assert.ok(html.includes('WARP (AmneziaWG)'));
+    assert.ok(html.includes(lang === 'ru' ? 'Генератор WARP' : 'WARP Generator'));
     assert.ok(!html.includes('>WARP<'));
     assert.ok(!html.includes('бесплатно'));
     assert.ok(!html.includes('Create free WARP'));
@@ -509,7 +509,7 @@ test('Home preserves the selected imported native AWG in combined view and expla
   try {
     Object.assign(init,{homeTab:'combined',combinedChoice:'imported-fixture'});
     const html = await render('Home','en',state);
-    assert.match(html,/Imported AWG: native VPN only/);
+    assert.match(html,/native VPN component support VPN-only/);
     assert.match(html,/Default route: Direct/);
     assert.match(html,/Set default route to VPN/);
   } finally { Object.assign(init,old); }

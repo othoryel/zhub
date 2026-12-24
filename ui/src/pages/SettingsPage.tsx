@@ -190,16 +190,16 @@ export function SettingsPage() {
   const canInstallZHub = !!installableTag(state);
   const localMethod = localUpdateMethod(state);
   const updateMethodNote = localMethod === 'package_manager'
-    ? (ru ? 'Обновите Маршрутизация через пакетный менеджер.' : 'Use your package manager to update this installation.')
+    ? (ru ? 'Обновите ZHub через пакетный менеджер.' : 'Use your package manager to update this installation.')
     : localMethod === 'manual' ? (ru ? 'Обновите эту копию вручную.' : 'Update this copy manually.')
-    : localMethod === 'missing_pkexec' ? (ru ? 'Для обновлений из приложения установите pkexec и перезапустите Маршрутизация.' : 'Install pkexec to enable in-app updates. Restart Маршрутизация afterwards.')
+    : localMethod === 'missing_pkexec' ? (ru ? 'Для обновлений из приложения установите pkexec и перезапустите ZHub.' : 'Install pkexec to enable in-app updates. Restart ZHub afterwards.')
     : null;
   const onZHubRelease = async () => {
     if (canInstallZHub) { showUpdate(); return; }
     try { await openExternalUrl(officialReleasePage(state.updates)); }
     catch (e) { showToast(t(lang, 'toast.errorPrefix', { msg: String(e) }), 'error'); }
   };
-  const zhubActionLabel = canInstallZHub ? (ru ? 'Обновить Маршрутизация' : 'Update Маршрутизация') : (ru ? 'Открыть выпуск' : 'Open release');
+  const zhubActionLabel = canInstallZHub ? (ru ? 'Обновить ZHub' : 'Update ZHub') : (ru ? 'Открыть выпуск' : 'Open release');
 
   const isLinux = state.platform === 'linux';
   const daemonCmd = 'sudo systemctl enable --now zhub-daemon.socket';
@@ -398,8 +398,8 @@ export function SettingsPage() {
         <div className="surface-card px-4 py-3 flex flex-wrap items-center justify-between gap-3 border-[var(--accent)]/35 bg-[var(--accent-soft)]/40">
           <div className="text-[13px] text-[var(--text-primary)]">
             {ru
-              ? `Доступно обновление Маршрутизация ${state.updates.zhub_latest ?? ''}`.trim()
-              : `Маршрутизация update ${state.updates.zhub_latest ?? ''} is available`.trim()}
+              ? `Доступно обновление ZHub ${state.updates.zhub_latest ?? ''}`.trim()
+              : `ZHub update ${state.updates.zhub_latest ?? ''} is available`.trim()}
             {updateMethodNote && <div className="text-[12px] text-[var(--text-secondary)]">{updateMethodNote}</div>}
           </div>
           <Button variant="primary" size="sm" onClick={onZHubRelease}>
@@ -1424,7 +1424,7 @@ export function SettingsPage() {
         <section className="surface-card px-5 py-4">
           <h2 className="font-semibold text-sm">{ru ? 'Резервная копия' : 'Backup'}</h2>
           <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
-            {ru ? 'Создавать и восстанавливать резервные копии можно в приложении Маршрутизация.' : 'Create and restore backups in the Маршрутизация desktop app.'}
+            {ru ? 'Создавать и восстанавливать резервные копии можно в приложении ZHub.' : 'Create and restore backups in the ZHub desktop app.'}
           </p>
         </section>
       ) : (

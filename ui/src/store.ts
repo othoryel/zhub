@@ -1106,7 +1106,7 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
   async recoverNetwork() {
     try {
       get().applyState(await api.recoverNetwork());
-      get().showToast(get().lang === 'ru' ? 'Сеть восстановлена: Zapret и VPN остановлены, правила Маршрутизация сняты' : 'Network recovered: Zapret and VPN stopped, Маршрутизация rules removed', 'info');
+      get().showToast(get().lang === 'ru' ? 'Сеть восстановлена: Zapret и VPN остановлены, правила ZHub сняты' : 'Network recovered: Zapret and VPN stopped, ZHub rules removed', 'info');
       return true;
     } catch (err) {
       try { get().applyState(await api.getState()); } catch { /* original error */ }
