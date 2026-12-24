@@ -101,6 +101,10 @@ fn extract_wrapped_or_flat(params: &Value, wrapper_key: &str) -> Value {
 }
 
 async fn dispatch_rpc(manager: &Arc<AppManager>, req: RpcRequest) -> RpcResponse {
+    Box::pin(dispatch_rpc_inner(manager, req)).await
+}
+
+async fn dispatch_rpc_inner(manager: &Arc<AppManager>, req: RpcRequest) -> RpcResponse {
     let id = req.id.clone();
     let params = req.params;
     match req.method.as_str() {
@@ -676,6 +680,19 @@ async fn dispatch_rpc(manager: &Arc<AppManager>, req: RpcRequest) -> RpcResponse
                 .and_then(|r| r.map_err(|e| e.to_string()));
             RpcResponse::from_result(id, result)
         },
+        "stop_conflict_target" => Box::pin(async move {
+            let pid = params
+                .get("pid")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+            let service = param_str(&params, "service");
+            let mgr = Arc::clone(manager);
+            let result = tokio::task::spawn_blocking(move || mgr.stop_conflict_target(pid, service))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            RpcResponse::from_result(id, result)
+        }).await,
         "test_youtube_cdn" => RpcResponse::from_result(id, manager.test_youtube_cdn().await),
         "generate_warp_profile" => match warp_format_param(&params) {
             Ok(format) => {
@@ -1610,6 +1627,18 @@ mod tests {
         )
         .await;
         assert!(conflicts.ok);
+
+        let stop_missing = dispatch_rpc(
+            &mgr,
+            RpcRequest {
+                id: json!(13),
+                method: "stop_conflict_target".to_string(),
+                params: json!({}),
+            },
+        )
+        .await;
+        assert!(!stop_missing.ok);
+        assert!(!stop_missing.error.as_deref().unwrap_or("").contains("unknown method"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
