@@ -44,8 +44,6 @@ export function chooseVpnAction(kind: string | undefined, mode: string, explicit
     ? 'combined' : 'vpn';
 }
 
-const COLLAPSED_GROUPS_STORAGE_KEY = 'zhub.vpn.collapsed_groups';
-
 interface ProfileGroup {
   key: string;
   title: string;
@@ -53,28 +51,6 @@ interface ProfileGroup {
   isSubscription: boolean;
   subscriptionId: string | null;
   profiles: VpnProfileSummary[];
-}
-
-function loadCollapsedGroups(): string[] {
-  try {
-    const raw = window.localStorage.getItem(COLLAPSED_GROUPS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return parsed.filter((item): item is string => typeof item === 'string');
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return [];
-}
-
-function saveCollapsedGroups(keys: string[]): void {
-  try {
-    window.localStorage.setItem(COLLAPSED_GROUPS_STORAGE_KEY, JSON.stringify(keys));
-  } catch {
-    // ignore storage errors
-  }
 }
 
 function formatProtocolBadge(kind: string): string {
@@ -232,7 +208,7 @@ function vpnCopy(lang: ResolvedLang, isLinux: boolean) {
   }
 }
 
-export function VpnPage() {
+export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean } = {}) {
   useEffect(() => {
     if (!isTauri()) return;
     let active = true;
@@ -267,7 +243,7 @@ export function VpnPage() {
   const rejectedLines = draft.rejectedLines;
 
   const [sortMode, setSortMode] = useState<SortMode>('source');
-  const [collapsedGroups, setCollapsedGroups] = useState<string[]>(() => loadCollapsedGroups());
+  const [expandedGroups, setExpandedGroups] = useState<string[]>([]);
 
   const [pingingIds, setPingingIds] = useState<Record<string, boolean>>({});
   const [pingingGroupKey, setPingingGroupKey] = useState<string | null>(null);
@@ -373,28 +349,22 @@ export function VpnPage() {
 
   if (!state) return null;
 
-  const collapsedSet = new Set(collapsedGroups);
+  const expandedSet = new Set(expandedGroups);
+  const isGroupExpanded = (key: string) => (defaultExpanded ? true : expandedSet.has(key));
   const allCollapsed =
-    groups.length > 0 && groups.every((group) => collapsedSet.has(group.key));
-
-  const updateCollapsed = (next: string[]) => {
-    setCollapsedGroups(next);
-    saveCollapsedGroups(next);
-  };
+    groups.length > 0 && groups.every((group) => !isGroupExpanded(group.key));
 
   const toggleGroup = (groupKey: string) => {
-    if (collapsedSet.has(groupKey)) {
-      updateCollapsed(collapsedGroups.filter((k) => k !== groupKey));
-    } else {
-      updateCollapsed([...collapsedGroups, groupKey]);
-    }
+    setExpandedGroups((prev) =>
+      prev.includes(groupKey) ? prev.filter((k) => k !== groupKey) : [...prev, groupKey],
+    );
   };
 
   const toggleCollapseAll = () => {
     if (allCollapsed) {
-      updateCollapsed([]);
+      setExpandedGroups(groups.map((g) => g.key));
     } else {
-      updateCollapsed(groups.map((g) => g.key));
+      setExpandedGroups([]);
     }
   };
 
@@ -520,9 +490,7 @@ export function VpnPage() {
     setDeletingGroupKey(groupKey);
     try {
       await deleteVpnGroup(groupKey);
-      if (collapsedSet.has(groupKey)) {
-        updateCollapsed(collapsedGroups.filter((k) => k !== groupKey));
-      }
+      setExpandedGroups((prev) => prev.filter((k) => k !== groupKey));
     } finally {
       setDeletingGroupKey(null);
     }
@@ -948,7 +916,7 @@ export function VpnPage() {
 
           {/* Group Accordions */}
           {groups.map((group) => {
-            const isCollapsed = collapsedSet.has(group.key);
+            const isCollapsed = !isGroupExpanded(group.key);
             const hasConnected =
               (state.mode === 'vpn' || state.mode === 'combined') &&
               Boolean(state.active_profile) &&

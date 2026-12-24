@@ -598,6 +598,7 @@ fn parse_wireguard_uri(
         source_url: None,
         source_group: None,
         awg_junk: None,
+        dns_server: None,
     })
 }
 
@@ -1257,6 +1258,7 @@ fn parse_link(raw_link: &str) -> ZhubResult<VpnProfileSecret> {
         source_url: None,
         source_group: None,
         awg_junk: None,
+        dns_server: None,
     })
 }
 
@@ -1489,6 +1491,7 @@ fn parse_wireguard(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
         source_url: None,
         source_group: None,
         awg_junk: None,
+        dns_server: None,
     })
 }
 
@@ -1846,6 +1849,7 @@ fn parse_amneziawg(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
         source_url: None,
         source_group: None,
         awg_junk: None,
+        dns_server: None,
     })
 }
 
@@ -2162,6 +2166,7 @@ fn parse_amnezia_vpn_uri(
                                 source_url: None,
                                 source_group: None,
                                 awg_junk: None,
+        dns_server: None,
                             })
                         });
                         match res {
@@ -2216,6 +2221,7 @@ fn parse_amnezia_vpn_uri(
                                 source_url: None,
                                 source_group: None,
         awg_junk: None,
+        dns_server: None,
                             }),
                             Err(e) => rejected.push(format!("{cname}: {e}")),
                         }
@@ -3029,6 +3035,7 @@ fn convert_xray_outbound(ob: &Map<String, Value>, fallback_name: &str) -> ZhubRe
         source_url: None,
         source_group: None,
         awg_junk: None,
+        dns_server: None,
     }))
 }
 
@@ -3234,6 +3241,7 @@ fn convert_singbox_wireguard(
         source_url: None,
         source_group: None,
         awg_junk: None,
+        dns_server: None,
     })
 }
 
@@ -3468,6 +3476,7 @@ fn convert_singbox_outbound(
         source_url: None,
         source_group: None,
         awg_junk: None,
+        dns_server: None,
     }))
 }
 
@@ -3981,6 +3990,7 @@ fn parse_clash_yaml_proxies(
                     source_url: None,
                     source_group: None,
         awg_junk: None,
+        dns_server: None,
                 });
                 continue;
             }
@@ -4213,6 +4223,7 @@ fn parse_clash_yaml_proxies(
             source_url: None,
             source_group: None,
         awg_junk: None,
+        dns_server: None,
         });
     }
 
@@ -4373,6 +4384,7 @@ pub fn import_profiles_report(
                 source_url: None,
                 source_group: None,
         awg_junk: None,
+        dns_server: None,
             }],
             Vec::new(),
         ));
@@ -5201,10 +5213,16 @@ pub fn build_singbox_config(
         "log".to_string(),
         json!({ "level": "warn", "timestamp": true }),
     );
+    let dns_ip = profile
+        .dns_server
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("1.1.1.1");
     let primary_dns = if is_tcp_only_profile(profile) {
-        json!({ "type": "tcp", "tag": "dns", "server": "1.1.1.1", "server_port": 53, "detour": "vpn" })
+        json!({ "type": "tcp", "tag": "dns", "server": dns_ip, "server_port": 53, "detour": "vpn" })
     } else {
-        json!({ "type": "udp", "tag": "dns", "server": "1.1.1.1", "detour": "vpn" })
+        json!({ "type": "udp", "tag": "dns", "server": dns_ip, "detour": "vpn" })
     };
     let dns_final = if default_route == "vpn" { "dns" } else { "bootstrap" };
     cfg.insert(

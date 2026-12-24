@@ -813,7 +813,8 @@ export interface CustomEndpointProbeResult {
 
 export interface WarpGeneratorOptions {
   variant?: 'awg1' | 'awg2' | 'awg3' | 'wireguard';
-  server?: 'def' | 'FL' | 'NL' | 'PL' | 'LV' | 'DE' | 'EE' | 'RU' | 'lteFL' | 'ltePL' | 'lteDE';
+  server?: 'default' | 'default2' | 'fra1' | 'fra2' | 'random' | 'custom';
+  custom_endpoint?: string;
   dns?: 'cf' | 'malw' | 'bezmezhau' | 'geohide' | 'geodema' | 'google';
   mtu?: number;
   ipv6?: boolean;

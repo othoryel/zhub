@@ -378,9 +378,9 @@ export function SettingsPage() {
 
   const settingsTabs: TabItem<SettingsTabId>[] = [
     { id: 'general', label: ru ? 'Основные' : 'General', icon: Palette },
-    { id: 'engine', label: ru ? 'Движок и сеть' : 'Engine & network', icon: Power },
+    { id: 'engine', label: ru ? 'Движок и обновления' : 'Engine & updates', icon: Power },
     { id: 'history', label: ru ? 'История' : 'History', icon: Activity },
-    { id: 'backup', label: ru ? 'Копии и обновления' : 'Backup & updates', icon: Lock },
+    { id: 'backup', label: ru ? 'Резервные копии' : 'Backups', icon: Lock },
   ];
 
   return (

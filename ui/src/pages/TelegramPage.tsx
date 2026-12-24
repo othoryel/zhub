@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import {
   Activity,
   AlertTriangle,
   ArrowUpRight,
   Check,
   Copy,
+  Download,
   Loader2,
-  Monitor,
   Power,
   RefreshCw,
   Send,
@@ -119,9 +120,19 @@ export function TelegramPage() {
   const updateTgProxySettings = useZhubStore((s) => s.updateTgProxySettings);
   const regenerateTgProxySecret = useZhubStore((s) => s.regenerateTgProxySecret);
   const testTgProxy = useZhubStore((s) => s.testTgProxy);
+  const checkUpdates = useZhubStore((s) => s.checkUpdates);
+  const setSettingsTab = useZhubStore((s) => s.setSettingsTab);
   const showToast = useZhubStore((s) => s.showToast);
 
   const tg = state?.tg_proxy;
+
+  const [tgVersion, setTgVersion] = useState<{
+    current?: string;
+    latest?: string;
+    update: boolean;
+  } | null>(null);
+  const [checkingTgUpdate, setCheckingTgUpdate] = useState(false);
+  const [tgUpdateChecked, setTgUpdateChecked] = useState(false);
 
   const [toggling, setToggling] = useState(false);
   const [switchingBind, setSwitchingBind] = useState(false);
@@ -197,6 +208,62 @@ export function TelegramPage() {
       cancelled = true;
     };
   }, [state?.platform, isLanModeEarly, tg?.running, tg?.port]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let cancelled = false;
+    void invoke<Record<string, { current?: string; latest?: string; update: boolean }>>(
+      'vpn_component_versions',
+      { online: false },
+    )
+      .then((res) => {
+        if (!cancelled && res?.tg_proxy) setTgVersion(res.tg_proxy);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleCheckTgUpdate = async () => {
+    if (checkingTgUpdate) return;
+    setCheckingTgUpdate(true);
+    try {
+      const [compRes] = await Promise.all([
+        isTauri()
+          ? invoke<Record<string, { current?: string; latest?: string; update: boolean }>>(
+              'vpn_component_versions',
+              { online: true },
+            )
+          : Promise.resolve(
+              {} as Record<string, { current?: string; latest?: string; update: boolean }>,
+            ),
+        checkUpdates().catch(() => {}),
+      ]);
+      const info = compRes?.tg_proxy ?? null;
+      if (info) setTgVersion(info);
+      setTgUpdateChecked(true);
+      if (info?.update && info.latest) {
+        showToast(
+          ru
+            ? `Доступна новая версия Flowseal/tg-ws-proxy: v${info.latest}`
+            : `New Flowseal/tg-ws-proxy release available: v${info.latest}`,
+          'info',
+        );
+      } else if (info?.latest) {
+        showToast(
+          ru
+            ? `Telegram WS Proxy актуален (v${info.current ?? info.latest})`
+            : `Telegram WS Proxy is up to date (v${info.current ?? info.latest})`,
+          'ok',
+        );
+      }
+    } catch (e) {
+      showToast(String(e), 'error');
+    } finally {
+      setCheckingTgUpdate(false);
+    }
+  };
 
   if (!state || !tg) return null;
 
@@ -385,23 +452,40 @@ export function TelegramPage() {
         ) : null}
 
         <div className="divide-y divide-[var(--border-subtle)]">
-          {/* Access Mode Row */}
-          <div className="px-4 py-3.5 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2 min-w-0">
-                {isLanMode ? (
-                  <Smartphone className="w-4 h-4 text-[var(--accent)] shrink-0" strokeWidth={1.6} aria-hidden="true" />
+          {/* Row 1: Quick Connect on PC + Access Mode Toggle */}
+          <div className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <Button
+                variant={running ? 'primary' : 'secondary'}
+                size="sm"
+                onClick={() => void openExternalUrl(tg.tg_link)}
+              >
+                <span>{t(lang, 'tg.openInTelegram')}</span>
+                <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.6} />
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                iconOnly
+                tooltip={copy.copyPcLinkTooltip}
+                aria-label={copy.copyPcLinkTooltip}
+                onClick={() => void handleCopy('link', proxyLink)}
+              >
+                {copiedKey === 'link' ? (
+                  <Check className="w-3.5 h-3.5 text-[var(--status-ok)]" strokeWidth={1.7} />
                 ) : (
-                  <Monitor className="w-4 h-4 text-[var(--text-tertiary)] shrink-0" strokeWidth={1.6} aria-hidden="true" />
+                  <Copy className="w-3.5 h-3.5" strokeWidth={1.6} />
                 )}
-                <span className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                  {copy.accessTitle}
-                </span>
-                {switchingBind ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
-                ) : null}
-              </div>
+              </Button>
+              <span className="text-[12px] text-[var(--text-tertiary)] hidden sm:inline">
+                {connectHost}:{tg.port}
+              </span>
+            </div>
 
+            <div className="flex items-center gap-2 shrink-0">
+              {switchingBind ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
+              ) : null}
               <Tabs
                 variant="segmented"
                 size="sm"
@@ -414,41 +498,70 @@ export function TelegramPage() {
                 ]}
               />
             </div>
-
-            <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
-              {isLanMode ? copy.lanHint(lanIp, tg.port) : copy.localHint}
-            </p>
           </div>
 
-          {/* Windows Firewall Row (clean aligned row, no awkward dropdown arrow) */}
-          {state.platform === 'windows' && isLanMode ? (
-            <div className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          {/* Row 2: Phone link (LAN mode only) */}
+          {isLanMode && lanIp && lanProxyLink ? (
+            <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                <Shield className="w-4 h-4 text-[var(--text-tertiary)] shrink-0 mt-0.5" strokeWidth={1.6} aria-hidden="true" />
+                <Smartphone
+                  className="w-4 h-4 text-[var(--accent)] shrink-0 mt-0.5"
+                  strokeWidth={1.6}
+                  aria-hidden="true"
+                />
                 <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                     <span className="text-[13px] font-medium text-[var(--text-primary)]">
-                      {copy.firewallTitle}
+                      {copy.phoneLink}
                     </span>
-                    {firewallRuleActive === true ? (
-                      <StatusBadge
-                        tone="ok"
-                        dot
-                        label={ru ? 'Правило активно' : 'Rule active'}
-                      />
-                    ) : firewallRuleActive === false ? (
-                      <StatusBadge
-                        tone="muted"
-                        label={ru ? 'Не добавлено' : 'Not added'}
-                      />
-                    ) : null}
+                    <span className="font-mono text-[12px] tabular-nums text-[var(--text-secondary)]">
+                      {lanIp}:{tg.port}
+                    </span>
                   </div>
                   <p className="text-[12px] text-[var(--text-tertiary)] mt-0.5 leading-snug">
-                    {copy.firewallDesc}
+                    {copy.phoneDesc}
                   </p>
                 </div>
               </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="shrink-0">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void handleCopy('lan-link', lanProxyLink)}
+                >
+                  {copiedKey === 'lan-link' ? (
+                    <Check className="w-3.5 h-3.5 text-[var(--status-ok)]" strokeWidth={1.7} />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" strokeWidth={1.6} />
+                  )}
+                  <span>{copiedKey === 'lan-link' ? t(lang, 'tg.copied') : copy.copyLink}</span>
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
+          {/* Row 3: Windows Firewall (LAN mode on Windows only) */}
+          {state.platform === 'windows' && isLanMode ? (
+            <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                <Shield className="w-4 h-4 text-[var(--text-tertiary)] shrink-0" strokeWidth={1.6} aria-hidden="true" />
+                <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  {copy.firewallTitle}
+                </span>
+                {firewallRuleActive === true ? (
+                  <StatusBadge
+                    tone="ok"
+                    dot
+                    label={ru ? 'Правило активно' : 'Rule active'}
+                  />
+                ) : firewallRuleActive === false ? (
+                  <StatusBadge
+                    tone="muted"
+                    label={ru ? 'Не добавлено' : 'Not added'}
+                  />
+                ) : null}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                 {!running ? (
                   <Tooltip
                     content={
@@ -458,11 +571,7 @@ export function TelegramPage() {
                     }
                   >
                     <span>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled
-                      >
+                      <Button variant="secondary" size="sm" disabled>
                         {copy.firewallAllow}
                       </Button>
                     </span>
@@ -477,47 +586,51 @@ export function TelegramPage() {
                     {copy.firewallAllow}
                   </Button>
                 )}
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={firewallBusy || firewallRuleActive === false}
-                  onClick={() => void configureFirewall(false)}
-                >
-                  {copy.firewallRemove}
-                </Button>
+                {firewallRuleActive === true ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={firewallBusy}
+                    onClick={() => void configureFirewall(false)}
+                  >
+                    {copy.firewallRemove}
+                  </Button>
+                ) : null}
               </div>
             </div>
           ) : null}
 
-          {/* 4-Metric Telemetry Strip */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-[var(--border-subtle)]">
-            <div className="px-4 py-3">
-              <div className="text-[11.5px] text-[var(--text-tertiary)]">{t(lang, 'tg.statsActive')}</div>
-              <div className="mt-0.5 font-mono text-[14.5px] font-medium tabular-nums text-[var(--text-primary)]">
-                {tg.active_connections}
+          {/* Row 4: Live Telemetry Strip (only when running — no wall of zeros when off) */}
+          {running ? (
+            <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-[var(--border-subtle)]">
+              <div className="px-4 py-2.5">
+                <div className="text-[11px] text-[var(--text-tertiary)]">{t(lang, 'tg.statsActive')}</div>
+                <div className="mt-0.5 font-mono text-[14px] font-medium tabular-nums text-[var(--text-primary)]">
+                  {tg.active_connections}
+                </div>
+              </div>
+              <div className="px-4 py-2.5">
+                <div className="text-[11px] text-[var(--text-tertiary)]">{t(lang, 'tg.statsTotal')}</div>
+                <div className="mt-0.5 font-mono text-[14px] font-medium tabular-nums text-[var(--text-primary)]">
+                  {tg.total_connections}
+                </div>
+              </div>
+              <div className="px-4 py-2.5">
+                <div className="text-[11px] text-[var(--text-tertiary)]">{t(lang, 'tg.statsTraffic')}</div>
+                <div className="mt-0.5 font-mono text-[13px] font-medium tabular-nums text-[var(--text-primary)]">
+                  ↑ {formatBytes(tg.bytes_up)} · ↓ {formatBytes(tg.bytes_down)}
+                </div>
+              </div>
+              <div className="px-4 py-2.5">
+                <div className="text-[11px] text-[var(--text-tertiary)]">{t(lang, 'tg.statsRoutes')}</div>
+                <div className="mt-0.5 font-mono text-[12.5px] font-medium tabular-nums text-[var(--text-primary)] truncate">
+                  WS {tg.ws_connections} / CF {tg.cf_connections} / TCP {tg.tcp_connections}
+                </div>
               </div>
             </div>
-            <div className="px-4 py-3">
-              <div className="text-[11.5px] text-[var(--text-tertiary)]">{t(lang, 'tg.statsTotal')}</div>
-              <div className="mt-0.5 font-mono text-[14.5px] font-medium tabular-nums text-[var(--text-primary)]">
-                {tg.total_connections}
-              </div>
-            </div>
-            <div className="px-4 py-3">
-              <div className="text-[11.5px] text-[var(--text-tertiary)]">{t(lang, 'tg.statsTraffic')}</div>
-              <div className="mt-0.5 font-mono text-[13.5px] font-medium tabular-nums text-[var(--text-primary)]">
-                ↑ {formatBytes(tg.bytes_up)} · ↓ {formatBytes(tg.bytes_down)}
-              </div>
-            </div>
-            <div className="px-4 py-3">
-              <div className="text-[11.5px] text-[var(--text-tertiary)]">{t(lang, 'tg.statsRoutes')}</div>
-              <div className="mt-0.5 font-mono text-[13px] font-medium tabular-nums text-[var(--text-primary)] truncate">
-                WS {tg.ws_connections} / CF {tg.cf_connections} / TCP {tg.tcp_connections}
-              </div>
-            </div>
-          </div>
+          ) : null}
 
-          {/* Live Test Report */}
+          {/* Row 5: Live Test Report (hide false-alarm local port red badge when proxy is off) */}
           {report ? (
             <div className="px-4 py-3 space-y-2">
               <div className="flex items-center justify-between gap-2 text-[12px]">
@@ -577,34 +690,171 @@ export function TelegramPage() {
                     </span>
                   </span>
                 </Tooltip>
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[var(--control-radius)] border border-[var(--border-subtle)] bg-[var(--bg-input)] text-[12px] font-mono tabular-nums">
-                  <span
-                    className="w-1.5 h-1.5 rounded-full shrink-0"
-                    style={{ backgroundColor: report.local_listening ? 'var(--status-ok)' : 'var(--status-err)' }}
-                  />
-                  <span className="text-[var(--text-secondary)]">{t(lang, 'tg.testLocal')}</span>
-                  <span className="text-[var(--text-primary)]">
-                    {report.local_listening ? t(lang, 'tg.testOk') : t(lang, 'tg.testFail')}
+                {running || report.local_listening ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[var(--control-radius)] border border-[var(--border-subtle)] bg-[var(--bg-input)] text-[12px] font-mono tabular-nums">
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{ backgroundColor: report.local_listening ? 'var(--status-ok)' : 'var(--status-err)' }}
+                    />
+                    <span className="text-[var(--text-secondary)]">{t(lang, 'tg.testLocal')}</span>
+                    <span className="text-[var(--text-primary)]">
+                      {report.local_listening ? t(lang, 'tg.testOk') : t(lang, 'tg.testFail')}
+                    </span>
                   </span>
-                </span>
+                ) : null}
               </div>
             </div>
           ) : null}
+
+          {/* Row 6: Compact Version & Updates Footer */}
+          <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-elevated)]/30">
+            <div className="min-w-0 flex items-center flex-wrap gap-2">
+              <span className="tag-mono">
+                v{tgVersion?.current ?? '1.12.0'}
+              </span>
+              {tgUpdateChecked ? (
+                tgVersion?.update && tgVersion.latest ? (
+                  <span className="text-[12px] text-[var(--accent)] font-medium">
+                    {ru
+                      ? `Доступен Flowseal/tg-ws-proxy v${tgVersion.latest}`
+                      : `Flowseal/tg-ws-proxy v${tgVersion.latest} available`}
+                  </span>
+                ) : tgVersion?.latest ? (
+                  <span className="text-[12px] text-[var(--status-ok)]">
+                    {ru
+                      ? `Актуально (v${tgVersion.latest})`
+                      : `Up to date (v${tgVersion.latest})`}
+                  </span>
+                ) : (
+                  <span className="text-[12px] text-[var(--text-tertiary)]">
+                    {ru ? 'Нет ответа от GitHub' : 'GitHub unreachable'}
+                  </span>
+                )
+              ) : (
+                <span className="text-[12px] text-[var(--text-tertiary)]">
+                  Flowseal/tg-ws-proxy
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {state.updates?.zhub_update_available && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => setSettingsTab('engine')}
+                >
+                  <Download className="w-3.5 h-3.5" strokeWidth={1.6} aria-hidden="true" />
+                  <span>{ru ? 'Обновить ZHub' : 'Update ZHub'}</span>
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={checkingTgUpdate}
+                onClick={() => void handleCheckTgUpdate()}
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${checkingTgUpdate ? 'animate-spin' : ''}`}
+                  strokeWidth={1.6}
+                  aria-hidden="true"
+                />
+                <span>{ru ? 'Проверить обновления' : 'Check updates'}</span>
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                iconOnly
+                aria-label="GitHub · Flowseal/tg-ws-proxy"
+                tooltip="GitHub · Flowseal/tg-ws-proxy"
+                onClick={() =>
+                  void openExternalUrl('https://github.com/Flowseal/tg-ws-proxy/releases/latest')
+                }
+              >
+                <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.6} aria-hidden="true" />
+              </Button>
+            </div>
+          </div>
         </div>
       </SectionCard>
 
-      {/* Card 2: TSPU & Cloudflare Bypass Settings */}
+      {/* Card 2: Unified Collapsible Settings (TSPU/Cloudflare + Manual MTProto + Port/Secret) */}
       <Disclosure
         variant="card"
         icon={<Sliders className="w-4 h-4 text-[var(--accent)]" strokeWidth={1.6} aria-hidden="true" />}
-        title={ru ? 'Обход ТСПУ и Cloudflare' : 'TSPU Bypass & Cloudflare'}
+        title={ru ? 'Настройки прокси, обход ТСПУ и ручной ввод' : 'Proxy settings, TSPU bypass & manual config'}
         subtitle={
           ru
-            ? `Режим: ${cfModeDraft === 'only' ? 'Только CF' : cfModeDraft === 'priority' ? 'Приоритет CF' : 'Авто'}${mediaViaCfDraft ? ' · Медиа через CF' : ''} — маршрутизация, фикс картинок и Worker-домены.`
-            : `Mode: ${cfModeDraft === 'only' ? 'CF Only' : cfModeDraft === 'priority' ? 'CF Priority' : 'Auto'}${mediaViaCfDraft ? ' · Media via CF' : ''} — routing, media fix, and Worker domains.`
+            ? `Режим: ${cfModeDraft === 'only' ? 'Только CF' : cfModeDraft === 'priority' ? 'Приоритет CF' : 'Авто'}${mediaViaCfDraft ? ' · Медиа через CF' : ''} · порт :${tg.port}`
+            : `Mode: ${cfModeDraft === 'only' ? 'CF Only' : cfModeDraft === 'priority' ? 'CF Priority' : 'Auto'}${mediaViaCfDraft ? ' · Media via CF' : ''} · port :${tg.port}`
         }
       >
         <div className="divide-y divide-[var(--border-subtle)]">
+          {/* Manual MTProto Parameters Strip */}
+          <div className="grid grid-cols-1 md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-[var(--border-subtle)]">
+            <button
+              type="button"
+              onClick={() => void handleCopy('server', connectHost)}
+              className="group md:col-span-3 text-left px-4 py-3 hover:bg-[var(--bg-hover)] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-tertiary)]">
+                <span>{copy.server}</span>
+                {copiedKey === 'server' ? (
+                  <Check className="w-3.5 h-3.5 text-[var(--status-ok)] shrink-0" strokeWidth={1.7} />
+                ) : (
+                  <Copy
+                    className="w-3.5 h-3.5 text-[var(--text-muted)] opacity-50 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity shrink-0"
+                    strokeWidth={1.6}
+                  />
+                )}
+              </div>
+              <div className="mt-0.5 font-mono text-[13px] tabular-nums text-[var(--text-primary)]">
+                {connectHost}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleCopy('port', String(tg.port))}
+              className="group md:col-span-2 text-left px-4 py-3 hover:bg-[var(--bg-hover)] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-tertiary)]">
+                <span>{copy.port}</span>
+                {copiedKey === 'port' ? (
+                  <Check className="w-3.5 h-3.5 text-[var(--status-ok)] shrink-0" strokeWidth={1.7} />
+                ) : (
+                  <Copy
+                    className="w-3.5 h-3.5 text-[var(--text-muted)] opacity-50 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity shrink-0"
+                    strokeWidth={1.6}
+                  />
+                )}
+              </div>
+              <div className="mt-0.5 font-mono text-[13px] tabular-nums text-[var(--text-primary)]">
+                {tg.port}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleCopy('secret', ddSecret)}
+              className="group md:col-span-7 min-w-0 text-left px-4 py-3 hover:bg-[var(--bg-hover)] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-tertiary)]">
+                <span>{copy.secret}</span>
+                {copiedKey === 'secret' ? (
+                  <Check className="w-3.5 h-3.5 text-[var(--status-ok)] shrink-0" strokeWidth={1.7} />
+                ) : (
+                  <Copy
+                    className="w-3.5 h-3.5 text-[var(--text-muted)] opacity-50 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity shrink-0"
+                    strokeWidth={1.6}
+                  />
+                )}
+              </div>
+              <div className="mt-0.5 font-mono text-[12.5px] text-[var(--text-primary)] truncate select-all">
+                {ddSecret}
+              </div>
+            </button>
+          </div>
+
           {/* Routing mode */}
           <div className="px-4 py-3.5">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -728,259 +978,72 @@ export function TelegramPage() {
             </div>
           </div>
 
-          <div className="px-4 py-3 flex items-center justify-end gap-2">
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={!isDirty || !portValid || saving}
-              loading={saving}
-              onClick={() => void handleSaveAdvanced()}
-            >
-              <span>{t(lang, 'tg.saveSettings')}</span>
-            </Button>
-          </div>
-        </div>
-      </Disclosure>
-
-      {/* Card 3: Clean Connection Setup & Unblurred Parameters */}
-      <SectionCard
-        title={t(lang, 'tg.guideTitle')}
-        subtitle={copy.setupSubtitle}
-      >
-        <div className="divide-y divide-[var(--border-subtle)]">
-          {/* Row 1: This PC */}
-          <div className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5 min-w-0 flex-1">
-              <Monitor
-                className="w-4 h-4 text-[var(--text-tertiary)] shrink-0 mt-0.5"
-                strokeWidth={1.6}
-                aria-hidden="true"
-              />
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                  <span className="text-[13px] font-medium text-[var(--text-primary)]">
-                    {copy.pcTitle}
-                  </span>
-                  <span className="font-mono text-[12px] tabular-nums text-[var(--text-tertiary)]">
-                    {connectHost}:{tg.port}
-                  </span>
-                </div>
-                <p className="text-[12px] text-[var(--text-tertiary)] mt-0.5 leading-snug">
-                  {copy.pcDesc}
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <Button
-                variant={running ? 'primary' : 'secondary'}
-                size="sm"
-                onClick={() => void openExternalUrl(tg.tg_link)}
-              >
-                <span>{t(lang, 'tg.openInTelegram')}</span>
-                <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.6} />
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                iconOnly
-                tooltip={copy.copyPcLinkTooltip}
-                aria-label={copy.copyPcLinkTooltip}
-                onClick={() => void handleCopy('link', proxyLink)}
-              >
-                {copiedKey === 'link' ? (
-                  <Check className="w-3.5 h-3.5 text-[var(--status-ok)]" strokeWidth={1.7} />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" strokeWidth={1.6} />
-                )}
-              </Button>
-            </div>
-          </div>
-
-          {/* Row 2: Phone link (LAN mode only) */}
-          {isLanMode && lanIp && lanProxyLink ? (
-            <div className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                <Smartphone
-                  className="w-4 h-4 text-[var(--accent)] shrink-0 mt-0.5"
-                  strokeWidth={1.6}
-                  aria-hidden="true"
+          {/* Local Port & Secret */}
+          <div className="p-4 space-y-3">
+            <div className="grid grid-cols-1 md:grid-cols-[160px_1fr] gap-3.5 items-end">
+              <div className="space-y-1.5">
+                <label htmlFor="tg-proxy-port" className="block text-[12.5px] font-medium text-[var(--text-primary)]">
+                  {t(lang, 'tg.port')}
+                </label>
+                <input
+                  id="tg-proxy-port"
+                  type="number"
+                  min={1024}
+                  max={65535}
+                  spellCheck={false}
+                  value={portDraft}
+                  onChange={(e) => setPortDraft(e.target.value)}
+                  className={`input-field font-mono tabular-nums ${!portValid ? '!border-[var(--status-err)]' : ''}`}
                 />
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                    <span className="text-[13px] font-medium text-[var(--text-primary)]">
-                      {copy.phoneLink}
-                    </span>
-                    <span className="font-mono text-[12px] tabular-nums text-[var(--text-secondary)]">
-                      {lanIp}:{tg.port}
-                    </span>
-                  </div>
-                  <p className="text-[12px] text-[var(--text-tertiary)] mt-0.5 leading-snug">
-                    {copy.phoneDesc}
-                  </p>
-                </div>
               </div>
-              <div className="shrink-0">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => void handleCopy('lan-link', lanProxyLink)}
-                >
-                  {copiedKey === 'lan-link' ? (
-                    <Check className="w-3.5 h-3.5 text-[var(--status-ok)]" strokeWidth={1.7} />
-                  ) : (
-                    <Copy className="w-3.5 h-3.5" strokeWidth={1.6} />
-                  )}
-                  <span>{copiedKey === 'lan-link' ? t(lang, 'tg.copied') : copy.copyLink}</span>
+
+              <div className="flex flex-wrap items-end gap-2.5">
+                <div className="flex-1 min-w-[200px] space-y-1.5">
+                  <label htmlFor="tg-proxy-secret" className="block text-[12.5px] font-medium text-[var(--text-primary)]">
+                    {t(lang, 'tg.secret')}
+                  </label>
+                  <input
+                    id="tg-proxy-secret"
+                    type="text"
+                    readOnly
+                    spellCheck={false}
+                    value={ddSecret}
+                    onFocus={(e) => e.currentTarget.select()}
+                    className="input-field font-mono text-[12.5px] text-[var(--text-secondary)]"
+                  />
+                </div>
+                <Button variant="secondary" size="sm" disabled={regenerating} onClick={() => void handleRegenerate()}>
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${regenerating ? 'animate-spin text-[var(--accent)]' : ''}`}
+                    strokeWidth={1.6}
+                  />
+                  <span>{t(lang, 'tg.regenerateSecret')}</span>
                 </Button>
               </div>
             </div>
-          ) : null}
 
-          {/* Row 3: Manual MTProto Parameters Strip (hairline-divided, zero nested boxes) */}
-          <div className="grid grid-cols-1 md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-[var(--border-subtle)]">
-            <button
-              type="button"
-              onClick={() => void handleCopy('server', connectHost)}
-              className="group md:col-span-3 text-left px-4 py-3 hover:bg-[var(--bg-hover)] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
-            >
-              <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-tertiary)]">
-                <span>{copy.server}</span>
-                {copiedKey === 'server' ? (
-                  <Check className="w-3.5 h-3.5 text-[var(--status-ok)] shrink-0" strokeWidth={1.7} />
-                ) : (
-                  <Copy
-                    className="w-3.5 h-3.5 text-[var(--text-muted)] opacity-50 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity shrink-0"
-                    strokeWidth={1.6}
-                  />
-                )}
-              </div>
-              <div className="mt-0.5 font-mono text-[13px] tabular-nums text-[var(--text-primary)]">
-                {connectHost}
-              </div>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleCopy('port', String(tg.port))}
-              className="group md:col-span-2 text-left px-4 py-3 hover:bg-[var(--bg-hover)] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
-            >
-              <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-tertiary)]">
-                <span>{copy.port}</span>
-                {copiedKey === 'port' ? (
-                  <Check className="w-3.5 h-3.5 text-[var(--status-ok)] shrink-0" strokeWidth={1.7} />
-                ) : (
-                  <Copy
-                    className="w-3.5 h-3.5 text-[var(--text-muted)] opacity-50 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity shrink-0"
-                    strokeWidth={1.6}
-                  />
-                )}
-              </div>
-              <div className="mt-0.5 font-mono text-[13px] tabular-nums text-[var(--text-primary)]">
-                {tg.port}
-              </div>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleCopy('secret', ddSecret)}
-              className="group md:col-span-7 min-w-0 text-left px-4 py-3 hover:bg-[var(--bg-hover)] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
-            >
-              <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-tertiary)]">
-                <span>{copy.secret}</span>
-                {copiedKey === 'secret' ? (
-                  <Check className="w-3.5 h-3.5 text-[var(--status-ok)] shrink-0" strokeWidth={1.7} />
-                ) : (
-                  <Copy
-                    className="w-3.5 h-3.5 text-[var(--text-muted)] opacity-50 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity shrink-0"
-                    strokeWidth={1.6}
-                  />
-                )}
-              </div>
-              <div className="mt-0.5 font-mono text-[12.5px] text-[var(--text-primary)] truncate select-all">
-                {ddSecret}
-              </div>
-            </button>
-          </div>
-        </div>
-      </SectionCard>
-
-      {/* Card 4: TeleDrive */}
-      <Tele2DrivePanel
-        tg={tg}
-        linux={state.platform === 'linux'}
-        copied={copiedKey === 'drive-link'}
-        onCopy={() => void handleCopy('drive-link', tg.tme_link)}
-      />
-
-      {/* Card 5: Local Proxy Port & Secret (rarely needed — at bottom & collapsed by default) */}
-      <Disclosure
-        variant="card"
-        icon={<Shield className="w-4 h-4 text-[var(--text-tertiary)]" strokeWidth={1.6} aria-hidden="true" />}
-        title={ru ? `Порт и секрет локального прокси (:${tg.port})` : `Local proxy port & secret (:${tg.port})`}
-        subtitle={
-          ru
-            ? 'Обычно менять не нужно. Используйте только если порт занят или нужен новый ключ.'
-            : 'Usually no need to change. Only adjust if the port is busy or you want to rotate the secret.'
-        }
-      >
-        <div className="p-4 space-y-3.5">
-          <div className="grid grid-cols-1 md:grid-cols-[160px_1fr] gap-3.5 items-end">
-            <div className="space-y-1.5">
-              <label htmlFor="tg-proxy-port" className="block text-[12.5px] font-medium text-[var(--text-primary)]">
-                {t(lang, 'tg.port')}
-              </label>
-              <input
-                id="tg-proxy-port"
-                type="number"
-                min={1024}
-                max={65535}
-                spellCheck={false}
-                value={portDraft}
-                onChange={(e) => setPortDraft(e.target.value)}
-                className={`input-field font-mono tabular-nums ${!portValid ? '!border-[var(--status-err)]' : ''}`}
-              />
-            </div>
-
-            <div className="flex flex-wrap items-end gap-2.5">
-              <div className="flex-1 min-w-[200px] space-y-1.5">
-                <label htmlFor="tg-proxy-secret" className="block text-[12.5px] font-medium text-[var(--text-primary)]">
-                  {t(lang, 'tg.secret')}
-                </label>
-                <input
-                  id="tg-proxy-secret"
-                  type="text"
-                  readOnly
-                  spellCheck={false}
-                  value={ddSecret}
-                  onFocus={(e) => e.currentTarget.select()}
-                  className="input-field font-mono text-[12.5px] text-[var(--text-secondary)]"
-                />
-              </div>
-              <Button variant="secondary" size="sm" disabled={regenerating} onClick={() => void handleRegenerate()}>
-                <RefreshCw
-                  className={`w-3.5 h-3.5 ${regenerating ? 'animate-spin text-[var(--accent)]' : ''}`}
-                  strokeWidth={1.6}
-                />
-                <span>{t(lang, 'tg.regenerateSecret')}</span>
-              </Button>
-            </div>
-          </div>
-
-          {parsedPort !== tg.port ? (
-            <div className="flex items-center justify-end pt-1 border-t border-[var(--border-subtle)]">
+            <div className="flex items-center justify-end pt-2 border-t border-[var(--border-subtle)]">
               <Button
                 variant="primary"
                 size="sm"
-                disabled={!portValid || saving}
+                disabled={!isDirty || !portValid || saving}
                 loading={saving}
                 onClick={() => void handleSaveAdvanced()}
               >
                 <span>{t(lang, 'tg.saveSettings')}</span>
               </Button>
             </div>
-          ) : null}
+          </div>
         </div>
       </Disclosure>
+
+      {/* Card 3: TeleDrive */}
+      <Tele2DrivePanel
+        tg={tg}
+        linux={state.platform === 'linux'}
+        copied={copiedKey === 'drive-link'}
+        onCopy={() => void handleCopy('drive-link', tg.tme_link)}
+      />
     </div>
   );
 }

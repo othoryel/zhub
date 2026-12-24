@@ -37,6 +37,7 @@ export function VpnComponents() {
       name: 'OpenVPN',
       repo: 'OpenVPN/openvpn',
       present: state?.capabilities.openvpn_found,
+      builtin: false,
       note: linux
         ? ru
           ? 'Для файлов .ovpn. Фоновая установка через системный менеджер пакетов.'
@@ -44,6 +45,16 @@ export function VpnComponents() {
         : ru
           ? 'Для файлов .ovpn. Фоновая установка через WinGet. Версия пакета может отличаться от релиза GitHub.'
           : '.ovpn files. Background install via WinGet. Package version may differ from GitHub.',
+    },
+    {
+      id: 'tg_proxy',
+      name: 'Telegram WS Proxy',
+      repo: 'Flowseal/tg-ws-proxy',
+      present: true,
+      builtin: true,
+      note: ru
+        ? 'Встроенный MTProto WebSocket прокси для Telegram (база доменов и протокола Flowseal/tg-ws-proxy). Обновляется вместе с ZHub.'
+        : 'Built-in MTProto WebSocket proxy for Telegram (Flowseal/tg-ws-proxy protocol & domain baseline). Updated with ZHub.',
     },
   ];
   async function check(online: boolean) {
@@ -111,7 +122,7 @@ export function VpnComponents() {
       {busy === 'singbox' && progress && (
         <progress className="w-full h-1" max={100} value={progress.percent} />
       )}
-      {items.map(({ id, name, repo, note, present }) => {
+      {items.map(({ id, name, repo, note, present, builtin }) => {
         const info = versions[id];
         const found = Boolean(info?.found || present);
         const active =
@@ -165,7 +176,7 @@ export function VpnComponents() {
               )}
             </div>
             <div className="flex items-center gap-1 shrink-0">
-              {(!found || info?.update) && (
+              {!builtin && (!found || info?.update) && (
                 <Button
                   variant="secondary"
                   size="sm"

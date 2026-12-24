@@ -13,6 +13,7 @@ const AWG: &str = if cfg!(windows) {
     "https://api.github.com/repos/amnezia-vpn/amneziawg-tools/releases/latest"
 };
 const OVPN: &str = "https://api.github.com/repos/OpenVPN/openvpn/releases/latest";
+const TG_PROXY: &str = "https://api.github.com/repos/Flowseal/tg-ws-proxy/releases/latest";
 
 fn version(s: &str) -> Option<String> {
     regex::Regex::new(r"\b[vV]?(\d+\.\d+(?:\.\d+){0,2}(?:-lx\.\d+)?)\b")
@@ -94,12 +95,31 @@ pub async fn versions(paths: &AppPaths, online: bool) -> Result<Value, String> {
             json!({"found":found,"current":current,"latest":latest,"update":update})
         }
     };
-    let (a, b, c) = tokio::join!(
+    let check_tg_proxy = {
+        let client = client.clone();
+        async move {
+            let current = crate::tg_proxy::TG_PROXY_BUILTIN_VERSION.to_string();
+            let latest = if online {
+                updater::fetch_release_latest(&client, TG_PROXY, "tg-ws-proxy")
+                    .await
+                    .ok()
+                    .and_then(|r| version(&r.tag_name))
+            } else {
+                None
+            };
+            let update = latest
+                .as_ref()
+                .is_some_and(|b| updater::is_newer_version(&current, b));
+            json!({"found": true, "current": current, "latest": latest, "update": update})
+        }
+    };
+    let (a, b, c, d) = tokio::join!(
         check("singbox", sb, updater::SINGBOX_REPO_API),
         check("amneziawg", platform::find_amneziawg(paths), AWG),
-        check("openvpn", platform::find_openvpn(paths), OVPN)
+        check("openvpn", platform::find_openvpn(paths), OVPN),
+        check_tg_proxy
     );
-    Ok(json!({"singbox":a,"amneziawg":b,"openvpn":c}))
+    Ok(json!({"singbox":a,"amneziawg":b,"openvpn":c,"tg_proxy":d}))
 }
 
 #[cfg(windows)]

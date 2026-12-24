@@ -61,7 +61,7 @@ try {
     foreach ($run in 'a','b') {
         $dir = Join-Path $scratch $run
         [void](New-Item $dir -ItemType Directory)
-        $zip = Join-Path $dir 'ZHub-1.3.0-Portable-x64.zip'
+        $zip = Join-Path $dir 'ZHub-1.3.1-Portable-x64.zip'
         $hash = (& "$PSScriptRoot/Build-WindowsPortable.ps1" -ReleaseDir $bin -OutputPath $zip -Makensis $Makensis).Hash
         $check = [IO.Compression.ZipFile]::OpenRead($zip)
         try {
@@ -74,7 +74,7 @@ try {
         } finally { $check.Dispose() }
         $seen["$run-zip"] = $hash
         if ($WebView2Bootstrapper) {
-            $setup = Join-Path $dir 'ZHub-1.3.0-Setup-x64.exe'
+            $setup = Join-Path $dir 'ZHub-1.3.1-Setup-x64.exe'
             & "$PSScriptRoot/Build-WindowsSetup.ps1" -PortableZip $zip -ExpectedPortableSHA256 $hash -OutputPath $setup -Makensis $Makensis -WebView2Bootstrapper $WebView2Bootstrapper -ExpectedWebView2SHA256 $ExpectedWebView2SHA256 | Out-Null
             $seen["$run-setup"] = (Get-FileHash -LiteralPath $setup).Hash
         } elseif ($run -eq 'a') {
@@ -90,7 +90,7 @@ try {
     $defaultZip = Join-Path $scratch 'default-time.zip'
     & "$PSScriptRoot/Build-WindowsPortable.ps1" -ReleaseDir $bin -OutputPath $defaultZip -Makensis $Makensis | Out-Null
     $defaultArchive = [IO.Compression.ZipFile]::OpenRead($defaultZip)
-    $normalized = [IO.Compression.ZipFile]::OpenRead((Join-Path $scratch 'a/ZHub-1.3.0-Portable-x64.zip'))
+    $normalized = [IO.Compression.ZipFile]::OpenRead((Join-Path $scratch 'a/ZHub-1.3.1-Portable-x64.zip'))
     try {
         $items = @($normalized.Entries | Sort-Object FullName)
         if ($items.Count -ne 8 -or $defaultArchive.Entries.Count -ne $items.Count) { throw 'Unexpected payload count.' }

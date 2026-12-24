@@ -2524,26 +2524,58 @@ impl AppManager {
 
     #[cfg(not(test))]
     async fn verify_singbox_tunnel(&self, profile_name: &str) -> ZhubResult<()> {
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        // Wait for sing-box's local hub-check proxy (127.0.0.1:19876) to actually
+        // bind before probing — Wintun on Windows and tun/auto_redirect nftables
+        // on Linux frequently take 500–2500 ms to initialize.
+        let bind_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut ready = false;
+        while tokio::time::Instant::now() < bind_deadline {
+            if self.vpn_guard.lock().await.as_mut().is_some_and(|p| p.exited()) {
+                break;
+            }
+            if tokio::net::TcpStream::connect("127.0.0.1:19876").await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+
         let proxy = reqwest::Proxy::all("http://127.0.0.1:19876")
             .map_err(|e| ZhubError::Network(format!("hub-check proxy error: {e}")))?;
         let client = reqwest::Client::builder()
             .proxy(proxy)
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(5))
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(8))
             .build()
             .map_err(|e| ZhubError::Network(format!("hub-check client error: {e}")))?;
 
         let probes = [
+            "http://connectivitycheck.gstatic.com/generate_204",
             "https://www.gstatic.com/generate_204",
             "http://cp.cloudflare.com/generate_204",
         ];
-        let mut last_err = String::new();
-        for url in probes {
-            match client.head(url).send().await {
-                Ok(_) => return Ok(()),
-                Err(e) => {
-                    last_err = e.to_string();
+        let mut last_err = if ready {
+            String::new()
+        } else {
+            "local hub-check proxy 127.0.0.1:19876 did not become ready in 5s".to_string()
+        };
+
+        if ready {
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                for url in probes {
+                    match client.head(url).send().await {
+                        Ok(_) => return Ok(()),
+                        Err(e) => {
+                            let mut root: &dyn std::error::Error = &e;
+                            while let Some(src) = root.source() {
+                                root = src;
+                            }
+                            last_err = format!("{e}: {root}");
+                        }
+                    }
                 }
             }
         }
@@ -11747,6 +11779,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
                 source_url: url,
                 source_group: grp.map(|s| s.to_string()),
                 awg_junk: None,
+        dns_server: None,
             }
         };
 
@@ -11918,6 +11951,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
             source_url: None,
             source_group: None,
             awg_junk: None,
+        dns_server: None,
         };
         let good_profile = test_awg_native_profile("awg-good");
         {

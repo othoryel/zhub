@@ -218,6 +218,8 @@ pub struct WarpGeneratorOptions {
     #[serde(default)]
     pub server: Option<String>,
     #[serde(default)]
+    pub custom_endpoint: Option<String>,
+    #[serde(default)]
     pub dns: Option<String>,
     #[serde(default)]
     pub mtu: Option<u16>,
@@ -251,6 +253,9 @@ pub struct VpnProfileSecret {
     #[zeroize(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awg_junk: Option<AwgJunkConfig>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_server: Option<String>,
 }
 
 impl fmt::Debug for VpnProfileSecret {

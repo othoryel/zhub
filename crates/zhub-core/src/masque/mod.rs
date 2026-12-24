@@ -428,6 +428,7 @@ pub async fn register(paths: &AppPaths) -> ZhubResult<VpnProfileSecret> {
         source_url: None,
         source_group: None,
         awg_junk: None,
+        dns_server: None,
     })
 }
 

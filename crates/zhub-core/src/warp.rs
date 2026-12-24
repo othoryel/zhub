@@ -372,6 +372,7 @@ pub fn build_warp_wireguard_profile(
         source_url: None,
         source_group: Some("Cloudflare WARP".to_string()),
         awg_junk: None,
+        dns_server: None,
     }
 }
 
@@ -455,6 +456,7 @@ pub fn build_warp_amneziawg_profile(
         source_url: None,
         source_group: Some("Cloudflare WARP".to_string()),
         awg_junk: None,
+        dns_server: None,
     }
 }
 
@@ -955,20 +957,161 @@ pub async fn register_warp_profile(format: Option<&str>) -> ZhubResult<VpnProfil
     }
 }
 
-fn select_warp_server_endpoint(server: Option<&str>, fallback: &str) -> String {
-    match server.map(|s| s.trim()) {
-        Some("FL") | Some("lteFL") => "162.159.193.1:2408".to_string(),
-        Some("NL") => "162.159.192.1:2408".to_string(),
-        Some("PL") | Some("ltePL") => "162.159.195.1:2408".to_string(),
-        Some("LV") => "162.159.192.8:2408".to_string(),
-        Some("DE") | Some("lteDE") => "162.159.193.10:2408".to_string(),
-        Some("EE") => "162.159.195.10:2408".to_string(),
-        Some("RU") => "188.114.96.1:2408".to_string(),
-        _ => fallback.to_string(),
+const AWG_SIP_I1: &str = "<b 0x494e56495445207369703a626f624062696c6f78692e636f6d205349502f322e300d0a5669613a205349502f322e302f55445020706333332e61746c616e74612e636f6d3b6272616e63683d7a39684734624b3737366173646864730d0a4d61782d466f7277617264733a2037300d0a546f3a20426f62203c7369703a626f624062696c6f78692e636f6d3e0d0a46726f6d3a20416c696365203c7369703a616c6963654061746c616e74612e636f6d3e3b7461673d313932383330313737340d0a43616c6c2d49443a20613834623463373665363637313040706333332e61746c616e74612e636f6d0d0a435365713a2033313431353920494e564954450d0a436f6e746163743a203c7369703a616c69636540706333332e61746c616e74612e636f6d3e0d0a436f6e74656e742d547970653a206170706c69636174696f6e2f7364700d0a436f6e74656e742d4c656e6774683a20300d0a0d0a>";
+const AWG_SIP_I2: &str = "<b 0x5349502f322e302031303020547279696e670d0a5669613a205349502f322e302f55445020706333332e61746c616e74612e636f6d3b6272616e63683d7a39684734624b3737366173646864730d0a546f3a20426f62203c7369703a626f624062696c6f78692e636f6d3e0d0a46726f6d3a20416c696365203c7369703a616c6963654061746c616e74612e636f6d3e3b7461673d313932383330313737340d0a43616c6c2d49443a20613834623463373665363637313040706333332e61746c616e74612e636f6d0d0a435365713a2033313431353920494e564954450d0a436f6e74656e742d4c656e6774683a20300d0a0d0a>";
+
+const AWG_WHITELIST_SNIS: &[&str] = &[
+    "yandex.ru",
+    "vk.com",
+    "ozon.ru",
+    "wildberries.ru",
+    "gosuslugi.ru",
+    "sberbank.ru",
+    "mail.ru",
+    "dzen.ru",
+    "rutube.ru",
+    "kinopoisk.ru",
+    "avito.ru",
+    "tbank.ru",
+    "alfabank.ru",
+    "vtb.ru",
+    "ok.ru",
+    "rambler.ru",
+    "rbc.ru",
+    "lenta.ru",
+    "ria.ru",
+    "tass.ru",
+    "kp.ru",
+    "mts.ru",
+    "megafon.ru",
+    "beeline.ru",
+    "tele2.ru",
+    "rt.ru",
+    "2gis.ru",
+    "hh.ru",
+    "auto.ru",
+    "cian.ru",
+    "lamoda.ru",
+    "dns-shop.ru",
+    "mvideo.ru",
+    "citilink.ru",
+    "pochta.ru",
+    "rzd.ru",
+    "aeroflot.ru",
+    "mos.ru",
+];
+
+const WARP_RANDOM_ENDPOINTS: &[&str] = &[
+    "162.159.195.1:500",
+    "188.114.97.66:4500",
+    "188.114.96.125:4500",
+    "162.159.192.1:2408",
+    "162.159.193.1:2408",
+    "162.159.195.1:2408",
+];
+
+fn parse_custom_warp_endpoint(raw: &str) -> ZhubResult<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ZhubError::validation(
+            "custom_endpoint",
+            "Specify a custom WARP endpoint as host:port (for example, 188.114.97.66:4500)",
+        ));
+    }
+    if let Ok(sa) = trimmed.parse::<std::net::SocketAddrV4>() {
+        if sa.port() == 0 {
+            return Err(ZhubError::validation("custom_endpoint", "Endpoint port must be between 1 and 65535"));
+        }
+        return Ok((sa.ip().to_string(), sa.port()));
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>() {
+        return Ok((ip.to_string(), WARP_ENDPOINT_PORT));
+    }
+    if let Some((host, port_s)) = trimmed.rsplit_once(':') {
+        let host = host.trim();
+        let port: u16 = port_s.trim().parse().map_err(|_| {
+            ZhubError::validation("custom_endpoint", "Endpoint port must be a valid number (1–65535)")
+        })?;
+        if port == 0 {
+            return Err(ZhubError::validation("custom_endpoint", "Endpoint port must be between 1 and 65535"));
+        }
+        let valid_host = !host.is_empty()
+            && host.len() <= 253
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        if valid_host {
+            return Ok((host.to_string(), port));
+        }
+    }
+    Err(ZhubError::validation(
+        "custom_endpoint",
+        "Invalid custom endpoint format. Use ip:port or domain:port (e.g. 188.114.97.66:4500)",
+    ))
+}
+
+fn select_warp_server_endpoint(
+    server: Option<&str>,
+    custom_endpoint: Option<&str>,
+    fallback: &str,
+) -> ZhubResult<(String, u16, Option<String>)> {
+    let parse_pair = |ep: &str| -> (String, u16) {
+        if let Some((h, p)) = ep.rsplit_once(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                return (h.to_string(), port);
+            }
+        }
+        (WARP_ENDPOINT_HOST.to_string(), WARP_ENDPOINT_PORT)
+    };
+    match server.map(str::trim) {
+        Some("custom") => {
+            let (host, port) = parse_custom_warp_endpoint(custom_endpoint.unwrap_or(""))?;
+            let label = format!("{host}:{port}");
+            Ok((host, port, Some(label)))
+        }
+        Some("default") | Some("def") | None | Some("") => {
+            let (h, p) = parse_pair("162.159.195.1:500");
+            Ok((h, p, None))
+        }
+        Some("default2") => {
+            let (h, p) = parse_pair("engage.cloudflareclient.com:2408");
+            Ok((h, p, Some("engage:2408".to_string())))
+        }
+        Some("fra1") => {
+            let (h, p) = parse_pair("188.114.97.66:4500");
+            Ok((h, p, Some("FRA #1".to_string())))
+        }
+        Some("fra2") => {
+            let (h, p) = parse_pair("188.114.96.125:4500");
+            Ok((h, p, Some("FRA #2".to_string())))
+        }
+        Some("random") => {
+            let mut b = [0u8; 1];
+            OsRng.fill_bytes(&mut b);
+            let chosen = WARP_RANDOM_ENDPOINTS[(b[0] as usize) % WARP_RANDOM_ENDPOINTS.len()];
+            let (h, p) = parse_pair(chosen);
+            Ok((h, p, Some(chosen.to_string())))
+        }
+        Some(_) => {
+            let (h, p) = parse_pair(fallback);
+            Ok((h, p, None))
+        }
     }
 }
 
-/// Registers a Cloudflare WARP profile using explicit generator options (variant, server, MTU, IPv6, SNI/I1).
+fn dns_preset_primary_ip(dns: Option<&str>) -> Option<&'static str> {
+    match dns.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("cf") | None | Some("") => Some("1.1.1.1"),
+        Some("google") => Some("8.8.8.8"),
+        Some("malw") => Some("179.254.166.171"),
+        Some("bezmezhau") => Some("143.20.64.55"),
+        Some("geohide") => Some("5.175.161.3"),
+        Some("geodema") => Some("179.236.130.10"),
+        _ => None,
+    }
+}
+
+/// Registers a Cloudflare WARP profile using explicit generator options (variant, server, DNS, MTU, IPv6, SNI/I1).
 pub async fn register_warp_profile_with_options(
     opts: &crate::types::WarpGeneratorOptions,
 ) -> ZhubResult<VpnProfileSecret> {
@@ -976,7 +1119,14 @@ pub async fn register_warp_profile_with_options(
         .variant
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_else(|| "awg2".to_string());
+        .unwrap_or_else(|| "awg1".to_string());
+    // Validate custom endpoint before hitting Cloudflare registration API.
+    let (ep_host, ep_port, server_label) = select_warp_server_endpoint(
+        opts.server.as_deref(),
+        opts.custom_endpoint.as_deref(),
+        WARP_FALLBACK_IPV4_ENDPOINT,
+    )?;
+
     let base_fmt = if variant == "wireguard" {
         Some("wireguard")
     } else {
@@ -984,19 +1134,12 @@ pub async fn register_warp_profile_with_options(
     };
     let mut profile = register_warp_profile(base_fmt).await?;
 
-    // Apply custom endpoint if a specific server preset was selected.
+    // Apply chosen endpoint, MTU, IPv6, keepalive, and DNS.
     if let Some(ep) = profile.endpoint.as_mut() {
-        if let Some(server) = opts.server.as_deref().filter(|s| !s.is_empty() && *s != "def") {
-            let chosen = select_warp_server_endpoint(Some(server), WARP_FALLBACK_IPV4_ENDPOINT);
-            if let Some((host, port_s)) = chosen.rsplit_once(':') {
-                if let Ok(port) = port_s.parse::<u16>() {
-                    if let Some(peers) = ep.get_mut("peers").and_then(|v| v.as_array_mut()) {
-                        if let Some(p0) = peers.first_mut() {
-                            p0["address"] = serde_json::json!(host);
-                            p0["port"] = serde_json::json!(port);
-                        }
-                    }
-                }
+        if let Some(peers) = ep.get_mut("peers").and_then(|v| v.as_array_mut()) {
+            if let Some(p0) = peers.first_mut() {
+                p0["address"] = serde_json::json!(ep_host);
+                p0["port"] = serde_json::json!(ep_port);
             }
         }
         if let Some(mtu) = opts.mtu.filter(|&m| (1200..=1500).contains(&m)) {
@@ -1014,14 +1157,22 @@ pub async fn register_warp_profile_with_options(
                 }
             }
         }
-        if let Some(ka) = opts.keepalive.filter(|&k| k > 0 && k <= 300) {
+        if let Some(ka) = opts.keepalive {
             if let Some(peers) = ep.get_mut("peers").and_then(|v| v.as_array_mut()) {
                 if let Some(p0) = peers.first_mut() {
-                    p0["persistent_keepalive_interval"] = serde_json::json!(ka);
+                    if ka == 0 {
+                        if let Some(obj) = p0.as_object_mut() {
+                            obj.remove("persistent_keepalive_interval");
+                        }
+                    } else if ka <= 600 {
+                        p0["persistent_keepalive_interval"] = serde_json::json!(ka);
+                    }
                 }
             }
         }
     }
+
+    profile.dns_server = dns_preset_primary_ip(opts.dns.as_deref()).map(str::to_string);
 
     if variant != "wireguard" {
         let mut junk = profile.awg_junk.clone().unwrap_or(crate::types::AwgJunkConfig {
@@ -1043,21 +1194,41 @@ pub async fn register_warp_profile_with_options(
             .filter(|s| !s.is_empty());
         if let Some(i1) = custom_i1 {
             junk.i1 = Some(i1);
+            junk.i2 = None;
         } else if let Some(sni) = custom_sni {
             junk.i1 = Some(crate::warp_relay::build_quic_initial_cps_tag(sni));
-        } else if variant == "awg2" || variant == "awg3" {
-            junk.i1 = Some(crate::warp_relay::build_quic_initial_cps_tag("yandex.ru"));
+            junk.i2 = None;
+        } else {
+            match variant.as_str() {
+                "awg2" => {
+                    let mut b = [0u8; 1];
+                    OsRng.fill_bytes(&mut b);
+                    let sni = AWG_WHITELIST_SNIS[(b[0] as usize) % AWG_WHITELIST_SNIS.len()];
+                    junk.i1 = Some(crate::warp_relay::build_quic_initial_cps_tag(sni));
+                    junk.i2 = None;
+                }
+                "awg3" => {
+                    junk.i1 = Some(AWG_SIP_I1.to_string());
+                    junk.i2 = Some(AWG_SIP_I2.to_string());
+                }
+                _ => {
+                    junk.i1 = Some(crate::warp_relay::build_quic_initial_cps_tag("yandex.ru"));
+                    junk.i2 = None;
+                }
+            }
         }
         profile.awg_junk = Some(junk);
         let tag = match variant.as_str() {
-            "awg1" => "AmneziaWG 1.0",
-            "awg3" => "AmneziaWG 2.0",
-            _ => "AmneziaWG 1.5",
+            "awg1" => "AmneziaWG 2.0 · v1",
+            "awg3" => "AmneziaWG 2.0 · v3 SIP",
+            _ => "AmneziaWG 2.0 · v2",
         };
-        profile.name = match opts.server.as_deref().filter(|s| !s.is_empty() && *s != "def") {
+        profile.name = match server_label {
             Some(srv) => format!("Cloudflare WARP ({tag} · {srv})"),
             None => format!("Cloudflare WARP ({tag})"),
         };
+    } else if let Some(srv) = server_label {
+        profile.name = format!("Cloudflare WARP (WireGuard · {srv})");
     }
 
     Ok(profile)

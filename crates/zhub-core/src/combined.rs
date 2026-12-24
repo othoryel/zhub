@@ -441,6 +441,7 @@ pub(crate) fn local_profile() -> VpnProfileSecret {
         source_url: None,
         source_group: None,
         awg_junk: None,
+        dns_server: None,
     }
 }
 

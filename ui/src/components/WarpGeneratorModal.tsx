@@ -32,18 +32,13 @@ type ServerId = NonNullable<WarpGeneratorOptions['server']>;
 type DnsId = NonNullable<WarpGeneratorOptions['dns']>;
 type VariantId = NonNullable<WarpGeneratorOptions['variant']>;
 
-const SERVERS: { id: ServerId; labelRu: string; labelEn: string; requiresBot?: boolean }[] = [
-  { id: 'def', labelRu: 'Стандартный (Cloudflare)', labelEn: 'Standard (Cloudflare)' },
-  { id: 'FL', labelRu: 'Финляндия', labelEn: 'Finland', requiresBot: true },
-  { id: 'NL', labelRu: 'Нидерланды', labelEn: 'Netherlands', requiresBot: true },
-  { id: 'PL', labelRu: 'Польша', labelEn: 'Poland', requiresBot: true },
-  { id: 'DE', labelRu: 'Германия', labelEn: 'Germany', requiresBot: true },
-  { id: 'LV', labelRu: 'Латвия', labelEn: 'Latvia', requiresBot: true },
-  { id: 'EE', labelRu: 'Эстония', labelEn: 'Estonia', requiresBot: true },
-  { id: 'RU', labelRu: 'Россия', labelEn: 'Russia', requiresBot: true },
-  { id: 'lteFL', labelRu: '[LTE] Финляндия', labelEn: '[LTE] Finland' },
-  { id: 'ltePL', labelRu: '[LTE] Польша', labelEn: '[LTE] Poland' },
-  { id: 'lteDE', labelRu: '[LTE] Германия', labelEn: '[LTE] Germany' },
+const SERVERS: { id: ServerId; labelRu: string; labelEn: string; subRu: string; subEn: string }[] = [
+  { id: 'default', labelRu: 'По умолчанию', labelEn: 'Default', subRu: '162.159.195.1:500', subEn: '162.159.195.1:500' },
+  { id: 'default2', labelRu: 'Альтернативный', labelEn: 'Alternative', subRu: 'engage.cloudflareclient.com:2408', subEn: 'engage.cloudflareclient.com:2408' },
+  { id: 'fra1', labelRu: 'FRA #1', labelEn: 'FRA #1', subRu: '188.114.97.66:4500', subEn: '188.114.97.66:4500' },
+  { id: 'fra2', labelRu: 'FRA #2', labelEn: 'FRA #2', subRu: '188.114.96.125:4500', subEn: '188.114.96.125:4500' },
+  { id: 'random', labelRu: 'Случайный', labelEn: 'Random', subRu: 'Случайный Cloudflare IP', subEn: 'Random Cloudflare IP' },
+  { id: 'custom', labelRu: 'Свой адрес', labelEn: 'Custom address', subRu: 'ip:port или из бота', subEn: 'ip:port or from bot' },
 ];
 
 const DNS_PRESETS: { id: DnsId; label: string; ips: string }[] = [
@@ -51,8 +46,8 @@ const DNS_PRESETS: { id: DnsId; label: string; ips: string }[] = [
   { id: 'google', label: 'Google', ips: '8.8.8.8, 8.8.4.4' },
   { id: 'malw', label: 'MALW', ips: '179.254.166.171' },
   { id: 'bezmezhau', label: 'Bezmezhau', ips: '143.20.64.55' },
-  { id: 'geohide', label: 'GeoHide', ips: '37.221.93.141' },
-  { id: 'geodema', label: 'GeoDema', ips: '2.27.169.10' },
+  { id: 'geohide', label: 'GeoHide', ips: '5.175.161.3' },
+  { id: 'geodema', label: 'GeoDema', ips: '179.236.130.10' },
 ];
 
 const VARIANTS: {
@@ -113,7 +108,8 @@ export function WarpGeneratorModal({
 }: Props) {
   const ru = lang === 'ru';
   const [tab, setTab] = useState<WarpTab>('awg');
-  const [server, setServer] = useState<ServerId>('def');
+  const [server, setServer] = useState<ServerId>('default');
+  const [customEndpoint, setCustomEndpoint] = useState('');
   const [dns, setDns] = useState<DnsId>('cf');
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [showTechDetails, setShowTechDetails] = useState(false);
@@ -127,9 +123,10 @@ export function WarpGeneratorModal({
 
   if (!open) return null;
 
-  const selectedServerMeta = SERVERS.find((s) => s.id === server);
+  const customMissing = server === 'custom' && !customEndpoint.trim();
 
   const handleGenerate = async (variant: VariantId) => {
+    if (customMissing) return;
     setBusyVariant(variant);
     try {
       const parsedMtu = Number.parseInt(mtu.trim(), 10);
@@ -137,6 +134,7 @@ export function WarpGeneratorModal({
       const opts: WarpGeneratorOptions = {
         variant,
         server,
+        custom_endpoint: server === 'custom' ? customEndpoint.trim() : undefined,
         dns,
         mtu: Number.isFinite(parsedMtu) ? parsedMtu : 1280,
         ipv6,
@@ -312,32 +310,51 @@ export function WarpGeneratorModal({
                     type="button"
                     disabled={!!busyVariant}
                     onClick={() => setServer(item.id)}
-                    className={`px-2.5 py-1.5 rounded-[8px] text-left text-[12px] border transition-colors ${
+                    className={`px-2.5 py-1.5 rounded-[8px] text-left border transition-colors ${
                       active
-                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)] font-medium'
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
                         : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 text-[var(--text-secondary)] hover:border-[var(--text-muted)]/40'
                     }`}
                   >
-                    {ru ? item.labelRu : item.labelEn}
+                    <div className="text-[12px] font-medium">{ru ? item.labelRu : item.labelEn}</div>
+                    <div className="text-[10.5px] text-[var(--text-muted)] truncate">
+                      {ru ? item.subRu : item.subEn}
+                    </div>
                   </button>
                 );
               })}
             </div>
-            {selectedServerMeta?.requiresBot && (
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--status-warn)] bg-[var(--status-warn-soft)] rounded-[8px] px-3 py-2">
-                <p className="min-w-0 flex-1">
-                  {ru
-                    ? 'Серверы llimonix (кроме [LTE]) требуют привязки вашего IP в Telegram-боте @warp_generator_bot — без привязки подключение работать не будет.'
-                    : 'llimonix servers (except [LTE]) require registering your IP in @warp_generator_bot on Telegram — the connection will not work without it.'}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => void openExternalUrl('https://t.me/warp_generator_bot')}
-                  className="inline-flex items-center gap-1 shrink-0 rounded-[6px] border border-[var(--status-warn)]/40 bg-[var(--bg-surface)]/60 px-2.5 py-1 text-[11.5px] font-medium text-[var(--status-warn)] hover:bg-[var(--bg-surface)] transition-colors"
-                >
-                  <span>{ru ? 'Открыть бота' : 'Open bot'}</span>
-                  <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.7} aria-hidden="true" />
-                </button>
+            {server === 'custom' && (
+              <div className="space-y-2 p-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40">
+                <label className="space-y-1 block">
+                  <span className="text-[11.5px] text-[var(--text-muted)]">
+                    {ru
+                      ? 'Адрес сервера (ip:port или домен:port)'
+                      : 'Server endpoint (ip:port or domain:port)'}
+                  </span>
+                  <input
+                    type="text"
+                    placeholder="188.114.97.66:4500"
+                    value={customEndpoint}
+                    onChange={(e) => setCustomEndpoint(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded-[8px] text-[12.5px] font-mono bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-primary)]"
+                  />
+                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--text-muted)]">
+                  <p className="min-w-0 flex-1">
+                    {ru
+                      ? 'Публичные IP Cloudflare используют Anycast (геолокация зависит от маршрута). Если нужен отдельный сервер llimonix по странам — получите адрес в боте и вставьте сюда.'
+                      : 'Public Cloudflare IPs use Anycast. For dedicated llimonix country relays, get an endpoint in the bot and paste it here.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void openExternalUrl('https://t.me/warp_generator_bot')}
+                    className="inline-flex items-center gap-1 shrink-0 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
+                  >
+                    <span>{ru ? 'Открыть бота' : 'Open bot'}</span>
+                    <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.7} aria-hidden="true" />
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -500,7 +517,7 @@ export function WarpGeneratorModal({
                   <button
                     key={v.id}
                     type="button"
-                    disabled={!!busyVariant}
+                    disabled={!!busyVariant || customMissing}
                     onClick={() => void handleGenerate(v.id)}
                     className="p-3 rounded-[10px] text-left border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]/50 transition-colors disabled:opacity-60"
                   >

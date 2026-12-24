@@ -13,11 +13,11 @@ before(async () => {
 });
 after(async () => { await vite?.close(); });
 
-async function render(name, lang, state) {
+async function render(name, lang, state, props = {}) {
   // React's server renderer reads Zustand's initial snapshot.
   Object.assign(store.getInitialState(), {state, lang, loading: false});
   const mod = await vite.ssrLoadModule(`/src/pages/${name}Page.tsx`);
-  return renderToStaticMarkup(createElement(mod[name + 'Page'], {}));
+  return renderToStaticMarkup(createElement(mod[name + 'Page'], props));
 }
 
 for (const lang of ['ru', 'en']) {
@@ -38,14 +38,14 @@ for (const lang of ['ru', 'en']) {
       ({kind, id: String(id), name:'Lab ' + id, server:'example.org', port:443, ping:null}));
     const caps = state.capabilities;
     Object.assign(caps, {openvpn_found:false, amneziawg_found:false, singbox_found:true});
-    const html = await render('Vpn',lang,state);
+    const html = await render('Vpn',lang,state,{defaultExpanded:true});
     assert.equal(html.match(/role="status"/g)?.length, 1);
     assert.match(html, /status-warn/);
     const prefix = lang === 'ru' ? 'Требуется' : 'Requires';
     assert.ok(html.includes(prefix + ' OpenVPN'));
     assert.ok(!html.includes(prefix + ' AmneziaWG'));
     Object.assign(caps, {openvpn_found:true, amneziawg_found:true});
-    const ready = await render('Vpn',lang,state);
+    const ready = await render('Vpn',lang,state,{defaultExpanded:true});
     assert.ok(!ready.includes('role="status"'));
     assert.ok(!ready.includes(prefix + ' OpenVPN'));
   });
@@ -358,17 +358,17 @@ test('WARP reports ICMP and engine state separately from tunnel verification', a
   for (const lang of ['en', 'ru']) {
     state.mode = 'off';
     state.active_profile = null;
-    const idle = await render('Vpn', lang, state);
+    const idle = await render('Vpn', lang, state, {defaultExpanded: true});
     assert.ok(idle.includes('ICMP'));
     const unverified = lang === 'ru' ? '\u0422\u0443\u043d\u043d\u0435\u043b\u044c WARP \u043d\u0435 \u043f\u0440\u043e\u0432\u0435\u0440\u0435\u043d' : 'WARP tunnel not verified';
     assert.ok(!idle.includes(unverified));
     state.mode = 'vpn';
     state.active_profile = state.profiles[0].id;
-    const active = await render('Vpn', lang, state);
+    const active = await render('Vpn', lang, state, {defaultExpanded: true});
     assert.ok(active.includes(unverified));
     assert.ok((await render('Home', lang, state)).includes(unverified));
     state.profiles[0].ping = null;
-    assert.ok((await render('Vpn', lang, state)).includes(unverified));
+    assert.ok((await render('Vpn', lang, state, {defaultExpanded: true})).includes(unverified));
     state.profiles[0].ping = {ok:true, ms:10, error:'', tested_at:0};
   }
 });
@@ -406,7 +406,7 @@ test('MASQUE separates verified transport from reconnecting and ordinary WireGua
   for (const [status, label] of [['h3','HTTP/3'],['h2','HTTP/2'],['reconnecting','Reconnecting WARP']]) {
     state.masque_status = status;
     for (const page of ['Vpn','Home']) {
-      const html = await render(page,'en',state);
+      const html = await render(page,'en',state, page === 'Vpn' ? {defaultExpanded:true} : {});
       assert.ok(html.includes(label), page + ' ' + label);
       assert.equal(html.includes('Tunnel verified'), status !== 'reconnecting');
     }
@@ -469,11 +469,11 @@ test('imported AWG offers an explicit VPN-only choice without silently changing 
   Object.assign(state.capabilities, {amneziawg_found: true, singbox_found: true});
   for (const mode of ['zapret', 'combined']) {
     state.mode = mode;
-    const html = await render('Vpn', 'en', state);
+    const html = await render('Vpn', 'en', state, {defaultExpanded: true});
     assert.ok(html.includes('VPN only (turn off Zapret)'));
   }
   state.mode = 'off';
-  assert.ok(!(await render('Vpn', 'en', state)).includes('VPN only (turn off Zapret)'));
+  assert.ok(!(await render('Vpn', 'en', state, {defaultExpanded: true})).includes('VPN only (turn off Zapret)'));
   const {chooseVpnAction} = await vite.ssrLoadModule('/src/pages/VpnPage.tsx');
   assert.equal(chooseVpnAction('amneziawg','zapret',false), 'combined');
   assert.equal(chooseVpnAction('amneziawg','combined',true), 'vpn');

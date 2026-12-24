@@ -41,6 +41,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const IO_BUF_SIZE: usize = 64 * 1024;
 
+/// Built-in protocol & CF proxy domain baseline version synced with `Flowseal/tg-ws-proxy`.
+pub const TG_PROXY_BUILTIN_VERSION: &str = "1.12.0";
+
 /// Encoded built-in CF proxy domains from `Flowseal/tg-ws-proxy` v1.12.0.
 const CFPROXY_ENC: &[&str] = &[
     "virkgj.com",

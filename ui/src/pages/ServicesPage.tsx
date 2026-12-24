@@ -5,6 +5,7 @@ import {
   Eye,
   Globe,
   Loader2,
+  Minus,
   Plus,
   RefreshCw,
   Search,
@@ -849,7 +850,71 @@ export function ServicesPage() {
 
           <SectionCard>
             <div className="hidden md:grid md:grid-cols-[24px_28px_minmax(0,1.3fr)_minmax(0,1.8fr)_84px_34px_28px] items-center gap-3 px-4 py-2 border-b border-[var(--border-subtle)] text-[12px] font-medium text-[var(--text-tertiary)]">
-              <span aria-hidden="true" />
+              {(() => {
+                const visibleIds = filteredCatalog.map((c) => c.id);
+                const selectedVisibleCount = visibleIds.filter((id) => monSet.has(id)).length;
+                const allVisibleSelected =
+                  visibleIds.length > 0 && selectedVisibleCount === visibleIds.length;
+                const someVisibleSelected = selectedVisibleCount > 0 && !allVisibleSelected;
+                const toggleAllVisible = () => {
+                  if (visibleIds.length === 0) return;
+                  if (allVisibleSelected) {
+                    const visibleSet = new Set(visibleIds);
+                    void updateSettings({
+                      monitored_services: state.monitored_services.filter(
+                        (id) => !visibleSet.has(id),
+                      ),
+                    });
+                  } else {
+                    const merged = Array.from(
+                      new Set([...state.monitored_services, ...visibleIds]),
+                    );
+                    void updateSettings({ monitored_services: merged });
+                  }
+                };
+                return (
+                  <Tooltip
+                    content={
+                      allVisibleSelected
+                        ? ru
+                          ? 'Снять выбор со всех'
+                          : 'Deselect all'
+                        : ru
+                          ? 'Выбрать все'
+                          : 'Select all'
+                    }
+                  >
+                    <button
+                      type="button"
+                      disabled={visibleIds.length === 0}
+                      onClick={toggleAllVisible}
+                      aria-pressed={allVisibleSelected}
+                      aria-label={
+                        allVisibleSelected
+                          ? ru
+                            ? 'Снять выбор со всех сервисов'
+                            : 'Deselect all services'
+                          : ru
+                            ? 'Выбрать все сервисы'
+                            : 'Select all services'
+                      }
+                      className={`w-[18px] h-[18px] rounded-[5px] border flex items-center justify-center shrink-0 transition-colors focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)] disabled:opacity-40 ${
+                        allVisibleSelected || someVisibleSelected
+                          ? 'bg-[var(--accent)] border-transparent text-[var(--accent-fg)]'
+                          : 'border-[var(--border-strong)] bg-[var(--bg-input)] text-transparent hover:border-[var(--text-secondary)]'
+                      }`}
+                    >
+                      {allVisibleSelected ? (
+                        <Check className="w-3 h-3" strokeWidth={2.5} aria-hidden="true" />
+                      ) : someVisibleSelected ? (
+                        <Minus className="w-3 h-3" strokeWidth={2.5} aria-hidden="true" />
+                      ) : (
+                        <Check className="w-3 h-3" strokeWidth={2.5} aria-hidden="true" />
+                      )}
+                    </button>
+                  </Tooltip>
+                );
+              })()}
               <span aria-hidden="true" />
               <span className="truncate">{cols.service}</span>
               <span className="truncate">{cols.telemetry}</span>

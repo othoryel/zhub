@@ -410,8 +410,8 @@ export function HomePage() {
             <Tooltip
               content={
                 ru
-                  ? 'Текущий движок обхода блокировок. Переключить версию можно в Настройках → Движок и сеть.'
-                  : 'Active bypass engine. Switch versions in Settings → Engine & network.'
+                  ? 'Текущий движок обхода блокировок. Переключить версию можно в Настройках → Движок и обновления.'
+                  : 'Active bypass engine. Switch versions in Settings → Engine & updates.'
               }
             >
               <button

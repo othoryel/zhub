@@ -21,7 +21,7 @@ FRESH, RECOGNIZED, FOREIGN = 0, 2, 3
 
 @unittest.skipUnless(os.name == "nt" and Path(MAKENSIS).is_file(), "needs Windows and NSIS")
 class PortableRecognition(unittest.TestCase):
-    def make_probe(self, work, pe_version="1.3.0.0", product="zhub"):
+    def make_probe(self, work, pe_version="1.3.1.0", product="zhub"):
         layout = Path(work) / "portable copy"
         layout.mkdir()
         source = (HERE / "zhub-setup.nsi").read_text(encoding="utf-8-sig")
@@ -50,11 +50,11 @@ class PortableRecognition(unittest.TestCase):
     def test_setup_recognizes_known_portable_layouts(self):
         cases = [
             ("1.0.0.0", "1.0", "zhub", RECOGNIZED),
-            ("1.1.3.0", "1.1.3", "zhub", RECOGNIZED),
-            ("1.3.0.0", "1.3.0", "zhub", RECOGNIZED),
-            ("2.0.0.0", "1.3.0", "zhub", FOREIGN),
-            ("1.3.0.0", "other", "zhub", FOREIGN),
-            ("1.3.0.0", "1.3.0", "Other Product", FOREIGN),
+            ("1.1.3.1", "1.1.3", "zhub", RECOGNIZED),
+            ("1.3.1.0", "1.3.1", "zhub", RECOGNIZED),
+            ("2.0.0.0", "1.3.1", "zhub", FOREIGN),
+            ("1.3.1.0", "other", "zhub", FOREIGN),
+            ("1.3.1.0", "1.3.1", "Other Product", FOREIGN),
         ]
         for pe, readme, product, expected in cases:
             with self.subTest(pe=pe, readme=readme, product=product), tempfile.TemporaryDirectory() as work:

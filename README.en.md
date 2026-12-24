@@ -1,79 +1,75 @@
 [Русский](README.md) · **English**
 
-# ZHub 1.2.2 · Windows + Linux
+# ZHub 1.3.1 · Windows + Linux
 
-ZapretHub (ZHub) runs Zapret 2 and a VPN on Windows and Arch Linux. Choose a route for each app, then start either service or both with one click.
+ZapretHub (ZHub) manages **Zapret 2**, **VPN** (sing-box, AmneziaWG, OpenVPN, WARP/MASQUE), and **Telegram WS Proxy** on Windows 10/11 and Linux. Pick a route per app or domain and start Zapret, VPN, or both in one click.
 
-[Windows 1.2.2](https://github.com/othoryel/zhub/releases/tag/v1.2.2) · [Linux 1.2.2](https://github.com/othoryel/zhub/releases/tag/v1.2.2) · [Changelog](CHANGELOG.md)
-
-The local 1.2.3 candidate is unpublished. The download links and checksums on this page refer to 1.2.2.
-
-**Updates since 1.1.** ZHub checks stable releases on startup and every two minutes (less often after network errors), downloads the package and verifies its SHA-256 against GitHub. Select Install in the notification or Update ZHub in Settings. Installation may interrupt connections. Windows uses Setup even from Portable. Linux requires a system installation in /usr/local/bin and pkexec. From 1.2.0, the Linux updater restarts the interface on success. Restart manually when upgrading from earlier builds. Upgrade from the original 1.1 build or earlier manually once.
-
-When updating from Portable, Setup launches the newly installed copy from `%LOCALAPPDATA%\Programs\ZHub` if “Launch ZHub” is selected and the Windows elevation prompt is accepted. The original portable folder is not replaced. If you start Setup separately (for example, from Explorer), quit the old portable copy from the tray first.
+[Windows 1.3.1](https://github.com/othoryel/zhub/releases/tag/v1.3.1) · [Linux 1.3.1](https://github.com/othoryel/zhub/releases/tag/v1.3.1) · [Changelog](CHANGELOG.md)
 
 ![ZHub routes Firefox through the VPN, Discord through Zapret and Steam directly.](docs/zhub-banner.en.svg)
 
-[Install](#install) · [First connection](#first-connection) · [Troubleshooting](#troubleshooting) · [Build](docs/build.en.md) · [Changelog](CHANGELOG.md)
+[Install](#install) · [What's new in 1.3.1](#whats-new-in-131) · [First connection](#first-connection) · [Troubleshooting](#troubleshooting) · [Build](docs/build.en.md)
+
+## What's new in 1.3.1
+
+- **Reliable VPN tunnel readiness check (Linux & Windows):** `verify_singbox_tunnel` now waits up to 5 seconds for `sing-box`'s local `hub-check` proxy (`127.0.0.1:19876`) to bind before probing, with retries and extended timeouts — fixing false `did not respond through the tunnel (cp.cloudflare.com/generate_204)` errors during slow Linux `tun`/`auto_redirect` or Windows Wintun startup.
+- **WARP Generator (nellimonix):** real Cloudflare endpoints (`162.159.195.1:500`, `engage.cloudflareclient.com:2408`, `188.114.97.66:4500`, `188.114.96.125:4500`, `random`, and custom `ip:port`), real `dns_server` propagation into `sing-box`, and proper `awg1`/`awg2`/`awg3` obfuscation presets.
+- **Telegram WS Proxy:** cleaner, compact page layout (1-click **Open in Telegram** right in the main card, hidden zero telemetry and false-alarm local port error when off, unified collapsible TSPU/Cloudflare & manual config section) plus `Flowseal/tg-ws-proxy` version & update checking.
+- **UI polish:** master **Select all** checkbox in Services, VPN profile groups collapsed by default, clearer Settings tab names (**Engine & updates**, **Backups**), and upgraded Snow animation with interactive rolling snowballs that assemble into a snowman.
+- **VPN HWID Spoofer & Local Subscription Proxy** (from 1.3.0): **Pretend to be phone** and **Local proxy** modes with QR code and mobile quick-import page.
 
 ## Install
 
-Back up settings before updating. An update can interrupt active connections. If a combined VPN session fails, ZHub tries to restore Zapret alone. Traffic can then leave without VPN protection.
+Back up settings before updating. An update may briefly interrupt active connections.
 
-**Windows 10/11 x64.** [Verify the checksum](#sha256) and run the unsigned `ZHub-1.2.2-Setup-x64.exe`. Setup closes the installed copy. Launch, desktop shortcut and sign-in startup are independent finish options. For Portable, extract all four executables together and run `zhub.exe`.
+**Windows 10/11 x64.** [Verify the checksum](#sha256) and run `ZHub-1.3.1-Setup-x64.exe` (installs to `%LOCALAPPDATA%\Programs\ZHub`). For Portable, extract `ZHub-1.3.1-Portable-x64.zip` and run `zhub.exe`.
 
-**Linux x86_64.** Extract `ZHub-1.2.2-Linux-x86_64.tar.gz`, enter the `ZHub` directory and run as a regular user.
+**Linux x86_64 (Arch Linux & compatible distros).** Extract `ZHub-1.3.1-Linux-x86_64.tar.gz`, enter `ZHub`, and run as a regular user:
 
 ```bash
 bash scripts/install-linux.sh
 ```
 
-The archive includes the UI and all three binaries. The installer uses sudo to install dependencies and the systemd service. Desktop startup supports XDG, Hyprland/Ryoku, Sway, niri and systemd user sessions. Repository installs may prompt for authorization. If AmneziaWG requires an AUR build, review the terminal prompt and refresh versions afterwards.
-
-## Merged features
-
-Home shows the boot report and network recovery. Services includes a watchlist and Site Doctor for DNS, TCP, TLS and HTTP. Automatic fixes try Zapret before routing a specific domain through a compatible VPN. History supports search and rollback. Process rules precede domain and IP routes. Apply pending DNS and domain changes in Apps. VPN subscriptions show expiry, quota and refresh errors when available. Telegram uses a separate helper and a user profile config with mode 0600 on Linux. Keep proxy links and settings private.
+The archive bundles the UI and all three binaries (`zhub`, `zhub-daemon`, `tg-ws-proxy`). The installer sets up dependencies, the `systemd` service, and desktop autostart (XDG, Hyprland, Sway, niri, systemd user sessions).
 
 <a id="sha256"></a>
 <details>
 <summary>Verify a download with SHA-256</summary>
 
-Compare the result with the matching entry in the supplied `SHA256SUMS.txt`.
+Compare the hash with the matching entry in `SHA256SUMS.txt`.
 
 **Windows PowerShell**
 
 ```powershell
-Get-FileHash .\ZHub-1.2.2-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\ZHub-1.3.1-Setup-x64.exe -Algorithm SHA256
 ```
 
-**Arch Linux**
+**Linux**
 
 ```bash
-sha256sum ZHub-1.2.2-Linux-x86_64.tar.gz
+sha256sum ZHub-1.3.1-Linux-x86_64.tar.gz
 ```
 
 </details>
 
 ## First connection
 
-Zapret applies your selected strategy to matching connections. ZHub uses sing-box to route individual apps through a VPN. Choose **Direct** to bypass both.
+Zapret applies your selected DPI bypass strategy to matching connections. ZHub uses `sing-box` to route individual apps and domains through a VPN. Choose **Direct** to bypass both.
 
-1. To use Zapret, install **Zapret 2** in **Settings**. On **Home**, start a **Quick scan**. It tries up to 10 strategies on your network. Choose **Full scan** to test all available strategies.
-2. To route individual apps through a VPN, install **sing-box** under **VPN components**. Open **VPN** and import your own profile or subscription. ZHub doesn't supply VPN servers.
-3. In **Apps**, set **Zapret** as the default route, choose **VPN** for Firefox and **Direct** for Steam. Discord will use the default.
-4. On **Home**, select Zapret 2, VPN or both. Choose a server if you're using a VPN, then press the power button. If you're already connected when you edit a rule, select **Apply and reconnect**.
+1. Install **Zapret 2** under **Settings → Engine & updates**, then run **Quick scan** or **Full scan** on **Home**.
+2. Install **sing-box** under **VPN components**, open **VPN**, and import your profile, subscription, or generate a WARP config.
+3. In **Routing**, set a default route (e.g. **Zapret**) and add per-app or per-domain **VPN** / **Direct** rules.
+4. On **Home**, pick Zapret 2, VPN, or both, then press the power button.
 
 > [!IMPORTANT]
-> Zapret alone doesn't hide your IP address. If you leave only Zapret enabled, apps assigned to the VPN will also use Zapret outside the VPN tunnel. ZHub has no kill switch to block traffic if the tunnel drops.
+> Zapret alone does not hide your IP address. ZHub does not include a kill switch to block traffic if the VPN tunnel drops.
 
 <details>
-<summary>See the dashboard and app rules</summary>
+<summary>Screenshots</summary>
 
-The dashboard shows session time and total tunnel traffic. These screenshots use demo data.
+![ZHub dashboard with Zapret and VPN active](docs/screenshots/overview-en.png)
 
-![ZHub dashboard with Zapret and VPN active, showing session time and traffic](docs/screenshots/overview-en.png)
-
-![Two exceptions to the default Zapret route on the Apps screen](docs/screenshots/routing-en.png)
+![Per-app and per-domain routing rules](docs/screenshots/routing-en.png)
 
 </details>
 
@@ -83,27 +79,9 @@ The dashboard shows session time and total tunnel traffic. These screenshots use
 
 | Problem | What to check |
 | --- | --- |
-| A site won't load | Open **Services** to check DNS, TCP and TLS. HTTP 404 means the server replied. ZHub checks separately for known ISP block pages. |
-| You want to compare servers | Open the VPN list and click **Ping** next to a subscription. ZHub measures TCP connection time without changing servers. |
-| An app uses the wrong route | In **Apps**, check the executable path. A full path takes precedence over a process name. App routing requires sing-box. OpenVPN and AmneziaWG use their own profile routes. |
-| Discord voice or a FACEIT match won't connect | Open **Fixes** and try the preset for that issue. |
-
-<details>
-<summary>Connect Telegram on your computer and phone</summary>
-
-Start TG WS Proxy on the **Telegram** page and click **Open in Telegram**. To use a phone on the same trusted network, choose **PC + phone on Wi-Fi**. Open the phone link in Telegram and leave the computer on. Keep the link private. It contains the proxy secret.
-
-On iPhone, open the `https://t.me/proxy?...` link in Telegram and confirm the connection. Allow Telegram to access the local network in iOS Settings. For manual setup, choose MTProto and enter the PC’s LAN IPv4 address, port and full secret including `dd`. Do not use `127.0.0.1` or the tunnel address `172.29.209.1`.
-
-</details>
-
-<details>
-<summary>Back up your profiles and rules before updating</summary>
-
-Open **Settings → Backup → Create**, choose a password and download the `.zhub` file. You'll need both the file and the password to restore it. Restoring replaces your current settings and rules. If the backup includes a VPN profile list, it replaces your current list rather than merging with it. An empty list clears your existing profiles.
-
-The earlier Python app used a different version sequence. If you're running 2.0, [download ZHub 1.2.0 manually](https://github.com/othoryel/zhub/releases).
-
-</details>
+| A site won't load | Open **Services** to check DNS, TCP, and TLS; use Site Doctor or Auto-fix to find a working strategy or domain VPN rule. |
+| Compare servers | Open **VPN** and click **Ping** next to a subscription to measure latency without switching servers. |
+| App uses the wrong route | In **Routing**, verify the executable path (full path takes precedence over process name). Per-app routing requires `sing-box`. |
+| Discord voice or FACEIT won't connect | Open **Fixes** and apply the matching preset. |
 
 [Report a bug](https://github.com/othoryel/zhub/issues/new/choose) · [Releases](https://github.com/othoryel/zhub/releases) · [Third-party notices](THIRD_PARTY_NOTICES.md)
