@@ -24,8 +24,8 @@ fn managed_preview_reports_only_validated_metadata_without_network() {
 
 #[test]
 fn preview_does_not_claim_native_profile_eligible() {
-    // Existing native format; explicit DNS requires its native runtime.
-    let config = ordinary_conf().replace("MTU = 1380", "MTU = 1380\nDNS = 192.0.2.53\nJc = 0");
+    // Existing native format; explicit non-zero ListenPort requires its native runtime.
+    let config = ordinary_conf().replace("MTU = 1380", "MTU = 1380\nDNS = 192.0.2.53\nListenPort = 9999\nJc = 0");
     let result = preview_local_vpn_profile(&config).expect("native configuration");
     let public = serde_json::to_value(&result).unwrap();
     assert_eq!(public["format"], "amneziawg");

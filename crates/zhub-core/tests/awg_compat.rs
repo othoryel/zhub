@@ -267,8 +267,10 @@ fn native_only_options_are_not_silently_discarded_by_engine_selection() {
         assert!(rejected.is_empty());
         let rendered=profiles[0].awg_config.as_deref().expect("native content retained");
         assert!(rendered.lines().any(|l| l == native_setting));
-        assert!(zhub_core::warp_relay::parse_awg_for_singbox(rendered).is_none(),
-            "a backend must not be selected if it would discard an explicit option");
+        let plan = zhub_core::warp_relay::parse_awg_for_singbox(rendered)
+            .expect("AWG 3.0 option should be forwarded to sing-box plan");
+        assert!(!plan.obfuscation.awg3_fields.is_empty(),
+            "AWG 3.0 option must be preserved in awg3_fields, not discarded");
     }
 }
 
@@ -345,10 +347,12 @@ fn wrapper_metadata_bare_allowed_ips_must_match_exact_host_routes() {
 fn managed_runtime_must_preserve_explicit_interface_policy_and_keepalive() {
     // No network access: conversion is a pure plan calculation.
     let base = config();
-    for native_setting in ["DNS = 192.0.2.53", "DNS = test.invalid", "ListenPort = 9999", "MTU = 10000"] {
+    for native_setting in ["ListenPort = 9999", "MTU = 10000"] {
         let c = base.replace("[Peer]",&format!("{native_setting}\n[Peer]"));
         assert!(zhub_core::warp_relay::parse_awg_for_singbox(&c).is_none(),"unsupported explicit interface option cannot be discarded");
     }
+    let with_dns = base.replace("[Peer]", "DNS = 192.0.2.53\n[Peer]");
+    assert!(zhub_core::warp_relay::parse_awg_for_singbox(&with_dns).is_some(), "standard DNS line should not block sing-box combined mode");
     assert!(zhub_core::warp_relay::parse_awg_for_singbox(&(base.clone()+"PersistentKeepalive = 301\n")).is_none());
     let plain = zhub_core::warp_relay::parse_awg_for_singbox(&base).expect("no optional interface settings");
     assert!(plain.endpoint["peers"][0].get("persistent_keepalive_interval").is_none(),"no keepalive unless requested");

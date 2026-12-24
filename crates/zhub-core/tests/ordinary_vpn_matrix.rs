@@ -73,7 +73,7 @@ fn typed_awg_ordinary_state_and_metadata_cross_product() {
                         if let Some(lp)=listen {assert!(canonical.contains(&format!("ListenPort = {lp}\n")),"case {visits}: listen policy lost");}
                         if let Some(m)=mtu {assert!(canonical.contains(&format!("MTU = {m}\n")),"case {visits}: MTU lost");}
                         if let Some(k)=normalized_ka {assert!(canonical.contains(&format!("PersistentKeepalive = {k}\n")),"case {visits}: keepalive lost");}
-                        let eligible=!dns && listen.is_none_or(|p| p==0) && mtu.is_none_or(|m| m<=9000)
+                        let eligible=listen.is_none_or(|p| p==0) && mtu.is_none_or(|m| m<=9000)
                             && normalized_ka.is_none_or(|k| k<=300);
                         let plan=parse_awg_for_singbox(canonical);
                         assert_eq!(plan.is_some(),eligible,"case {visits}: managed eligibility");
