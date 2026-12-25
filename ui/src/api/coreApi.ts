@@ -171,6 +171,7 @@ export const coreApi = {
     if (patch.monitored_services !== undefined) mockState.monitored_services = [...patch.monitored_services];
     if (patch.favorite_services !== undefined) mockState.favorite_services = [...patch.favorite_services];
     if (patch.favorite_strategies !== undefined) mockState.favorite_strategies = [...patch.favorite_strategies];
+    if (patch.favorite_profiles !== undefined) mockState.favorite_profiles = [...patch.favorite_profiles];
     if (patch.startup_vpn_profile !== undefined) mockState.startup_vpn_profile = patch.startup_vpn_profile;
     if (patch.site_hosts) mockState.site_hosts = patch.site_hosts;
     if (patch.custom_domains !== undefined) mockState.custom_domains = [...patch.custom_domains];
@@ -561,11 +562,11 @@ export const coreApi = {
     if (isTauri()) return invoke<AppState>('check_updates');
     mockState.updates = {
       ...mockState.updates,
-      zhub_current: '1.4.0',
-      zhub_latest: '1.4.0',
+      zhub_current: '1.4.1',
+      zhub_latest: '1.4.1',
       zhub_update_available: false,
       zhub_installable_tag: null,
-      zhub_release_url: 'https://github.com/othoryel/zhub/releases/tag/v1.4.0',
+      zhub_release_url: 'https://github.com/othoryel/zhub/releases/tag/v1.4.1',
       zhub_release_notes: 'Improved DPI diagnostics, faster strategy scanner, UI polish.',
       zapret_installed: mockState.zapret_install.v1_version,
       zapret_latest: 'v72.14',

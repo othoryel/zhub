@@ -42,6 +42,8 @@ pub(super) struct PersistedState {
     pub(super) monitored_services: Vec<String>,
     pub(super) favorite_services: Vec<String>,
     pub(super) favorite_strategies: Vec<String>,
+    #[serde(default)]
+    pub(super) favorite_profiles: Vec<String>,
     pub(super) custom_domains: Vec<String>,
     #[serde(default)]
     pub(super) watchlist: Vec<WatchEntry>,
@@ -109,6 +111,7 @@ impl PersistedState {
             monitored_services: state.monitored_services.clone(),
             favorite_services: state.favorite_services.clone(),
             favorite_strategies: state.favorite_strategies.clone(),
+            favorite_profiles: state.favorite_profiles.clone(),
             custom_domains: state.custom_domains.clone(),
             watchlist: state.watchlist.clone(),
             site_fix_decisions: state.site_fix_decisions.clone(),
@@ -403,6 +406,12 @@ pub(super) fn load_initial_state(paths: &AppPaths) -> Result<LoadedState, &'stat
         .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
     {
         state.favorite_strategies = dedup_strings(v);
+    }
+    if let Some(v) = obj
+        .get("favorite_profiles")
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+    {
+        state.favorite_profiles = dedup_strings(v);
     }
     if let Some(v) = obj
         .get("custom_domains")

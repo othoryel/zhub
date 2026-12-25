@@ -386,6 +386,7 @@ export interface SettingsPatch {
   monitored_services?: string[];
   favorite_services?: string[];
   favorite_strategies?: string[];
+  favorite_profiles?: string[];
   custom_domains?: string[];
 }
 
@@ -714,6 +715,7 @@ export interface AppState {
   monitored_services: string[];
   favorite_services: string[];
   favorite_strategies: string[];
+  favorite_profiles?: string[];
   custom_domains: string[];
   watchlist: WatchEntry[];
   site_fix_decisions: SiteFixDecision[];

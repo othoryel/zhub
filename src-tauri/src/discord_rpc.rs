@@ -16,7 +16,7 @@ const OP_CLOSE: u32 = 2;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub struct DiscordRpcConfig {
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_client_id")]
     pub client_id: String,
@@ -45,7 +45,7 @@ fn default_large_image() -> String {
 impl Default for DiscordRpcConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             client_id: default_client_id(),
             show_strategy: false,
             show_vpn: false,
@@ -116,10 +116,20 @@ pub struct DiscordRpcManager {
 impl DiscordRpcManager {
     pub fn new(config_dir: PathBuf) -> Self {
         let config_path = config_dir.join("discord_rpc.json");
-        let mut config = std::fs::read_to_string(&config_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<DiscordRpcConfig>(&raw).ok())
-            .unwrap_or_default();
+        let mut config = match std::fs::read_to_string(&config_path) {
+            Ok(raw) => match serde_json::from_str::<DiscordRpcConfig>(&raw) {
+                Ok(parsed) => parsed,
+                Err(_) => DiscordRpcConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => DiscordRpcConfig::default(),
+            Err(_) => DiscordRpcConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        };
         if config.client_id.trim().is_empty() {
             config.client_id = default_client_id();
         }
@@ -838,15 +848,15 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_opt_in_and_hide_profile_and_tg_proxy() {
+    fn defaults_enable_rpc_and_hide_profile_and_tg_proxy() {
         let dir = unique_temp_dir("defaults");
         let mgr = DiscordRpcManager::new(dir.clone());
         let st = sample_state();
         let status = mgr.status(Some(&st));
-        assert!(!status.config.enabled);
+        assert!(status.config.enabled);
         assert!(!status.config.show_vpn);
         assert!(!status.config.show_strategy);
-        assert!(!mgr.should_poll_sync(&st));
+        assert!(mgr.should_poll_sync(&st));
         assert!(!status.state_line.contains("203.0.113.10"));
         assert!(!status.state_line.contains("TG Proxy"));
         let _ = std::fs::remove_dir_all(&dir);

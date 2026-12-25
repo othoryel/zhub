@@ -4273,3 +4273,72 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         assert_eq!(mgr.get_state().profiles.len(), 1);
         assert_eq!(mgr.get_state().profiles[0].name, "Node New");
     }
+
+    #[tokio::test]
+    async fn favorite_profiles_persist_prune_on_delete_and_roundtrip_in_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+
+        let make_secret = |id: &str, name: &str| VpnProfileSecret {
+            id: id.to_string(),
+            name: name.to_string(),
+            kind: "vless".to_string(),
+            outbound: Some(serde_json::json!({
+                "type": "vless",
+                "tag": "vpn",
+                "server": "198.51.100.10",
+                "server_port": 443,
+                "uuid": "11111111-1111-1111-1111-111111111111"
+            })),
+            endpoint: None,
+            awg_config: None,
+            source_url: None,
+            source_group: Some("Manual".to_string()),
+            awg_junk: None,
+            dns_server: None,
+        };
+
+        mgr.merge_vpn_profiles_with_meta(
+            vec![make_secret("p1", "Germany"), make_secret("p2", "Netherlands")],
+            vec![],
+            vec![],
+        )
+        .expect("import two profiles");
+
+        // Setting favorites deduplicates and ignores unknown IDs
+        let updated = mgr
+            .update_settings(SettingsPatch {
+                favorite_profiles: Some(vec![
+                    "p1".to_string(),
+                    "p1".to_string(),
+                    "missing".to_string(),
+                    "p2".to_string(),
+                ]),
+                ..Default::default()
+            })
+            .expect("update favorite_profiles");
+        assert_eq!(updated.favorite_profiles, vec!["p1", "p2"]);
+
+        // Persists across reload
+        let reloaded = AppManager::new(paths.clone());
+        assert_eq!(reloaded.get_state().favorite_profiles, vec!["p1", "p2"]);
+
+        // Export backup while both are favorited
+        let backup = reloaded
+            .export_encrypted_backup("test-passphrase-123".to_string())
+            .expect("export backup");
+
+        // Deleting a profile removes it from favorite_profiles
+        let after_del = reloaded
+            .delete_vpn("p1".to_string())
+            .await
+            .expect("delete p1");
+        assert_eq!(after_del.favorite_profiles, vec!["p2"]);
+
+        // Restoring backup restores both profiles and both favorites
+        let restored = reloaded
+            .import_encrypted_backup(backup, "test-passphrase-123".to_string())
+            .expect("import backup");
+        assert_eq!(restored.favorite_profiles, vec!["p1", "p2"]);
+    }

@@ -516,3 +516,26 @@ test('Home preserves the selected imported native AWG in combined view and expla
     assert.match(html,/Set default route to VPN/);
   } finally { Object.assign(init,old); }
 });
+
+test('VPN page renders Favorites group at top and Home shows calm split-tunneling note when rules exist', async () => {
+  const state = structuredClone(sample);
+  state.mode = 'vpn';
+  state.combined_default_route = 'direct';
+  state.combined_rules = [{ process: 'firefox.exe', route: 'vpn' }];
+  state.domain_rules = [{ domain_suffix: 'example.com', route: 'vpn', source: 'manual' }];
+  state.profiles = [
+    { id: 'fav-1', name: 'Germany Fast', kind: 'vless', server: '198.51.100.1', port: 443, ping: null },
+    { id: 'other-2', name: 'Finland', kind: 'vless', server: '198.51.100.2', port: 443, ping: null },
+  ];
+  state.active_profile = 'fav-1';
+  state.favorite_profiles = ['fav-1'];
+
+  const vpnHtml = await render('Vpn', 'ru', state);
+  assert.ok(vpnHtml.includes('Избранные'), 'Favorites group should appear on Vpn page');
+  assert.ok(vpnHtml.includes('Germany Fast'), 'Favorited server should be expanded inside Favorites group');
+  assert.ok(vpnHtml.includes('Убрать из избранного'), 'Star toggle should reflect favorited state');
+
+  const homeHtml = await render('Home', 'ru', state);
+  assert.ok(homeHtml.includes('Раздельная маршрутизация'), 'Home should render calm split-tunneling info');
+  assert.ok(!homeHtml.includes('Направить трафик по умолчанию через VPN'), 'Home must not show one-click switch button when VPN rules exist');
+});

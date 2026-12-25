@@ -2249,6 +2249,13 @@ impl AppManager {
             if let Some(fav_strategies) = patch.favorite_strategies {
                 st.favorite_strategies = dedup_strings(fav_strategies);
             }
+            if let Some(fav_profiles) = patch.favorite_profiles {
+                let valid_ids: HashSet<&str> = st.profiles.iter().map(|p| p.id.as_str()).collect();
+                st.favorite_profiles = dedup_strings(fav_profiles)
+                    .into_iter()
+                    .filter(|id| valid_ids.contains(id.as_str()))
+                    .collect();
+            }
             if let Some(domains) = patch.custom_domains {
                 st.custom_domains = dedup_strings(domains);
             }

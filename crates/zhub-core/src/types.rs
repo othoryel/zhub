@@ -872,6 +872,7 @@ pub struct SettingsPatch {
     pub monitored_services: Option<Vec<String>>,
     pub favorite_services: Option<Vec<String>>,
     pub favorite_strategies: Option<Vec<String>>,
+    pub favorite_profiles: Option<Vec<String>>,
     pub custom_domains: Option<Vec<String>>,
     pub watchlist: Option<Vec<WatchEntry>>,
 }
@@ -1403,6 +1404,8 @@ pub struct AppState {
     pub monitored_services: Vec<String>,
     pub favorite_services: Vec<String>,
     pub favorite_strategies: Vec<String>,
+    #[serde(default)]
+    pub favorite_profiles: Vec<String>,
     pub custom_domains: Vec<String>,
     #[serde(default)]
     pub watchlist: Vec<WatchEntry>,
@@ -1501,6 +1504,7 @@ impl Default for AppState {
             ],
             favorite_services: vec!["youtube".to_string(), "discord".to_string()],
             favorite_strategies: Vec::new(),
+            favorite_profiles: Vec::new(),
             custom_domains: Vec::new(),
             watchlist: Vec::new(),
             site_fix_decisions: Vec::new(),

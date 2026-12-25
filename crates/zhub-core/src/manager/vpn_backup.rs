@@ -683,6 +683,8 @@ impl AppManager {
                     st.active_profile = None;
                 }
             }
+            st.favorite_profiles
+                .retain(|id| st.profiles.iter().any(|p| &p.id == id));
             push_history(
                 st,
                 "vpn",
@@ -1073,6 +1075,7 @@ impl AppManager {
             .filter(|p| !ids.contains(&p.id)).cloned().collect();
         self.commit_profile_update(Some(kept), |next| {
             next.profiles.retain(|p| !ids.contains(&p.id));
+            next.favorite_profiles.retain(|id| !ids.contains(id));
             let live: HashSet<_> = next.profiles.iter().filter_map(|p| p.subscription_id.clone()).collect();
             next.subscriptions.retain(|id, _| live.contains(id));
             if ids.contains(&next.startup_vpn_profile) {
@@ -1179,6 +1182,7 @@ impl AppManager {
             "services": state.monitored_services,
             "favorite_services": state.favorite_services,
             "favorite_strategies": state.favorite_strategies,
+            "favorite_profiles": state.favorite_profiles,
             "favorites": state.favorite_strategies,
             "custom_domains": state.custom_domains,
             "custom_exclude_domains": custom_exclude_domains,
@@ -1266,6 +1270,9 @@ impl AppManager {
         let favorite_strategies = obj
             .get("favorite_strategies")
             .or_else(|| obj.get("favorites"))
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
+        let favorite_profiles = obj
+            .get("favorite_profiles")
             .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
         let custom_domains = obj
             .get("custom_domains")
@@ -1437,6 +1444,9 @@ impl AppManager {
             if let Some(v) = favorite_strategies {
                 st.favorite_strategies = dedup_strings(v);
             }
+            if let Some(v) = favorite_profiles {
+                st.favorite_profiles = dedup_strings(v);
+            }
             if let Some(v) = custom_domains {
                 st.custom_domains = dedup_strings(v);
             }
@@ -1487,6 +1497,8 @@ impl AppManager {
                     }
                 }
             }
+            st.favorite_profiles
+                .retain(|id| st.profiles.iter().any(|item| &item.id == id));
             st.next_check_at = if st.auto_check {
                 Some(now_unix_secs().saturating_add(u64::from(st.check_interval_minutes) * 60))
             } else {

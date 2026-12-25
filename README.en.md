@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Linux-22c55e?style=flat-square)](#install)
 [![License](https://img.shields.io/badge/License-MIT-a855f7?style=flat-square)](LICENSE)
 
-[Download v1.4.0](https://github.com/othoryel/zhub/releases/latest) · [What's new in 1.4.0](#whats-new-in-140) · [Features](#key-features) · [Install](#install) · [First connection](#first-connection) · [Changelog](CHANGELOG.md)
+[Download v1.4.1](https://github.com/othoryel/zhub/releases/latest) · [What's new in 1.4.1](#whats-new-in-141) · [Features](#key-features) · [Install](#install) · [First connection](#first-connection) · [Changelog](CHANGELOG.md)
 
 <br />
 
@@ -22,14 +22,13 @@
 
 **ZHub (ZapretHub)** brings **Zapret 2**, multi-protocol **VPN** powered by `sing-box-lx` (with native AmneziaWG 1.0–3.x and built-in **WARP/MASQUE**), and **Telegram WS Proxy** together in one fast Rust + Tauri desktop app. Assign routes per app or domain and toggle **Zapret**, **VPN**, or **Combined mode** in one click — without restarting your apps.
 
-## What's new in 1.4.0
+## What's new in 1.4.1
 
-- **Targeted live route updates:** changing per-app rules now closes only affected Clash API connections (respecting full-path rule precedence), keeping unrelated downloads, calls, and SSH sessions alive.
-- **Network security hardening:** SSRF protection and cross-origin header stripping (`x-hwid`) on redirects in the local subscription proxy and fetcher, shared `OnceLock` HTTP clients, and subscription refresh/delete generation guards.
-- **Improved WARP/MASQUE:** bounded TX queue backpressure in the embedded `smoltcp` stack and aligned `1280` TUN MTU for reliable QUIC and WebRTC.
-- **Unified `sing-box-lx` VPN engine:** legacy OpenVPN (`.ovpn`) support has been removed — all protocols, including native AmneziaWG 1.0–3.x, run through a single binary with no third-party clients required.
-- **Windows & Linux hardening:** Windows SDDL instance isolation and mandatory Job Object lifecycle binding; Linux `/proc` identity verification before conflict teardown, `iptables`/`ip6tables` cleanup in `systemd`, hardened `polkit`, and symlink-safe `hosts` writes.
-- **UI & stability polish:** one-click default route switch to VPN, decoded image/GIF wallpaper validation, opt-in Discord RPC defaults with save error reporting, and atomic rollback on Zapret restart or watchlist save failures.
+- **Favorite VPN servers:** star your go-to servers on the **VPN** page or directly inside the **Home** server menu to pin them in a dedicated **★ Favorites** group at the top (persisted in settings and backups).
+- **Translucent modals restored:** **WARP Generator** and **VPN Spoofer (HWID)** modals once again use the translucent glass style from 1.3.1.
+- **Calm split-tunneling indicator:** on **Home**, when Direct default routing is intentionally paired with VPN app/domain rules, the notice now renders as a neutral info bar instead of an amber warning with an accidental one-click switch.
+- **Discord Rich Presence:** enabled by default on fresh installations (sensitive details such as VPN profile name and strategy remain hidden unless opted in).
+- **All 1.4.0 improvements included:** targeted Clash API connection resets, SSRF-hardened subscription proxy/fetcher, MASQUE TX backpressure with `1280` TUN MTU, unified `sing-box-lx` engine (legacy OpenVPN removed), and Windows/Linux security hardening.
 
 ## Key features
 
@@ -63,12 +62,12 @@
 
 | Package | File | How to run |
 | --- | --- | --- |
-| **Installer (recommended)** | `ZHub-1.4.0-Setup-x64.exe` | Run the installer — installs to `%LOCALAPPDATA%\Programs\ZHub`, creates shortcuts, and checks WebView2 Runtime if needed. |
-| **Portable** | `ZHub-1.4.0-Portable-x64.zip` | Extract the full archive to a folder and run `zhub.exe` (keep `zhub-startup.exe` beside it for optional sign-in startup). |
+| **Installer (recommended)** | `ZHub-1.4.1-Setup-x64.exe` | Run the installer — installs to `%LOCALAPPDATA%\Programs\ZHub`, creates shortcuts, and checks WebView2 Runtime if needed. |
+| **Portable** | `ZHub-1.4.1-Portable-x64.zip` | Extract the full archive to a folder and run `zhub.exe` (keep `zhub-startup.exe` beside it for optional sign-in startup). |
 
 ### Linux (x86_64 — Arch, Fedora, Debian/Ubuntu, openSUSE)
 
-Extract `ZHub-1.4.0-Linux-x86_64.tar.gz`, enter `ZHub`, and run as a regular user:
+Extract `ZHub-1.4.1-Linux-x86_64.tar.gz`, enter `ZHub`, and run as a regular user:
 
 ```bash
 bash scripts/install-linux.sh
@@ -84,13 +83,13 @@ Compare the hash with `SHA256SUMS.txt` in the release.
 
 **Windows PowerShell**
 ```powershell
-Get-FileHash .\ZHub-1.4.0-Setup-x64.exe -Algorithm SHA256
-Get-FileHash .\ZHub-1.4.0-Portable-x64.zip -Algorithm SHA256
+Get-FileHash .\ZHub-1.4.1-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\ZHub-1.4.1-Portable-x64.zip -Algorithm SHA256
 ```
 
 **Linux**
 ```bash
-sha256sum ZHub-1.4.0-Linux-x86_64.tar.gz
+sha256sum ZHub-1.4.1-Linux-x86_64.tar.gz
 ```
 
 </details>
