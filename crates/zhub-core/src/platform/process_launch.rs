@@ -1343,21 +1343,6 @@ pub(super) fn read_log_tail(log_path: &Path) -> String {
 }
 
 #[cfg_attr(windows, allow(dead_code))]
-pub(super) fn ovpn_config_has_dev_directive(content: &str) -> bool {
-    content.lines().any(|line| {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            return false;
-        }
-        trimmed
-            .split_whitespace()
-            .next()
-            .map(|tok| tok.eq_ignore_ascii_case("dev"))
-            .unwrap_or(false)
-    })
-}
-
-#[cfg_attr(windows, allow(dead_code))]
 pub(super) fn awg_config_has_dns_directive(content: &str) -> bool {
     content.lines().any(|line| {
         let trimmed = line.trim();
@@ -1469,7 +1454,10 @@ pub fn start_vpn_process(
                 };
                 // On error the guard uninstalls only this tunnel. Do not let
                 // a crash or reboot reconnect a previous ZHub profile.
-                let status = Command::new(r"C:\Windows\System32\sc.exe")
+                let sc_exe = std::env::var_os("SystemRoot")
+                    .map(|r| PathBuf::from(r).join("System32").join("sc.exe"))
+                    .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\sc.exe"));
+                let status = Command::new(sc_exe)
                     .args(["config", "AmneziaWGTunnel$zhub-awg", "start=", "demand"])
                     .creation_flags(CREATE_NO_WINDOW)
                     .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
@@ -1498,9 +1486,12 @@ pub fn start_vpn_process(
                     ));
                 }
 
+                const SAFE_UNIX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
                 let cfg_str = cfg_path.to_string_lossy().to_string();
                 // Clean up any stale zhub-awg tunnel before bringing the interface up
                 let _ = Command::new(&bin)
+                    .env_clear()
+                    .env("PATH", SAFE_UNIX_PATH)
                     .args(["down", &cfg_str])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -1508,6 +1499,8 @@ pub fn start_vpn_process(
                     .status();
                 let ip_bin = find_ip_binary();
                 let _ = Command::new(ip_bin)
+                    .env_clear()
+                    .env("PATH", SAFE_UNIX_PATH)
                     .args(["link", "delete", "dev", "zhub-awg"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -1515,7 +1508,9 @@ pub fn start_vpn_process(
                     .status();
 
                 let mut up = Command::new(&bin);
-                up.args(["up", &cfg_str]);
+                up.env_clear()
+                    .env("PATH", SAFE_UNIX_PATH)
+                    .args(["up", &cfg_str]);
                 run_native_awg_start(&mut up, "AmneziaWG awg-quick up")?;
                 return Ok(Some(VpnProcessGuard {
                     child: None,
@@ -1525,40 +1520,7 @@ pub fn start_vpn_process(
             }
         }
 
-        let is_ovpn = profile_kind.eq_ignore_ascii_case("openvpn");
-        let (bin_path, args, log_path, label) = if is_ovpn {
-            let bin = find_openvpn(paths).ok_or_else(|| {
-                ZhubError::NotFound(
-                    "OpenVPN binary not found. Install openvpn to use OpenVPN profiles."
-                        .to_string(),
-                )
-            })?;
-            let cfg_path = paths.config_dir.join("openvpn.ovpn");
-            if !cfg_path.is_file() {
-                return Err(ZhubError::Config("Missing openvpn.ovpn runtime config".to_string()));
-            }
-            #[cfg_attr(windows, allow(unused_mut))]
-            let mut ovpn_args = vec![
-                "--config".to_string(),
-                cfg_path.to_string_lossy().to_string(),
-            ];
-            #[cfg(not(windows))]
-            {
-                let ovpn_text = fs::read_to_string(&cfg_path).unwrap_or_default();
-                if !ovpn_config_has_dev_directive(&ovpn_text) {
-                    ovpn_args.push("--dev".to_string());
-                    ovpn_args.push("tun".to_string());
-                    ovpn_args.push("--dev-type".to_string());
-                    ovpn_args.push("tun".to_string());
-                }
-            }
-            (
-                bin,
-                ovpn_args,
-                paths.data_dir.join("openvpn.log"),
-                "openvpn",
-            )
-        } else {
+        let (bin_path, args, log_path, label) = {
             let bin = find_singbox(paths).ok_or_else(|| {
                 #[cfg(windows)]
                 let msg = "sing-box binary not found. Install sing-box (or place sing-box.exe in zhub data/bin) to use VPN mode.";
@@ -1602,11 +1564,24 @@ pub fn start_vpn_process(
             let mut child = cmd.spawn().map_err(|e| {
                 ZhubError::Platform(format!("failed to start {label}: {e}"))
             })?;
-            let job = create_kill_on_close_job().unwrap_or(0);
-            if job != 0 {
+            let job = create_kill_on_close_job().map_err(|e| {
+                let _ = child.kill();
+                let _ = child.wait();
+                ZhubError::Platform(format!("failed to create Job Object for {label}: {e}"))
+            })?;
+            let assigned = unsafe {
+                AssignProcessToJobObject(job as HANDLE, child.as_raw_handle() as HANDLE)
+            };
+            if assigned == 0 {
+                let err = std::io::Error::last_os_error();
                 unsafe {
-                    let _ = AssignProcessToJobObject(job as HANDLE, child.as_raw_handle() as HANDLE);
+                    windows_sys::Win32::Foundation::CloseHandle(job as HANDLE);
                 }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ZhubError::Platform(format!(
+                    "failed to assign {label} to Job Object: {err}"
+                )));
             }
             std::thread::sleep(Duration::from_millis(600));
             if let Ok(Some(status)) = child.try_wait() {

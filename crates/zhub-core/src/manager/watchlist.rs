@@ -259,7 +259,7 @@ pub(super) fn normalize_domain_rules(rules: Vec<DomainRouteRule>) -> Vec<DomainR
 
 
 pub(super) fn auto_fix_profile_suitable(kind: &str) -> bool {
-    !matches!(kind.to_ascii_lowercase().as_str(), "openvpn" | "amneziawg")
+    !kind.eq_ignore_ascii_case("amneziawg")
 }
 
 pub(super) fn choose_auto_fix_profile_id(

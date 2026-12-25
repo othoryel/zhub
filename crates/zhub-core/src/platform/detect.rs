@@ -4,7 +4,15 @@ pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    meta.is_file()
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }
 
 pub(super) fn is_regular_file(path: &Path) -> bool {
@@ -476,16 +484,46 @@ pub fn singbox_supports_native_awg(bin: &Path) -> bool {
     supported
 }
 
-#[cfg(not(windows))]
 pub(super) fn system_singbox_is_supported(bin: &Path) -> bool {
-    Command::new(bin)
-        .arg("version")
-        .stdin(Stdio::null())
+    type CacheKey = (PathBuf, u64, Option<std::time::SystemTime>);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<CacheKey, bool>>> =
+        std::sync::OnceLock::new();
+    let meta = fs::metadata(bin).ok();
+    let key = meta
+        .as_ref()
+        .map(|m| (bin.to_path_buf(), m.len(), m.modified().ok()));
+    if let Some(ref k) = key {
+        if let Ok(guard) = CACHE
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+        {
+            if let Some(&cached) = guard.get(k) {
+                return cached;
+            }
+        }
+    }
+    let mut cmd = Command::new(bin);
+    cmd.arg("version").stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let supported = cmd
         .output()
         .ok()
         .filter(|out| out.status.success())
         .map(|out| parse_singbox_version_is_supported(&String::from_utf8_lossy(&out.stdout)))
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if let Some(k) = key {
+        if let Ok(mut guard) = CACHE
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+        {
+            guard.insert(k, supported);
+        }
+    }
+    supported
 }
 
 #[cfg(windows)]
@@ -565,7 +603,7 @@ pub(super) fn detect_component_by_binary_not_display_name() {
     fs::create_dir_all(custom.join("bin")).unwrap();
     fs::write(custom.join("awg.exe"), b"cli").unwrap();
     assert!(component_in(&custom, "amneziawg.exe").is_none());
-    for name in ["amneziawg.exe", "openvpn.exe", "sing-box.exe"] {
+    for name in ["amneziawg.exe", "sing-box.exe"] {
         let bin = custom.join("bin").join(name);
         fs::write(&bin, b"test").unwrap();
         assert_eq!(component_in(&custom, name), Some(bin));
@@ -585,7 +623,12 @@ pub fn find_singbox(paths: &AppPaths) -> Option<PathBuf> {
                 return Some(candidate);
             }
         }
-        windows_component("sing-box", bin, "sing-box").or_else(|| find_in_path("sing-box"))
+        if let Some(ext) = windows_component("sing-box", bin, "sing-box").or_else(|| find_in_path("sing-box")) {
+            if system_singbox_is_supported(&ext) {
+                return Some(ext);
+            }
+        }
+        None
     }
 
     #[cfg(not(windows))]
@@ -601,14 +644,15 @@ pub fn find_singbox(paths: &AppPaths) -> Option<PathBuf> {
             }
         }
 
+        // Prefer fixed root-owned system locations before ambient PATH.
         let mut system_candidates = Vec::new();
-        if let Some(in_path) = find_in_path(bin) {
-            system_candidates.push(in_path);
-        }
         for fixed in ["/usr/local/bin/sing-box", "/usr/bin/sing-box"] {
             let p = PathBuf::from(fixed);
-            if !system_candidates.iter().any(|existing| existing == &p) {
-                system_candidates.push(p);
+            system_candidates.push(p);
+        }
+        if let Some(in_path) = find_in_path(bin) {
+            if !system_candidates.iter().any(|existing| existing == &in_path) {
+                system_candidates.push(in_path);
             }
         }
         for candidate in system_candidates {
@@ -618,33 +662,6 @@ pub fn find_singbox(paths: &AppPaths) -> Option<PathBuf> {
         }
         None
     }
-}
-
-pub fn find_openvpn(paths: &AppPaths) -> Option<PathBuf> {
-    let bin = if cfg!(windows) {
-        "openvpn.exe"
-    } else {
-        "openvpn"
-    };
-    for candidate in [
-        paths.data_dir.join("bin").join(bin),
-        paths.data_dir.join(bin),
-    ] {
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    #[cfg(windows)]
-    for installed in [r"C:\Program Files\OpenVPN\bin\openvpn.exe",r"C:\Program Files (x86)\OpenVPN\bin\openvpn.exe"] {
-        if is_executable_file(Path::new(installed)) { return Some(PathBuf::from(installed)); }
-    }
-    #[cfg(windows)]
-    if let Some(path) = windows_component("OpenVPN", bin, "OpenVPNService") { return Some(path); }
-    #[cfg(not(windows))]
-    for fixed in ["/usr/sbin/openvpn", "/usr/local/sbin/openvpn", "/usr/bin/openvpn", "/usr/local/bin/openvpn"] {
-        if is_executable_file(Path::new(fixed)) { return Some(fixed.into()); }
-    }
-    find_in_path("openvpn")
 }
 
 pub fn find_amneziawg(paths: &AppPaths) -> Option<PathBuf> {
@@ -683,7 +700,6 @@ pub fn find_amneziawg(paths: &AppPaths) -> Option<PathBuf> {
 pub fn detect_capabilities(paths: &AppPaths) -> Capabilities {
     let install = detect_zapret_install(paths);
     let singbox_found = find_singbox(paths).is_some();
-    let openvpn_found = find_openvpn(paths).is_some();
     let amneziawg_found = find_amneziawg(paths).is_some();
     let is_admin = is_elevated();
     let firewall_backend = crate::linux_fw::detect_firewall_backend();
@@ -691,11 +707,10 @@ pub fn detect_capabilities(paths: &AppPaths) -> Capabilities {
     Capabilities {
         app_update_method: crate::app_update::local_install_method(),
         zapret: install.v2_installed || install.v1_installed,
-        vpn: singbox_found || openvpn_found || amneziawg_found,
+        vpn: singbox_found || amneziawg_found,
         is_admin,
         daemon_connected: false,
         singbox_found,
-        openvpn_found,
         amneziawg_found,
         firewall_backend,
     }

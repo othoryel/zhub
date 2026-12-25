@@ -984,4 +984,30 @@ mod verus_spots {
         runtime_assert(is_valid_port_range(0, 80));
     }
     } // verus!
+
+    #[test]
+    fn compile_zapret2_plan_rejects_unsafe_debug_and_windows_wf_raw_paths() {
+        let lua_dir = Path::new("/var/lib/zhub/zapret2/lua");
+        let lists_dir = Path::new("/var/lib/zhub/lists");
+        let fake_dir = Path::new("/var/lib/zhub/fake");
+        let settings = crate::types::GameSettings::default();
+        assert!(compile_zapret2_plan(
+            "--debug=@/etc/cron.d/pwn\n--filter-tcp=443",
+            lua_dir,
+            lists_dir,
+            fake_dir,
+            false,
+            &settings,
+        )
+        .is_err());
+        assert!(compile_zapret2_plan(
+            "--wf-raw-part=@C:\\Windows\\win.ini\n--filter-tcp=443",
+            Path::new(r"C:\zhub\zapret2\lua"),
+            Path::new(r"C:\zhub\lists"),
+            Path::new(r"C:\zhub\fake"),
+            true,
+            &settings,
+        )
+        .is_err());
+    }
 }

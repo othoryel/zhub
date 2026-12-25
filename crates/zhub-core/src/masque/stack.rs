@@ -26,10 +26,40 @@ const MTU: usize = 1280;
 const TCP_BUF_SIZE: usize = 256 * 1024;
 const UDP_BUF_SIZE: usize = 256 * 1024;
 const UDP_META_CAP: usize = 256;
+const MAX_TX_QUEUE_PACKETS: usize = 512;
+const MAX_TX_QUEUE_BYTES: usize = 1024 * 1024;
 
 struct VirtualDevice {
     rx_queue: VecDeque<Vec<u8>>,
     tx_queue: VecDeque<Vec<u8>>,
+    tx_bytes: usize,
+    dropped_udp_packets: u64,
+}
+
+impl VirtualDevice {
+    fn new() -> Self {
+        Self {
+            rx_queue: VecDeque::with_capacity(64),
+            tx_queue: VecDeque::with_capacity(64),
+            tx_bytes: 0,
+            dropped_udp_packets: 0,
+        }
+    }
+
+    fn can_transmit(&self) -> bool {
+        self.tx_queue.len() < MAX_TX_QUEUE_PACKETS && self.tx_bytes < MAX_TX_QUEUE_BYTES
+    }
+
+    fn pop_tx_front(&mut self) -> Option<Vec<u8>> {
+        let pkt = self.tx_queue.pop_front()?;
+        self.tx_bytes = self.tx_bytes.saturating_sub(pkt.len());
+        Some(pkt)
+    }
+
+    fn push_tx_front(&mut self, pkt: Vec<u8>) {
+        self.tx_bytes = self.tx_bytes.saturating_add(pkt.len());
+        self.tx_queue.push_front(pkt);
+    }
 }
 
 struct RxTok(Vec<u8>);
@@ -42,7 +72,10 @@ impl RxToken for RxTok {
     }
 }
 
-struct TxTok<'a>(&'a mut VecDeque<Vec<u8>>);
+struct TxTok<'a> {
+    queue: &'a mut VecDeque<Vec<u8>>,
+    bytes: &'a mut usize,
+}
 impl<'a> TxToken for TxTok<'a> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
@@ -50,7 +83,8 @@ impl<'a> TxToken for TxTok<'a> {
     {
         let mut buf = vec![0u8; len];
         let res = f(&mut buf);
-        self.0.push_back(buf);
+        *self.bytes = self.bytes.saturating_add(buf.len());
+        self.queue.push_back(buf);
         res
     }
 }
@@ -60,12 +94,27 @@ impl Device for VirtualDevice {
     type TxToken<'a> = TxTok<'a>;
 
     fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        if !self.can_transmit() {
+            return None;
+        }
         let pkt = self.rx_queue.pop_front()?;
-        Some((RxTok(pkt), TxTok(&mut self.tx_queue)))
+        Some((
+            RxTok(pkt),
+            TxTok {
+                queue: &mut self.tx_queue,
+                bytes: &mut self.tx_bytes,
+            },
+        ))
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(TxTok(&mut self.tx_queue))
+        if !self.can_transmit() {
+            return None;
+        }
+        Some(TxTok {
+            queue: &mut self.tx_queue,
+            bytes: &mut self.tx_bytes,
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -182,10 +231,7 @@ pub(crate) fn spawn_stack(
     let wake_loop = wake.clone();
     let task = tokio::spawn(async move {
         let _dead_guard = NotifyOnDrop(dead_signal);
-        let mut device = VirtualDevice {
-            rx_queue: VecDeque::with_capacity(64),
-            tx_queue: VecDeque::with_capacity(64),
-        };
+        let mut device = VirtualDevice::new();
         let start = StdInstant::now();
         let now_fn = || {
             let ms = start.elapsed().as_millis() as i64;
@@ -218,11 +264,11 @@ pub(crate) fn spawn_stack(
             let _ = iface.poll(now, &mut device, &mut sockets);
 
             // Drain outgoing IP packets to MASQUE transport.
-            while let Some(pkt) = device.tx_queue.pop_front() {
+            while let Some(pkt) = device.pop_tx_front() {
                 match net_tx.try_send(pkt) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(pkt)) => {
-                        device.tx_queue.push_front(pkt);
+                        device.push_tx_front(pkt);
                         break;
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => break 'stack,
@@ -267,7 +313,7 @@ pub(crate) fn spawn_stack(
                     entry.closed_at.get_or_insert_with(StdInstant::now);
                     sock.close();
                 }
-                if !entry.app_closed {
+                if !entry.app_closed && device.can_transmit() {
                     loop {
                         if entry.write_off < entry.pending_write.len() {
                             if !sock.can_send() {
@@ -344,13 +390,31 @@ pub(crate) fn spawn_stack(
                 loop {
                     match entry.rx_from_app.try_recv() {
                         Ok((dst, data)) => {
-                            if sock.can_send() {
-                                let meta = UdpMetadata::from(IpEndpoint::new(
-                                    to_smol_ip(dst.ip()),
-                                    dst.port(),
-                                ));
-                                let _ = sock.send_slice(&data, meta);
+                            if !device.can_transmit() || !sock.can_send() {
+                                device.dropped_udp_packets =
+                                    device.dropped_udp_packets.saturating_add(1);
+                                if device.dropped_udp_packets == 1 {
+                                    tracing::debug!(
+                                        dropped = device.dropped_udp_packets,
+                                        tx_packets = device.tx_queue.len(),
+                                        tx_bytes = device.tx_bytes,
+                                        "masque stack: dropped outgoing UDP datagram under backpressure"
+                                    );
+                                } else if device.dropped_udp_packets % 256 == 0 {
+                                    tracing::warn!(
+                                        dropped = device.dropped_udp_packets,
+                                        tx_packets = device.tx_queue.len(),
+                                        tx_bytes = device.tx_bytes,
+                                        "masque stack: sustained outgoing UDP drops under backpressure"
+                                    );
+                                }
+                                continue;
                             }
+                            let meta = UdpMetadata::from(IpEndpoint::new(
+                                to_smol_ip(dst.ip()),
+                                dst.port(),
+                            ));
+                            let _ = sock.send_slice(&data, meta);
                         }
                         Err(mpsc::error::TryRecvError::Empty) => break,
                         Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -377,11 +441,11 @@ pub(crate) fn spawn_stack(
 
             // Re-poll once immediately if we pushed new outgoing data.
             let _ = iface.poll(now_fn(), &mut device, &mut sockets);
-            while let Some(pkt) = device.tx_queue.pop_front() {
+            while let Some(pkt) = device.pop_tx_front() {
                 match net_tx.try_send(pkt) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(pkt)) => {
-                        device.tx_queue.push_front(pkt);
+                        device.push_tx_front(pkt);
                         break;
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => break 'stack,
@@ -400,18 +464,26 @@ pub(crate) fn spawn_stack(
                 });
 
             tokio::select! {
-                pkt_opt = net_rx.recv() => {
+                pkt_opt = net_rx.recv(), if device.can_transmit() && device.rx_queue.len() < 128 => {
                     match pkt_opt {
                         Some(pkt) => {
                             device.rx_queue.push_back(pkt);
-                            while let Ok(more) = net_rx.try_recv() {
+                            while device.rx_queue.len() < 128 {
+                                let Ok(more) = net_rx.try_recv() else { break };
                                 device.rx_queue.push_back(more);
-                                if device.rx_queue.len() >= 128 {
-                                    break;
-                                }
                             }
                         }
                         None => break,
+                    }
+                }
+                permit = net_tx.reserve(), if !device.tx_queue.is_empty() => {
+                    match permit {
+                        Ok(p) => {
+                            if let Some(pkt) = device.pop_tx_front() {
+                                p.send(pkt);
+                            }
+                        }
+                        Err(_) => break,
                     }
                 }
                 _ = wake_loop.notified() => {}
@@ -752,5 +824,46 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 800);
+    }
+
+    #[test]
+    fn virtual_device_enforces_tx_queue_bounds_and_resumes_after_drain() {
+        let mut dev = VirtualDevice::new();
+        let now = SmolInstant::from_millis(0);
+        for _ in 0..MAX_TX_QUEUE_PACKETS {
+            let tok = dev.transmit(now).expect("should allow packet before cap");
+            tok.consume(100, |_| {});
+        }
+        assert!(!dev.can_transmit());
+        assert!(dev.transmit(now).is_none(), "must reject transmit when packet cap reached");
+        assert_eq!(dev.tx_queue.len(), MAX_TX_QUEUE_PACKETS);
+        assert_eq!(dev.tx_bytes, MAX_TX_QUEUE_PACKETS * 100);
+
+        let popped = dev.pop_tx_front().unwrap();
+        assert_eq!(popped.len(), 100);
+        assert!(dev.can_transmit());
+        assert!(dev.transmit(now).is_some(), "must resume transmit after drain");
+    }
+
+    #[test]
+    fn virtual_device_receive_pauses_under_tx_backpressure() {
+        let mut dev = VirtualDevice::new();
+        let now = SmolInstant::from_millis(0);
+        dev.rx_queue.push_back(vec![1, 2, 3]);
+        for _ in 0..MAX_TX_QUEUE_PACKETS {
+            let tok = dev.transmit(now).expect("should allow packet before cap");
+            tok.consume(64, |_| {});
+        }
+        assert!(!dev.can_transmit());
+        assert!(
+            dev.receive(now).is_none(),
+            "receive must yield None while tx_queue is full"
+        );
+        assert_eq!(dev.rx_queue.len(), 1);
+        let popped = dev.pop_tx_front().expect("tx_queue non-empty");
+        assert_eq!(popped.len(), 64);
+        assert_eq!(dev.tx_bytes, (MAX_TX_QUEUE_PACKETS - 1) * 64);
+        assert!(dev.can_transmit());
+        assert!(dev.receive(now).is_some(), "receive must resume after drain");
     }
 }

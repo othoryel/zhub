@@ -15,6 +15,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -277,13 +278,15 @@ pub struct AppManager {
     state_load_error: Option<&'static str>,
     op_lock: AsyncMutex<()>,
     save_lock: StdMutex<()>,
-    schedule_notify: Notify,
+    schedule_notify: Arc<Notify>,
     scan_cancel: AsyncMutex<Option<CancellationToken>>,
     winws_guard: AsyncMutex<Option<WinwsProcessGuard>>,
     vpn_guard: AsyncMutex<Option<VpnProcessGuard>>,
     tg_proxy: Arc<TgProxyRuntime>,
     sub_proxy: Arc<crate::sub_proxy::SubProxyManager>,
     undo_snapshot: RwLock<Option<(String, String)>>,
+    subscription_gen_seq: AtomicU64,
+    subscription_generations: RwLock<HashMap<String, u64>>,
     events: broadcast::Sender<AppEvent>,
 }
 
@@ -522,7 +525,7 @@ impl AppManager {
             state_load_error,
             op_lock: AsyncMutex::new(()),
             save_lock: StdMutex::new(()),
-            schedule_notify: Notify::new(),
+            schedule_notify: Arc::new(Notify::new()),
             scan_cancel: AsyncMutex::new(None),
             winws_guard: AsyncMutex::new(None),
             vpn_guard: AsyncMutex::new(None),
@@ -530,6 +533,8 @@ impl AppManager {
             tg_proxy,
             sub_proxy,
             undo_snapshot: RwLock::new(None),
+            subscription_gen_seq: AtomicU64::new(0),
+            subscription_generations: RwLock::new(HashMap::new()),
             events,
         });
 
@@ -863,35 +868,41 @@ impl AppManager {
         });
 
         // Reactive auto-check scheduler loop.
-        let mgr = Arc::clone(self);
+        let weak = Arc::downgrade(self);
+        let schedule_notify = Arc::clone(&self.schedule_notify);
         tokio::spawn(async move {
             loop {
                 let (auto_check, next_check_at) = {
+                    let Some(mgr) = weak.upgrade() else { break };
                     let st = mgr.state.read().expect("state lock");
                     (st.auto_check, st.next_check_at)
                 };
 
-                if !auto_check {
-                    mgr.schedule_notify.notified().await;
+                if !auto_check || next_check_at.is_none() {
+                    tokio::select! {
+                        _ = schedule_notify.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    }
                     continue;
                 }
 
-                let Some(target_ts) = next_check_at else {
-                    mgr.schedule_notify.notified().await;
-                    continue;
-                };
-
+                let target_ts = next_check_at.expect("checked above");
                 let now = now_unix_secs();
                 let wait_secs = target_ts.saturating_sub(now);
                 if wait_secs > 0 {
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
-                        _ = mgr.schedule_notify.notified() => {
+                        _ = tokio::time::sleep(Duration::from_secs(wait_secs.min(60))) => {
+                            if wait_secs > 60 {
+                                continue;
+                            }
+                        }
+                        _ = schedule_notify.notified() => {
                             continue;
                         }
                     }
                 }
 
+                let Some(mgr) = weak.upgrade() else { break };
                 // Re-check flag in case it was disabled right as the timer elapsed.
                 let still_enabled = mgr.state.read().expect("state lock").auto_check;
                 if !still_enabled {
@@ -1137,10 +1148,9 @@ impl AppManager {
                     return BootDecision::Rise;
                 }
                 Err(err) => {
+                    let is_conflict = err.is_zapret_conflict();
                     last_error = err.to_string();
-                    if last_error.contains("already running outside ZHub")
-                        || last_error.contains("already in use by PID")
-                    {
+                    if is_conflict {
                         let _ = self.mutate_and_persist(|st| {
                             st.zapret_install.service_active = true;
                             push_history(
@@ -1196,21 +1206,26 @@ impl AppManager {
         }
     }
 
+    fn write_persisted_state_unlocked(&self, state: &AppState) -> ZhubResult<()> {
+        let persisted = PersistedState::from_app_state(state);
+        let bytes = serde_json::to_vec_pretty(&persisted)?;
+        // PersistedState contains the TG WS Proxy secret, so state.json must
+        // never be group/world-readable.
+        platform::atomic_write_bytes(&self.paths.state_file, &bytes, true)
+    }
+
     fn persist_state(&self, state: &AppState) -> ZhubResult<()> {
         self.require_profile_store_ready()?;
         let _guard = self.save_lock.lock().expect("save lock");
         // Parallel ping replies may reach the save lock out of revision order.
         let current = self.state.read().expect("state lock");
-        let persisted = PersistedState::from_app_state(if current.revision > state.revision {
-            &current
+        let target = if current.revision > state.revision {
+            current.clone()
         } else {
-            state
-        });
+            state.clone()
+        };
         drop(current);
-        let bytes = serde_json::to_vec_pretty(&persisted)?;
-        // PersistedState contains the TG WS Proxy secret, so state.json must
-        // never be group/world-readable.
-        platform::atomic_write_bytes(&self.paths.state_file, &bytes, true)
+        self.write_persisted_state_unlocked(&target)
     }
 
     fn mutate_and_persist<F>(&self, f: F) -> ZhubResult<AppState>
@@ -1218,6 +1233,7 @@ impl AppManager {
         F: FnOnce(&mut AppState),
     {
         self.require_profile_store_ready()?;
+        let _save = self.save_lock.lock().expect("save lock");
         let snapshot = {
             let mut st = self.state.write().expect("state lock");
             f(&mut st);
@@ -1226,7 +1242,7 @@ impl AppManager {
             st.revision = st.revision.saturating_add(1);
             st.clone()
         };
-        self.persist_state(&snapshot)?;
+        self.write_persisted_state_unlocked(&snapshot)?;
         let _ = self.events.send(AppEvent::StateChanged(Box::new(snapshot.clone())));
         Ok(snapshot)
     }
@@ -1380,7 +1396,6 @@ impl AppManager {
                 None => secrets.iter().find(|p| {
                     !combined
                         || match p.kind.as_str() {
-                            "openvpn" => false,
                             "amneziawg" => p
                                 .awg_config
                                 .as_deref()
@@ -1392,7 +1407,7 @@ impl AppManager {
             };
             selected.cloned().ok_or_else(|| ZhubError::NotFound("Select a compatible VPN profile first".into()))?
         };
-        vpn::validate_saved_native_profile(&profile)?;
+        vpn::validate_saved_profile_secret(&profile)?;
         let awg_plan = if profile.kind == "amneziawg" {
             #[cfg(test)]
             let singbox_ok = self.test_singbox_for_native_awg;
@@ -1415,8 +1430,7 @@ impl AppManager {
             &st.combined_rules,
             &st.domain_rules,
         );
-        let is_native_only = profile.kind == "openvpn"
-            || (profile.kind == "amneziawg" && awg_plan.is_none());
+        let is_native_only = profile.kind == "amneziawg" && awg_plan.is_none();
         if is_native_only {
             let ru = st.ui_prefs.language == "ru";
             let mut reasons = Vec::new();
@@ -1466,11 +1480,6 @@ impl AppManager {
                     return Err(ZhubError::NotFound(text.into()));
                 }
             }
-            "openvpn" if !combined => {
-                if platform::find_openvpn(&self.paths).is_none() {
-                    return Err(ZhubError::NotFound("OpenVPN is not installed".into()));
-                }
-            }
             _ if platform::find_singbox(&self.paths).is_none() => {
                 // The binary may have been removed since startup. Notify the UI before teardown.
                 if st.capabilities.singbox_found {
@@ -1498,7 +1507,7 @@ impl AppManager {
             Some(crate::masque::prepare(&self.paths, &mut profile).await?)
         } else { None };
         let mut warp_relay = None;
-        let (path, bytes, scope) = if matches!(profile.kind.as_str(), "openvpn" | "amneziawg") {
+        let (path, bytes, scope) = if profile.kind == "amneziawg" {
             let (path, bytes) = self.prepare_vpn_runtime_config(&profile, &rules, &fallback)?;
             (path, bytes, None)
         } else {
@@ -1604,10 +1613,18 @@ impl AppManager {
         }
         if let Some(start) = vpn {
             platform::atomic_write_bytes(&start.path, &start.bytes, true)?;
-            *self.vpn_guard.lock().await = platform::start_vpn_process(&self.paths, &start.kind)?;
+            let paths = self.paths.clone();
+            let kind = start.kind.clone();
+            let guard = tokio::task::spawn_blocking(move || platform::start_vpn_process(&paths, &kind))
+                .await
+                .map_err(|e| ZhubError::Platform(format!("VPN launch task panicked: {e}")))??;
+            *self.vpn_guard.lock().await = guard;
             #[cfg(not(test))]
             if start.path.ends_with("sing-box.json") && start.kind != "local-split" {
-                self.verify_singbox_tunnel(&start.name).await?;
+                let hub_check = serde_json::from_slice::<serde_json::Value>(&start.bytes)
+                    .ok()
+                    .and_then(|v| vpn::extract_hub_check_proxy(&v));
+                self.verify_singbox_tunnel(&start.name, hub_check).await?;
             }
         }
         // A component may exit after its own startup check while we wait
@@ -1622,25 +1639,36 @@ impl AppManager {
     }
 
     #[cfg(not(test))]
-    async fn verify_singbox_tunnel(&self, profile_name: &str) -> ZhubResult<()> {
-        // Wait for sing-box's local hub-check proxy (127.0.0.1:19876) to actually
-        // bind before probing — Wintun on Windows and tun/auto_redirect nftables
-        // on Linux frequently take 500–2500 ms to initialize.
+    async fn verify_singbox_tunnel(
+        &self,
+        profile_name: &str,
+        hub_check: Option<(u16, String, String)>,
+    ) -> ZhubResult<()> {
+        let Some((port, user, pass)) = hub_check else {
+            return Err(ZhubError::Config(format!(
+                "Profile {profile_name}: missing local hub-check proxy configuration"
+            )));
+        };
+        let addr = format!("127.0.0.1:{port}");
+        // Wait for sing-box's local hub-check proxy to actually bind before probing —
+        // Wintun on Windows and tun/auto_redirect nftables on Linux frequently take
+        // 500–2500 ms to initialize.
         let bind_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut ready = false;
         while tokio::time::Instant::now() < bind_deadline {
             if self.vpn_guard.lock().await.as_mut().is_some_and(|p| p.exited()) {
                 break;
             }
-            if tokio::net::TcpStream::connect("127.0.0.1:19876").await.is_ok() {
+            if tokio::net::TcpStream::connect(&addr).await.is_ok() {
                 ready = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
 
-        let proxy = reqwest::Proxy::all("http://127.0.0.1:19876")
-            .map_err(|e| ZhubError::Network(format!("hub-check proxy error: {e}")))?;
+        let proxy = reqwest::Proxy::all(format!("http://{addr}"))
+            .map_err(|e| ZhubError::Network(format!("hub-check proxy error: {e}")))?
+            .basic_auth(&user, &pass);
         let client = reqwest::Client::builder()
             .proxy(proxy)
             .connect_timeout(Duration::from_secs(4))
@@ -1656,7 +1684,7 @@ impl AppManager {
         let mut last_err = if ready {
             String::new()
         } else {
-            "local hub-check proxy 127.0.0.1:19876 did not become ready in 5s".to_string()
+            format!("local hub-check proxy {addr} did not become ready in 5s")
         };
 
         if ready {
@@ -1664,28 +1692,9 @@ impl AppManager {
                 if attempt > 0 {
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
-                let mut set = tokio::task::JoinSet::new();
-                for url in probes {
-                    let c = client.clone();
-                    set.spawn(async move {
-                        c.head(url).send().await.map(|_| ()).map_err(|e| {
-                            let mut root: &dyn std::error::Error = &e;
-                            while let Some(src) = root.source() {
-                                root = src;
-                            }
-                            format!("{e}: {root}")
-                        })
-                    });
-                }
-                while let Some(res) = set.join_next().await {
-                    match res {
-                        Ok(Ok(())) => {
-                            set.abort_all();
-                            return Ok(());
-                        }
-                        Ok(Err(err)) => last_err = err,
-                        Err(_) => {}
-                    }
+                match probe_tunnel_endpoints(&client, &probes).await {
+                    Ok(()) => return Ok(()),
+                    Err(err) => last_err = err,
                 }
             }
         }
@@ -1946,9 +1955,7 @@ impl AppManager {
 
         if hoisted_install.is_none() {
             let custom_domains = self.state.read().expect("state lock").custom_domains.clone();
-            let exclude_domains = platform::read_hostlist_file(
-                &self.paths.lists_dir.join("zapret-hosts-user-exclude.txt"),
-            );
+            let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
             game_fixes::apply_game_settings_to_disk(
                 &self.paths,
                 game_settings,
@@ -2053,16 +2060,6 @@ impl AppManager {
                 })?;
             let path = self.paths.config_dir.join("zhub-awg.conf");
             Ok((path, cfg.as_bytes().to_vec()))
-        } else if profile.kind.eq_ignore_ascii_case("openvpn") {
-            let cfg = profile
-                .ovpn_config
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    ZhubError::Config("OpenVPN profile is missing config".to_string())
-                })?;
-            let path = self.paths.config_dir.join("openvpn.ovpn");
-            Ok((path, cfg.as_bytes().to_vec()))
         } else {
             let sb = vpn::build_singbox_config(profile, rules, None, default_route)?;
             let bytes = serde_json::to_vec_pretty(&sb)?;
@@ -2082,7 +2079,6 @@ impl AppManager {
         let caps = self.detect_capabilities_live();
         let found = match id {
             "amneziawg" => caps.amneziawg_found,
-            "openvpn" => caps.openvpn_found,
             _ => false,
         };
         let state = self.emit_ephemeral(|st| st.capabilities = caps);
@@ -2169,10 +2165,15 @@ impl AppManager {
         let startup_id = patch.startup_vpn_profile.as_deref().filter(|id| !id.is_empty());
         // Verify a requested startup ID before applying any other settings, and keep it valid
         // until the patch is committed. Clearing it and unrelated settings need no profile lock.
-        let _settings_op = if engine_changed || startup_id.is_some() {
+        let _settings_op = if engine_changed || startup_id.is_some() || custom_domains_updated.is_some() {
             let lock = self.op_lock.try_lock().map_err(|_| ZhubError::Busy("Another operation is in progress".into()))?;
             if engine_changed {
-                self.require_combined_off()?;
+                let st = self.state.read().expect("state lock");
+                if st.zapret_active || st.mode != "off" {
+                    return Err(ZhubError::Busy(
+                        "Stop Zapret and VPN before switching the DPI engine".to_string(),
+                    ));
+                }
             }
             if let Some(id) = startup_id {
                 if !self.secrets.read().expect("secrets lock").iter().any(|p| p.id == id) {
@@ -2396,6 +2397,45 @@ impl AppManager {
         })
     }
 
+}
+
+pub(crate) async fn probe_tunnel_endpoints(
+    client: &reqwest::Client,
+    probes: &[&str],
+) -> Result<(), String> {
+    let mut set = tokio::task::JoinSet::new();
+    for &url in probes {
+        let c = client.clone();
+        let url_owned = url.to_string();
+        set.spawn(async move {
+            match c.head(&url_owned).send().await {
+                Ok(resp) if resp.status() == reqwest::StatusCode::NO_CONTENT => Ok(()),
+                Ok(resp) => Err(format!(
+                    "probe {url_owned} returned HTTP {} (expected 204)",
+                    resp.status()
+                )),
+                Err(e) => {
+                    let mut root: &dyn std::error::Error = &e;
+                    while let Some(src) = root.source() {
+                        root = src;
+                    }
+                    Err(format!("{e}: {root}"))
+                }
+            }
+        });
+    }
+    let mut last_err = "no tunnel probes executed".to_string();
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(())) => {
+                set.abort_all();
+                return Ok(());
+            }
+            Ok(Err(err)) => last_err = err,
+            Err(err) => last_err = err.to_string(),
+        }
+    }
+    Err(last_err)
 }
 
 mod autofix_scan;

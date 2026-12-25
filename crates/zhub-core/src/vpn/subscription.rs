@@ -50,6 +50,16 @@ pub(super) fn unix_hostname() -> String {
     std::env::var("HOSTNAME").unwrap_or_default()
 }
 
+#[cfg(windows)]
+fn hash_windows_machine_guid(guid: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"zhub:win-hwid:v1:");
+    hasher.update(guid.as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(&digest[..16])
+}
+
 pub(super) fn deterministic_device_hwid() -> String {
     #[cfg(windows)]
     {
@@ -61,7 +71,7 @@ pub(super) fn deterministic_device_hwid() -> String {
             if let Ok(guid) = key.get_value::<String, _>("MachineGuid") {
                 let clean = guid.trim().to_ascii_lowercase();
                 if clean.len() >= 16 {
-                    return clean;
+                    return hash_windows_machine_guid(&clean);
                 }
             }
         }
@@ -586,7 +596,6 @@ pub(super) fn convert_xray_outbound(ob: &Map<String, Value>, fallback_name: &str
         kind,
         outbound: Some(Value::Object(out)),
         endpoint: None,
-        ovpn_config: None,
         awg_config: None,
         source_url: None,
         source_group: None,
@@ -792,7 +801,6 @@ pub(super) fn convert_singbox_wireguard(
         kind: "wireguard".to_string(),
         outbound: None,
         endpoint: Some(endpoint),
-        ovpn_config: None,
         awg_config: None,
         source_url: None,
         source_group: None,
@@ -1027,7 +1035,6 @@ pub(super) fn convert_singbox_outbound(
         kind,
         outbound: Some(Value::Object(clean_ob)),
         endpoint: None,
-        ovpn_config: None,
         awg_config: None,
         source_url: None,
         source_group: None,
@@ -1541,7 +1548,6 @@ pub(super) fn parse_clash_yaml_proxies(
                     kind: "wireguard".to_string(),
                     outbound: None,
                     endpoint: Some(endpoint),
-                    ovpn_config: None,
                     awg_config: None,
                     source_url: None,
                     source_group: None,
@@ -1774,7 +1780,6 @@ pub(super) fn parse_clash_yaml_proxies(
             kind: kind.to_string(),
             outbound: Some(Value::Object(out)),
             endpoint: None,
-            ovpn_config: None,
             awg_config: None,
             source_url: None,
             source_group: None,
@@ -1926,25 +1931,6 @@ pub fn import_profiles_report(
         };
         return Ok((vec![prof], Vec::new()));
     }
-    if OVPN_DETECT_RE.is_match(trimmed) {
-        let clean = sanitize_openvpn(trimmed)?;
-        return Ok((
-            vec![VpnProfileSecret {
-                id: Uuid::new_v4().simple().to_string(),
-                name: truncate_name(name),
-                kind: "openvpn".to_string(),
-                outbound: None,
-                endpoint: None,
-                ovpn_config: Some(clean),
-                awg_config: None,
-                source_url: None,
-                source_group: None,
-        awg_junk: None,
-        dns_server: None,
-            }],
-            Vec::new(),
-        ));
-    }
 
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         return parse_json_subscription(trimmed, name);
@@ -1960,7 +1946,7 @@ pub fn import_profiles_report(
         decode64(trimmed).map_err(|_| {
             ZhubError::validation(
                 "import",
-                "Неподдерживаемый формат. Поддерживаются: HTTPS-подписки, deeplink (happ://add, v2raytun, hiddify, clash, sub://), vless/vmess/trojan/ss/hy2/hysteria/tuic/anytls/wg/awg/socks/http/ssh, AmneziaVPN (vpn://), WireGuard/AWG (.conf), Clash YAML, Xray/sing-box JSON и OpenVPN (.ovpn)",
+                "Неподдерживаемый формат. Поддерживаются: HTTPS-подписки, deeplink (happ://add, v2raytun, hiddify, clash, sub://), vless/vmess/trojan/ss/hy2/hysteria/tuic/anytls/wg/awg/socks/http/ssh, AmneziaVPN (vpn://), WireGuard/AWG (.conf), Clash YAML и Xray/sing-box JSON",
             )
         })?
     };
@@ -2215,82 +2201,194 @@ pub async fn fetch_subscription_with_meta(
     fetch_subscription_with_meta_as(url, None).await
 }
 
+fn subscription_same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str().map(|h| h.to_ascii_lowercase())
+            == b.host_str().map(|h| h.to_ascii_lowercase())
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn is_allowed_local_sub_proxy_url(parsed: &Url, allowed_local_port: Option<u16>) -> bool {
+    let Some(expected_port) = allowed_local_port else {
+        return false;
+    };
+    parsed.scheme() == "http"
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+        && parsed.port_or_known_default() == Some(expected_port)
+        && parsed.path().starts_with("/sub/")
+}
+
+async fn validate_subscription_url(
+    parsed: &Url,
+    allowed_local_port: Option<u16>,
+) -> ZhubResult<()> {
+    let is_local_http = is_allowed_local_sub_proxy_url(parsed, allowed_local_port);
+    if (parsed.scheme() != "https" && !is_local_http) || parsed.host_str().is_none() {
+        return Err(ZhubError::Security(
+            "subscription URL must use HTTPS".to_string(),
+        ));
+    }
+    if !is_local_http {
+        crate::sub_proxy::validate_upstream_url_host_pub(parsed)
+            .map_err(ZhubError::Security)?;
+        let host = parsed.host_str().unwrap_or("");
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let addrs = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| ZhubError::Network(format!("failed to resolve subscription host: {e}")))?;
+        for addr in addrs {
+            if crate::sub_proxy::is_disallowed_upstream_ip_pub(addr.ip()) {
+                return Err(ZhubError::Security(
+                    "subscription host resolved to a private or loopback IP".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn fetch_subscription_with_meta_as(
     url: &str,
     identity: Option<&crate::sub_proxy::DeviceIdentity>,
+) -> ZhubResult<(Vec<VpnProfileSecret>, Vec<String>, SubscriptionMeta)> {
+    fetch_subscription_with_meta_scoped(url, identity, None).await
+}
+
+fn shared_safe_subscription_client() -> ZhubResult<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::init_crypto_provider();
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS))
+                .redirect(Policy::none())
+                .dns_resolver(std::sync::Arc::new(crate::sub_proxy::SafeUpstreamResolver))
+                .build()
+                .map_err(|e| format!("failed to create HTTP client: {e}"))
+        })
+        .as_ref()
+        .map_err(|msg| ZhubError::Network(msg.clone()))
+}
+
+fn shared_local_subscription_client() -> ZhubResult<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::init_crypto_provider();
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS))
+                .redirect(Policy::none())
+                .build()
+                .map_err(|e| format!("failed to create HTTP client: {e}"))
+        })
+        .as_ref()
+        .map_err(|msg| ZhubError::Network(msg.clone()))
+}
+
+pub(crate) async fn fetch_subscription_with_meta_scoped(
+    url: &str,
+    identity: Option<&crate::sub_proxy::DeviceIdentity>,
+    allowed_local_port: Option<u16>,
 ) -> ZhubResult<(Vec<VpnProfileSecret>, Vec<String>, SubscriptionMeta)> {
     crate::init_crypto_provider();
 
     let unwrapped = unwrap_subscription_url(url)?;
     let parsed = Url::parse(&unwrapped)
         .map_err(|e| ZhubError::validation("url", format!("invalid subscription URL: {e}")))?;
-    let is_local_http = parsed.scheme() == "http"
-        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-    if (parsed.scheme() != "https" && !is_local_http) || parsed.host_str().is_none() {
-        return Err(ZhubError::Security(
-            "subscription URL must use HTTPS".to_string(),
-        ));
-    }
+    let is_local_http = is_allowed_local_sub_proxy_url(&parsed, allowed_local_port);
+    validate_subscription_url(&parsed, allowed_local_port).await?;
 
-    let redirect_policy = Policy::custom(|attempt| {
-        if attempt.previous().len() >= MAX_REDIRECTS {
-            return attempt.error("too many redirects (max 5)");
-        }
-        if attempt.url().scheme() != "https" {
-            return attempt.error("non-HTTPS redirect rejected");
-        }
-        attempt.follow()
-    });
+    let safe_client = shared_safe_subscription_client()?;
+    let local_client = if is_local_http {
+        Some(shared_local_subscription_client()?)
+    } else {
+        None
+    };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS))
-        .redirect(redirect_policy)
-        .build()
-        .map_err(|e| subscription_http_error("failed to create HTTP client", e))?;
+    let initial_url = parsed.clone();
+    let mut current_url = parsed.clone();
+    let mut send_custom_headers = true;
+    let mut resp = None;
 
-    let mut req = client.get(parsed.clone()).header("Accept", "*/*");
-    if let Some(id) = identity {
-        if !id.user_agent.trim().is_empty() {
-            req = req.header("User-Agent", id.user_agent.trim());
-        }
-        if !id.hwid.trim().is_empty() {
-            req = req.header("x-hwid", id.hwid.trim());
-        }
-        if !id.device_os.trim().is_empty() {
-            req = req.header("x-device-os", id.device_os.trim());
-        }
-        if !id.ver_os.trim().is_empty() {
-            req = req.header("x-ver-os", id.ver_os.trim());
-        }
-        if !id.device_model.trim().is_empty() {
-            req = req.header("x-device-model", id.device_model.trim());
-        }
-        for (k, v) in &id.extra_headers {
-            let key = k.trim();
-            let val = v.trim();
-            if is_allowed_subscription_extra_header(key, val) {
-                req = req.header(key, val);
+    for hop in 0..=MAX_REDIRECTS {
+        let active_client = if hop == 0 {
+            local_client.unwrap_or(safe_client)
+        } else {
+            safe_client
+        };
+        let mut req = active_client.get(current_url.clone()).header("Accept", "*/*");
+        if send_custom_headers {
+            if let Some(id) = identity {
+                if !id.user_agent.trim().is_empty() {
+                    req = req.header("User-Agent", id.user_agent.trim());
+                }
+                if !id.hwid.trim().is_empty() {
+                    req = req.header("x-hwid", id.hwid.trim());
+                }
+                if !id.device_os.trim().is_empty() {
+                    req = req.header("x-device-os", id.device_os.trim());
+                }
+                if !id.ver_os.trim().is_empty() {
+                    req = req.header("x-ver-os", id.ver_os.trim());
+                }
+                if !id.device_model.trim().is_empty() {
+                    req = req.header("x-device-model", id.device_model.trim());
+                }
+                for (k, v) in &id.extra_headers {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if is_allowed_subscription_extra_header(key, val) {
+                        req = req.header(key, val);
+                    }
+                }
+            } else {
+                let hwid = deterministic_device_hwid();
+                let (ua, dev_os) = if cfg!(windows) {
+                    ("Happ/4.6.0/windows", "Windows")
+                } else {
+                    ("Happ/4.6.0/linux", "Linux")
+                };
+                req = req
+                    .header("User-Agent", ua)
+                    .header("x-hwid", &hwid)
+                    .header("x-device-os", dev_os)
+                    .header("x-ver-os", "11")
+                    .header("x-device-model", "PC");
             }
         }
-    } else {
-        let hwid = deterministic_device_hwid();
-        let (ua, dev_os) = if cfg!(windows) {
-            ("Happ/4.6.0/windows", "Windows")
-        } else {
-            ("Happ/4.6.0/linux", "Linux")
-        };
-        req = req
-            .header("User-Agent", ua)
-            .header("x-hwid", &hwid)
-            .header("x-device-os", dev_os)
-            .header("x-ver-os", "11")
-            .header("x-device-model", "PC");
+
+        let r = req
+            .send()
+            .await
+            .map_err(|e| subscription_http_error("subscription request failed", e))?;
+
+        if r.status().is_redirection() {
+            if hop == MAX_REDIRECTS {
+                return Err(ZhubError::Network("too many redirects (max 5)".to_string()));
+            }
+            let Some(loc) = r.headers().get(reqwest::header::LOCATION) else {
+                resp = Some(r);
+                break;
+            };
+            let loc_str = loc
+                .to_str()
+                .map_err(|_| ZhubError::Security("invalid redirect Location header".to_string()))?;
+            let next_url = current_url
+                .join(loc_str)
+                .map_err(|e| ZhubError::Network(format!("invalid redirect URL: {e}")))?;
+            validate_subscription_url(&next_url, None).await?;
+            if !subscription_same_origin(&initial_url, &next_url) {
+                send_custom_headers = false;
+            }
+            current_url = next_url;
+            continue;
+        }
+
+        resp = Some(r);
+        break;
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| subscription_http_error("subscription request failed", e))?;
+    let resp = resp.ok_or_else(|| ZhubError::Network("subscription request returned no response".to_string()))?;
 
     if !resp.status().is_success() {
         return Err(ZhubError::Network(format!(
@@ -2372,7 +2470,7 @@ pub async fn fetch_subscription(url: &str) -> ZhubResult<(Vec<VpnProfileSecret>,
 
 const MAX_SMART_SUBSCRIPTIONS: usize = 20;
 
-/// Unified smart importer accepting configs (`.conf`, `.ovpn`, JSON, Clash YAML, `vpn://`),
+/// Unified smart importer accepting configs (`.conf`, JSON, Clash YAML, `vpn://`),
 /// HTTPS subscription URLs, client deeplinks (`happ://add/...`, `v2raytun://...`, `hiddify://...`,
 /// `clash://...`, `sub://...`), direct proxy/VPN URIs, base64 bundles, or mixed multi-line input.
 pub async fn import_smart_with_meta(
@@ -2386,6 +2484,15 @@ pub async fn import_smart_with_meta_as(
     text: &str,
     default_name: Option<&str>,
     identity: Option<&crate::sub_proxy::DeviceIdentity>,
+) -> ZhubResult<(Vec<VpnProfileSecret>, Vec<String>, Vec<SubscriptionMeta>)> {
+    import_smart_with_meta_scoped(text, default_name, identity, None).await
+}
+
+pub(crate) async fn import_smart_with_meta_scoped(
+    text: &str,
+    default_name: Option<&str>,
+    identity: Option<&crate::sub_proxy::DeviceIdentity>,
+    allowed_local_port: Option<u16>,
 ) -> ZhubResult<(Vec<VpnProfileSecret>, Vec<String>, Vec<SubscriptionMeta>)> {
     check_import_text_size(text)?;
     let trimmed = text.trim();
@@ -2417,7 +2524,6 @@ pub async fn import_smart_with_meta_as(
             .starts_with("vpn://");
 
     if has_interface_header(trimmed)
-        || OVPN_DETECT_RE.is_match(trimmed)
         || trimmed.starts_with('{')
         || trimmed.starts_with('[')
         || trimmed.lines().any(|l| l.trim() == "proxies:")
@@ -2505,7 +2611,7 @@ pub async fn import_smart_with_meta_as(
         let single_sub = sub_urls.len() == 1;
         let futures = sub_urls
             .iter()
-            .map(|u| fetch_subscription_with_meta_as(u, identity));
+            .map(|u| fetch_subscription_with_meta_scoped(u, identity, allowed_local_port));
         let results = futures_util::future::join_all(futures).await;
 
         for (index, (url, res)) in sub_urls.into_iter().zip(results).enumerate() {

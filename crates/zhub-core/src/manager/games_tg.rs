@@ -257,15 +257,23 @@ impl AppManager {
         next_settings.ipset_updated_at = Some(now_unix_secs());
 
         let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
-        let loaded_cnt = game_fixes::apply_game_settings_to_disk(
+        let loaded_cnt = match game_fixes::apply_game_settings_to_disk(
             &self.paths,
             &next_settings,
             &custom_domains,
             &exclude_domains,
-        )?;
+        ) {
+            Ok(cnt) => cnt,
+            Err(err) => {
+                self.emit_ephemeral(|st| {
+                    st.busy = String::new();
+                });
+                return Err(err);
+            }
+        };
         next_settings.ipset_entries_count = loaded_cnt.max(downloaded_count);
 
-        let updated = self.mutate_and_persist(|st| {
+        let updated = match self.mutate_and_persist(|st| {
             st.busy = String::new();
             st.game_settings = next_settings.clone();
             push_history(
@@ -274,7 +282,15 @@ impl AppManager {
                 format!("Updated Flowseal IPSet ({loaded_cnt} CIDRs)"),
                 true,
             );
-        })?;
+        }) {
+            Ok(state) => state,
+            Err(err) => {
+                self.emit_ephemeral(|st| {
+                    st.busy = String::new();
+                });
+                return Err(err);
+            }
+        };
 
         self.restart_zapret_if_active().await?;
         Ok(updated)
@@ -529,7 +545,6 @@ impl AppManager {
             .expect("runtime lock")
             .as_ref()
             .map(|r| match r.kind.as_str() {
-                "openvpn" => "openvpn",
                 "amneziawg" => "amneziawg",
                 _ => "sing-box",
             });
@@ -1092,10 +1107,17 @@ impl AppManager {
                 next_settings.game_profile = "default".to_string();
                 next_settings.enabled_fixes.clear();
                 next_settings.active_game_udp_fake = "ACTIVE_GAME_UDP.bin".to_string();
-                next_settings.twitch_1080p_mode = "off".to_string();
-                next_settings.twitch_sni_active_ip = None;
-                next_settings.twitch_sni_last_ms = None;
-                let _ = crate::twitch_1080p::remove_hosts_entry();
+                match crate::twitch_1080p::remove_hosts_entry() {
+                    Ok(()) => {
+                        next_settings.twitch_1080p_mode = "off".to_string();
+                        next_settings.twitch_sni_active_ip = None;
+                        next_settings.twitch_sni_last_ms = None;
+                        crate::twitch_1080p::flush_dns_cache_async().await;
+                    }
+                    Err(err) => {
+                        tracing::warn!("apply_game_scenario(normal): failed to remove Twitch hosts entry: {err}");
+                    }
+                }
             }
             "faceit_eu" => {
                 next_settings.game_filter_mode = "udp".to_string();
@@ -1158,9 +1180,12 @@ impl AppManager {
             st.game_settings = next_settings.clone();
             st.available_fakes = available_fakes;
             if scenario_norm == "normal" {
+                let before = st.domain_rules.len();
                 st.domain_rules
                     .retain(|r| r.source != crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE);
-                st.combined_pending = st.mode != "off";
+                if st.domain_rules.len() != before && st.mode != "off" {
+                    st.combined_pending = true;
+                }
             }
             push_history(
                 st,

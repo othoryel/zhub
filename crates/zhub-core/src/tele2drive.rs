@@ -145,7 +145,7 @@ fn windows_install() -> Option<Option<[u32; 4]>> {
     {
         let dir = root.join("TeleDrive");
         if dir.join(FILE).is_file() {
-            let version = std::fs::read_to_string(dir.join("app/TeleDrive.cfg"))
+            let version = std::fs::read_to_string(dir.join("app").join("TeleDrive.cfg"))
                 .ok()
                 .and_then(|cfg| {
                     cfg.lines().find_map(|line| {
@@ -810,7 +810,7 @@ pub fn watch_autostart() {
         };
         let mut ensured = false;
         let mut last_stamp = None;
-        let mut last_unit_check = std::time::Instant::now() - std::time::Duration::from_secs(61);
+        let mut last_unit_check: Option<std::time::Instant> = None;
         loop {
             if path.is_file() {
                 let content = std::fs::read_to_string(&paths.autostart).unwrap_or_default();
@@ -821,7 +821,9 @@ pub fn watch_autostart() {
                 if !ensured
                     || stamp != last_stamp
                     || !paths.applications.is_file()
-                    || (unit_missing && last_unit_check.elapsed() >= std::time::Duration::from_secs(60))
+                    || (unit_missing
+                        && last_unit_check
+                            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)))
                 {
                     let _ = ensure_linux_integration_with_paths(
                         &path,
@@ -831,7 +833,7 @@ pub fn watch_autostart() {
                         false,
                     );
                     ensured = true;
-                    last_unit_check = std::time::Instant::now();
+                    last_unit_check = Some(std::time::Instant::now());
                     last_stamp = std::fs::metadata(&paths.autostart)
                         .ok()
                         .and_then(|meta| meta.modified().ok().map(|time| (time, meta.len())));

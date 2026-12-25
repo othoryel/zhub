@@ -598,8 +598,7 @@ pub(crate) fn classify_process_conflicts(
             push_target(&mut vpn_targets, "sing-box", pid, None, &orig);
         }
     }
-    let openvpn_count = openvpn_procs.len();
-    if (zhub_vpn_runtime != Some("openvpn") && openvpn_count > 0) || openvpn_count > 1 {
+    if !openvpn_procs.is_empty() {
         push_unique(&mut vpn, "OpenVPN");
         for (orig, pid) in openvpn_procs {
             if !is_own(pid) {
@@ -781,6 +780,137 @@ pub(super) fn detect_conflicting_windows_services() -> ConflictingWindowsService
     (dpi, vpn, accel)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn is_known_conflict_process_name(raw_name: &str) -> bool {
+    let name = raw_name.trim().to_ascii_lowercase();
+    let stripped = name.strip_suffix(".exe").unwrap_or(&name);
+    matches!(
+        stripped,
+        "zhub"
+            | "winws"
+            | "winws2"
+            | "nfqws"
+            | "nfqws2"
+            | "sing-box"
+            | "openvpn"
+            | "amneziawg"
+            | "goodbyedpi"
+            | "ciadpi"
+            | "byedpi"
+            | "spoofdpi"
+            | "powertunnel"
+            | "greentunnel"
+            | "zapret-tray"
+            | "blockcheck"
+            | "youtubeunblock"
+            | "amneziavpn"
+            | "amneziavpn-service"
+            | "wireguard"
+            | "wg-quick"
+            | "warp-svc"
+            | "cloudflare warp"
+            | "warp-cli"
+            | "openvpn-gui"
+            | "ovpnconnector"
+            | "xray"
+            | "v2ray"
+            | "v2rayn"
+            | "hiddify"
+            | "hiddifycli"
+            | "nekobox"
+            | "nekobox_core"
+            | "nekoray"
+            | "throne"
+            | "mihomo"
+            | "clash"
+            | "clash-verge"
+            | "flclash"
+            | "happ"
+            | "karing"
+            | "adguardvpn"
+            | "adguardvpnsvc"
+            | "nordvpn-service"
+            | "nordlynx"
+            | "protonvpnservice"
+            | "protonvpn.wireguardservice"
+            | "mullvad-daemon"
+            | "windscribeservice"
+            | "expressvpnd"
+            | "outline"
+            | "outlineclient"
+            | "psiphon3"
+            | "radminvpn"
+            | "rvpn"
+            | "tailscaled"
+            | "zerotier-one_x64"
+            | "killernetworkservice"
+            | "killeranalyticsservice"
+            | "xtendutilityservice"
+            | "kndbwm"
+            | "kapsservice"
+            | "killernetworkmanager"
+            | "killercontrolcenter"
+            | "rivetdynamicbandwidthmanagement"
+            | "gamefirstservice"
+            | "gamefirst"
+            | "gamefirst_v"
+            | "gamefirst_vi"
+            | "gamefirst_vii"
+            | "gamefirst_viii"
+            | "spd"
+            | "cfosspeed"
+            | "lanmanager"
+            | "cfos"
+            | "smartbyteservice"
+            | "smartbytenetworkservice"
+            | "nlsvc"
+    )
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn verify_linux_conflict_process_identity(
+    expected_process: &str,
+    comm: Option<&str>,
+    exe_name: Option<&str>,
+) -> bool {
+    let norm = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+    };
+    let candidates: Vec<String> = [exe_name, comm]
+        .into_iter()
+        .flatten()
+        .map(norm)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    let has_known = candidates.iter().any(|c| is_known_conflict_process_name(c));
+    if !has_known {
+        return false;
+    }
+    let expected = norm(expected_process);
+    if expected.is_empty() {
+        return true;
+    }
+    candidates.iter().any(|c| c == &expected)
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_proc_identity(pid: u32) -> (Option<String>, Option<String>) {
+    let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let exe_name = fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .map(|s| s.strip_suffix(" (deleted)").unwrap_or(&s).to_string())
+        .filter(|s| !s.is_empty());
+    (comm, exe_name)
+}
+
 pub fn stop_conflict_target(target: &crate::types::ConflictTarget) -> ZhubResult<()> {
     if target.pid == Some(std::process::id()) {
         return Err(ZhubError::validation(
@@ -875,22 +1005,36 @@ pub fn stop_conflict_target(target: &crate::types::ConflictTarget) -> ZhubResult
     #[cfg(target_os = "linux")]
     {
         if let Some(pid) = target.pid {
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            if pid <= 1 || pid == std::process::id() {
+                return Err(ZhubError::Security(format!(
+                    "Refusing to signal invalid or self PID {pid}"
+                )));
+            }
+            let (comm, exe_name) = read_linux_proc_identity(pid);
+            if !verify_linux_conflict_process_identity(
+                &target.process,
+                comm.as_deref(),
+                exe_name.as_deref(),
+            ) {
+                return Err(ZhubError::Security(format!(
+                    "Refusing to signal PID {pid}: process does not match a known conflict target"
+                )));
+            }
+            let pid_i32 = i32::try_from(pid)
+                .map_err(|_| ZhubError::Platform(format!("Invalid PID {pid}")))?;
+            let _ = unsafe { libc::kill(pid_i32, libc::SIGTERM) };
             std::thread::sleep(Duration::from_millis(250));
             if Path::new(&format!("/proc/{pid}")).exists() {
-                let status = Command::new("kill")
-                    .args(["-KILL", &pid.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map_err(|e| ZhubError::Platform(format!("kill failed: {e}")))?;
-                if !status.success() && Path::new(&format!("/proc/{pid}")).exists() {
+                let (comm2, exe_name2) = read_linux_proc_identity(pid);
+                if !verify_linux_conflict_process_identity(
+                    &target.process,
+                    comm2.as_deref(),
+                    exe_name2.as_deref(),
+                ) {
+                    return Ok(());
+                }
+                let rc = unsafe { libc::kill(pid_i32, libc::SIGKILL) };
+                if rc != 0 && Path::new(&format!("/proc/{pid}")).exists() {
                     return Err(ZhubError::Platform(format!("Failed to stop PID {pid}")));
                 }
             }
@@ -1011,11 +1155,27 @@ mod conflict_detection_tests {
         assert_eq!(dup_res.vpn_targets.len(), 1);
         assert_eq!(dup_res.vpn_targets[0].pid, Some(404));
 
-        // Native OpenVPN / AmneziaWG owned by ZHub must not trigger false positive.
-        let o = classify_process_conflicts(&[("openvpn.exe".to_string(), Some(501))], false, Some("openvpn"), &[501]);
-        assert!(o.dpi.is_empty() && o.vpn.is_empty());
+        // Native AmneziaWG owned by ZHub must not trigger false positive; OpenVPN is always third-party.
+        let o = classify_process_conflicts(&[("openvpn.exe".to_string(), Some(501))], false, None, &[]);
+        assert!(o.dpi.is_empty() && o.vpn == vec!["OpenVPN".to_string()]);
         let a = classify_process_conflicts(&[("amneziawg.exe".to_string(), Some(502))], false, Some("amneziawg"), &[502]);
         assert!(a.dpi.is_empty() && a.vpn.is_empty());
+    }
+
+    #[test]
+    fn linux_conflict_identity_rejects_arbitrary_and_mismatched_processes() {
+        use super::verify_linux_conflict_process_identity;
+        assert!(verify_linux_conflict_process_identity("sing-box", Some("sing-box"), Some("sing-box")));
+        assert!(verify_linux_conflict_process_identity("openvpn", Some("openvpn"), None));
+        assert!(verify_linux_conflict_process_identity("", Some("nfqws2"), Some("nfqws2")));
+        // Arbitrary system processes must always be rejected even if requested.
+        assert!(!verify_linux_conflict_process_identity("systemd", Some("systemd"), Some("systemd")));
+        assert!(!verify_linux_conflict_process_identity("sshd", Some("sshd"), Some("sshd")));
+        // PID reuse mismatch: target expected openvpn, actual process is sing-box or bash.
+        assert!(!verify_linux_conflict_process_identity("openvpn", Some("sing-box"), Some("sing-box")));
+        assert!(!verify_linux_conflict_process_identity("openvpn", Some("bash"), Some("bash")));
+        // Missing /proc identity must never pass.
+        assert!(!verify_linux_conflict_process_identity("sing-box", None, None));
     }
 
     #[test]

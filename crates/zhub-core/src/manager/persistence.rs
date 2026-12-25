@@ -229,11 +229,9 @@ pub(super) fn parse_backup_profiles(raw: &serde_json::Value) -> ZhubResult<Vec<V
     for (index, entry) in entries.iter().enumerate() {
         // Do not include raw fields in validation errors: they may contain credentials.
         let invalid = |reason: &str| ZhubError::validation("profiles", format!("entry {}: {reason}", index + 1));
-        let mut fields = entry.as_object().cloned().ok_or_else(|| invalid("expected an object"))?;
-        if fields.get("ovpn_config").is_none_or(serde_json::Value::is_null) {
-            if let Some(config) = fields.remove("config") {
-                fields.insert("ovpn_config".into(), config);
-            }
+        let fields = entry.as_object().cloned().ok_or_else(|| invalid("expected an object"))?;
+        if fields.get("kind").and_then(|v| v.as_str()).is_some_and(|k| k.eq_ignore_ascii_case("openvpn")) {
+            continue;
         }
         let profile: VpnProfileSecret = serde_json::from_value(serde_json::Value::Object(fields))
             .map_err(|_| invalid("invalid profile fields"))?;
@@ -249,11 +247,12 @@ pub(super) fn parse_backup_profiles(raw: &serde_json::Value) -> ZhubResult<Vec<V
             }
         }
         if profile.outbound.is_none() && profile.endpoint.is_none()
-            && ![profile.ovpn_config.as_deref(), profile.awg_config.as_deref()]
-                .into_iter().flatten().any(|s| !s.trim().is_empty())
+            && !profile.awg_config.as_deref().is_some_and(|s| !s.trim().is_empty())
         {
             return Err(invalid("missing profile connection data"));
         }
+        crate::vpn::validate_backup_profile_security(&profile)
+            .map_err(|_| invalid("disallowed or invalid profile security settings"))?;
         result.push(profile);
     }
     Ok(result)

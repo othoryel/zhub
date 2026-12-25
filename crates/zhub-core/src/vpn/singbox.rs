@@ -101,6 +101,35 @@ pub(super) fn is_linux_ipv6_disabled() -> bool {
     false
 }
 
+/// Extract `(port, username, password)` for the authenticated local `hub-check` proxy.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn extract_hub_check_proxy(cfg: &Value) -> Option<(u16, String, String)> {
+    let inbounds = cfg.get("inbounds")?.as_array()?;
+    let hub = inbounds
+        .iter()
+        .find(|v| v.get("tag").and_then(|t| t.as_str()) == Some("hub-check"))?;
+    let port = hub.get("listen_port")?.as_u64().and_then(|p| u16::try_from(p).ok())?;
+    let user = hub.get("users")?.as_array()?.first()?;
+    let username = user.get("username")?.as_str()?.to_string();
+    let password = user.get("password")?.as_str()?.to_string();
+    Some((port, username, password))
+}
+
+fn allocate_hub_check_credentials() -> ZhubResult<(u16, String, String)> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| {
+        ZhubError::Platform(format!("failed to allocate ephemeral hub-check port: {e}"))
+    })?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| ZhubError::Platform(format!("failed to read hub-check port: {e}")))?
+        .port();
+    drop(listener);
+    let mut secret = [0u8; 16];
+    use rand::RngCore;
+    rand::thread_rng().fill_bytes(&mut secret);
+    Ok((port, "zhub-check".to_string(), hex::encode(secret)))
+}
+
 pub fn build_singbox_config(
     profile: &VpnProfileSecret,
     rules: &[AppRouteRule],
@@ -212,14 +241,21 @@ pub fn build_singbox_config(
     tun_inbound.insert("tag".to_string(), json!("tun"));
     tun_inbound.insert("interface_name".to_string(), json!("zh-tun"));
     tun_inbound.insert("address".to_string(), tun_addresses);
-    // 1480 fits inside both standard 1500 Ethernet and 1492 PPPoE without
-    // clipping large WebRTC DTLS/SRTP video frames (e.g. Discord screen share).
-    tun_inbound.insert("mtu".to_string(), json!(1480));
+    // MASQUE uses an internal smoltcp IP stack with MTU 1280 and no IPv4 fragmentation;
+    // matching TUN MTU to 1280 prevents silent drops of large UDP packets (QUIC/WebRTC).
+    // Non-MASQUE profiles use 1480 to fit standard 1500 Ethernet and 1492 PPPoE cleanly.
+    let tun_mtu = if profile.kind.eq_ignore_ascii_case("masque")
+        || profile.id.starts_with("warp-masque-")
+    {
+        1280
+    } else {
+        1480
+    };
+    tun_inbound.insert("mtu".to_string(), json!(tun_mtu));
     tun_inbound.insert("auto_route".to_string(), json!(true));
     tun_inbound.insert("strict_route".to_string(), json!(true));
-    // Full-Cone (RFC 4787) UDP NAT so WebRTC ICE/STUN/DTLS and P2P games work
-    // reliably through gVisor/mixed TUN instead of symmetric NAT.
-    tun_inbound.insert("endpoint_independent_nat".to_string(), json!(true));
+    // sing-box 1.14+ defaults udp_mapping/udp_filtering to endpoint_independent;
+    // omit deprecated endpoint_independent_nat (no-op since 1.11).
     tun_inbound.insert("udp_timeout".to_string(), json!("5m"));
     if cfg!(windows) {
         tun_inbound.insert("stack".to_string(), json!("mixed"));
@@ -228,6 +264,9 @@ pub fn build_singbox_config(
         tun_inbound.insert("auto_redirect".to_string(), json!(true));
     }
 
+    super::validate_saved_profile_secret(profile)?;
+
+    let (hub_check_port, hub_check_user, hub_check_pass) = allocate_hub_check_credentials()?;
     cfg.insert(
         "inbounds".to_string(),
         Value::Array(vec![
@@ -235,7 +274,11 @@ pub fn build_singbox_config(
                 "type": "mixed",
                 "tag": "hub-check",
                 "listen": "127.0.0.1",
-                "listen_port": 19876
+                "listen_port": hub_check_port,
+                "users": [{
+                    "username": hub_check_user,
+                    "password": hub_check_pass
+                }]
             }),
             Value::Object(tun_inbound),
         ]),
@@ -247,14 +290,6 @@ pub fn build_singbox_config(
                 ZhubError::Config("wireguard profile is missing endpoint".to_string())
             })?;
             cfg.insert("endpoints".to_string(), json!([ep]));
-        }
-        "openvpn" => {
-            outbounds.push(json!({
-                "type": "direct",
-                "tag": "vpn",
-                "bind_interface": "zh-ovpn",
-                "routing_mark": 51988
-            }));
         }
         _ => {
             let mut out = profile
@@ -286,4 +321,65 @@ pub fn build_singbox_config(
     cfg.insert("route".to_string(), Value::Object(route));
     Ok(Value::Object(cfg))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_profile(id: &str, kind: &str) -> VpnProfileSecret {
+        VpnProfileSecret {
+            id: id.to_string(),
+            name: "Test".to_string(),
+            kind: kind.to_string(),
+            outbound: Some(json!({
+                "type": "socks",
+                "server": "127.0.0.1",
+                "server_port": 1080
+            })),
+            endpoint: None,
+            awg_config: None,
+            source_url: None,
+            source_group: None,
+            awg_junk: None,
+            dns_server: None,
+        }
+    }
+
+    #[test]
+    fn masque_profile_uses_1280_tun_mtu_and_other_profiles_use_1480() {
+        let masque_cfg = build_singbox_config(&make_profile("warp-masque-1", "socks"), &[], None, "vpn")
+            .expect("warp masque config");
+        let masque_mtu = masque_cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ib| ib["type"] == "tun")
+            .unwrap()["mtu"]
+            .as_u64();
+        assert_eq!(masque_mtu, Some(1280));
+
+        let masque_kind_cfg = build_singbox_config(&make_profile("custom-1", "masque"), &[], None, "vpn")
+            .expect("masque kind config");
+        let masque_kind_mtu = masque_kind_cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ib| ib["type"] == "tun")
+            .unwrap()["mtu"]
+            .as_u64();
+        assert_eq!(masque_kind_mtu, Some(1280));
+
+        let vless_cfg = build_singbox_config(&make_profile("p1", "vless"), &[], None, "vpn")
+            .expect("vless config");
+        let vless_mtu = vless_cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ib| ib["type"] == "tun")
+            .unwrap()["mtu"]
+            .as_u64();
+        assert_eq!(vless_mtu, Some(1480));
+    }
+}
+
 

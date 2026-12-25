@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::Zeroize;
 
 pub const ZHUB_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -26,7 +26,6 @@ pub struct Capabilities {
     pub is_admin: bool,
     pub daemon_connected: bool,
     pub singbox_found: bool,
-    pub openvpn_found: bool,
     #[serde(default)]
     pub amneziawg_found: bool,
     #[serde(default)]
@@ -233,29 +232,65 @@ pub struct WarpGeneratorOptions {
     pub custom_i1: Option<String>,
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub(crate) fn zeroize_json_value(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                zeroize_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                zeroize_json_value(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct VpnProfileSecret {
     pub id: String,
     pub name: String,
     pub kind: String,
-    #[zeroize(skip)]
     pub outbound: Option<serde_json::Value>,
-    #[zeroize(skip)]
     pub endpoint: Option<serde_json::Value>,
-    pub ovpn_config: Option<String>,
     #[serde(default)]
     pub awg_config: Option<String>,
     #[serde(default)]
     pub source_url: Option<String>,
     #[serde(default)]
     pub source_group: Option<String>,
-    #[zeroize(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awg_junk: Option<AwgJunkConfig>,
-    #[zeroize(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_server: Option<String>,
+}
+
+impl Zeroize for VpnProfileSecret {
+    fn zeroize(&mut self) {
+        self.id.zeroize();
+        self.name.zeroize();
+        self.kind.zeroize();
+        if let Some(ref mut v) = self.outbound {
+            zeroize_json_value(v);
+        }
+        if let Some(ref mut v) = self.endpoint {
+            zeroize_json_value(v);
+        }
+        self.awg_config.zeroize();
+        self.source_url.zeroize();
+        self.source_group.zeroize();
+        self.dns_server.zeroize();
+    }
+}
+
+impl Drop for VpnProfileSecret {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 impl fmt::Debug for VpnProfileSecret {
@@ -296,22 +331,6 @@ impl VpnProfileSecret {
                 .and_then(|p| p.get("port"))
                 .and_then(|v| v.as_u64())
                 .and_then(|v| u16::try_from(v).ok());
-            (s, p)
-        } else if let Some(ref cfg) = self.ovpn_config {
-            let mut s = String::new();
-            let mut p = None;
-            for line in cfg.lines() {
-                let mut parts = line.split_whitespace();
-                if parts.next() == Some("remote") {
-                    if let Some(host) = parts.next() {
-                        s = host.to_string();
-                    }
-                    if let Some(port_str) = parts.next() {
-                        p = port_str.parse::<u16>().ok();
-                    }
-                    break;
-                }
-            }
             (s, p)
         } else if let Some(ref cfg) = self.awg_config {
             let mut s = String::new();
@@ -361,7 +380,6 @@ impl VpnProfileSecret {
             subscription_id,
             source_host,
             native_only: match self.kind.as_str() {
-                "openvpn" => Some(true),
                 "amneziawg" => Some(
                     crate::vpn::validate_saved_native_profile(self).is_err()
                     || self.awg_config.as_deref()

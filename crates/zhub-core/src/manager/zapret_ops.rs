@@ -84,29 +84,67 @@ impl AppManager {
         zapret_config::validate_config(&req.config)?;
         let _op = self.op_lock.lock().await;
 
-        let game_settings = self.state.read().expect("state lock").game_settings.clone();
-        let rendered = render_strategy_config(&req.config, &self.paths)?;
+        let (zapret_active, engine, active_strategy, game_settings) = {
+            let st = self.state.read().expect("state lock");
+            (
+                st.zapret_active,
+                st.zapret_engine.clone(),
+                st.active_strategy.clone(),
+                st.game_settings.clone(),
+            )
+        };
+        let custom_domains = dedup_strings(req.custom_domains);
         game_fixes::write_user_exclude_domains(&self.paths, &req.exclude_domains)?;
         game_fixes::apply_game_settings_to_disk(
             &self.paths,
             &game_settings,
-            &req.custom_domains,
+            &custom_domains,
             &req.exclude_domains,
         )?;
-        platform::atomic_write_bytes(&self.current_config_path(), rendered.as_bytes(), false)?;
-
-        let should_restart = req.apply_now && self.state.read().expect("state lock").zapret_active;
-        if should_restart {
-            let mut guard = self.winws_guard.lock().await;
-            platform::stop_zapret_process(&mut guard, &self.paths)?;
-            *guard = {
-                let st = self.get_state();
-                platform::start_zapret_scoped(&self.paths, &req.config, self.capture_scope().as_ref(),
-                    Some((&st.active_strategy, &st.game_settings)))?
-            };
+        if engine != "zapret2" {
+            let rendered = render_strategy_config(&req.config, &self.paths)?;
+            platform::atomic_write_bytes(&self.current_config_path(), rendered.as_bytes(), false)?;
         }
 
-        let custom_domains = dedup_strings(req.custom_domains);
+        let should_restart = req.apply_now && zapret_active;
+        if should_restart {
+            self.ensure_no_foreign_zapret().await?;
+            let mut guard = self.winws_guard.lock().await;
+            platform::stop_zapret_process(&mut guard, &self.paths)?;
+            let start_res = if engine == "zapret2" {
+                let raw = std::fs::read_to_string(self.current_zapret2_preset_path())
+                    .map_err(ZhubError::Io)?;
+                platform::start_zapret2_scoped(&self.paths, &raw, &game_settings, self.capture_scope().as_ref())
+            } else {
+                platform::start_zapret_scoped(
+                    &self.paths,
+                    &req.config,
+                    self.capture_scope().as_ref(),
+                    Some((&active_strategy, &game_settings)),
+                )
+            };
+            match start_res {
+                Ok(child) => {
+                    *guard = child;
+                }
+                Err(err) => {
+                    drop(guard);
+                    let vpn_alive = self
+                        .vpn_guard
+                        .lock()
+                        .await
+                        .as_mut()
+                        .is_some_and(|p| !p.exited());
+                    let _ = self.mutate_and_persist(|st| {
+                        st.custom_domains = custom_domains.clone();
+                        clear_zapret_mode_after_failure(st, vpn_alive);
+                        push_history(st, "config", format!("Failed to restart Zapret after save: {err}"), false);
+                    });
+                    return Err(err);
+                }
+            }
+        }
+
         self.mutate_and_persist(|st| {
             st.custom_domains = custom_domains;
             push_history(
@@ -162,6 +200,16 @@ impl AppManager {
             return Err(ZhubError::validation("id", "invalid custom strategy id"));
         }
 
+        {
+            let st = self.state.read().expect("state lock");
+            if st.active_strategy == id && st.zapret_active {
+                return Err(ZhubError::Busy(
+                    "Stop Zapret or switch to another strategy before deleting the active one"
+                        .to_string(),
+                ));
+            }
+        }
+
         let z2_target = self
             .paths
             .custom_strategies_dir
@@ -187,6 +235,15 @@ impl AppManager {
         self.mutate_and_persist(|st| {
             st.strategies = refreshed;
             st.favorite_strategies.retain(|s| s != &id);
+            if st.active_strategy == id {
+                if let Some(best_id) = best_or_default_strategy_for_engine(
+                    &st.strategies,
+                    &st.ratings,
+                    &st.zapret_engine,
+                ) {
+                    st.active_strategy = best_id;
+                }
+            }
             push_history(st, "strategy", format!("Deleted custom strategy: {id}"), true);
         })
     }
@@ -385,13 +442,20 @@ impl AppManager {
             "Zapret"
         };
 
+        let vpn_alive = self
+            .vpn_guard
+            .lock()
+            .await
+            .as_mut()
+            .is_some_and(|p| !p.exited());
+
         match install_res {
             Ok(install) => {
                 let caps = self.detect_capabilities_live();
                 let ver = install.installed_version.clone();
                 self.mutate_and_persist(|st| {
                     st.busy = String::new();
-                    st.zapret_active = false;
+                    clear_zapret_mode_after_failure(st, vpn_alive);
                     st.zapret_install = install;
                     st.capabilities = caps;
                     st.updates.zapret_installed = ver.clone();
@@ -414,6 +478,7 @@ impl AppManager {
             Err(err) => {
                 let _ = self.mutate_and_persist(|st| {
                     st.busy = String::new();
+                    clear_zapret_mode_after_failure(st, vpn_alive);
                     push_history(st, "install", format!("{label} install failed: {err}"), false);
                 });
                 Err(err)
@@ -458,9 +523,79 @@ impl AppManager {
             (st.zapret_active && matches!(st.mode.as_str(), "zapret" | "combined"), st.active_strategy.clone())
         };
         if is_active && !active_strategy.is_empty() {
-            self.apply_strategy_internal(&active_strategy).await?;
+            if let Err(err) = self.apply_strategy_internal(&active_strategy).await {
+                let vpn_alive = self
+                    .vpn_guard
+                    .lock()
+                    .await
+                    .as_mut()
+                    .is_some_and(|p| !p.exited());
+                let _ = self.mutate_and_persist(|st| {
+                    clear_zapret_mode_after_failure(st, vpn_alive);
+                });
+                return Err(err);
+            }
         }
         Ok(())
     }
 
+}
+
+pub(super) fn clear_zapret_mode_after_failure(st: &mut AppState, vpn_alive: bool) {
+    st.zapret_active = false;
+    match st.mode.as_str() {
+        "zapret" => st.mode = "off".to_string(),
+        "combined" => {
+            st.mode = if vpn_alive {
+                "vpn".to_string()
+            } else {
+                "off".to_string()
+            };
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_zapret_mode_degrades_combined_cleanly() {
+        let mut st = AppState {
+            mode: "combined".to_string(),
+            zapret_active: true,
+            ..Default::default()
+        };
+        clear_zapret_mode_after_failure(&mut st, true);
+        assert!(!st.zapret_active);
+        assert_eq!(st.mode, "vpn");
+
+        let mut st_dead = AppState {
+            mode: "combined".to_string(),
+            zapret_active: true,
+            ..Default::default()
+        };
+        clear_zapret_mode_after_failure(&mut st_dead, false);
+        assert!(!st_dead.zapret_active);
+        assert_eq!(st_dead.mode, "off");
+
+        let mut st_zapret = AppState {
+            mode: "zapret".to_string(),
+            zapret_active: true,
+            ..Default::default()
+        };
+        clear_zapret_mode_after_failure(&mut st_zapret, false);
+        assert!(!st_zapret.zapret_active);
+        assert_eq!(st_zapret.mode, "off");
+
+        let mut st_vpn = AppState {
+            mode: "vpn".to_string(),
+            zapret_active: false,
+            ..Default::default()
+        };
+        clear_zapret_mode_after_failure(&mut st_vpn, true);
+        assert!(!st_vpn.zapret_active);
+        assert_eq!(st_vpn.mode, "vpn");
+    }
 }

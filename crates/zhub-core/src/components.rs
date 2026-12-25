@@ -12,7 +12,6 @@ const AWG: &str = if cfg!(windows) {
 } else {
     "https://api.github.com/repos/amnezia-vpn/amneziawg-tools/releases/latest"
 };
-const OVPN: &str = "https://api.github.com/repos/OpenVPN/openvpn/releases/latest";
 const TG_PROXY: &str = "https://api.github.com/repos/Flowseal/tg-ws-proxy/releases/latest";
 
 fn version(s: &str) -> Option<String> {
@@ -114,13 +113,12 @@ pub async fn versions(paths: &AppPaths, online: bool) -> Result<Value, String> {
             json!({"found": true, "current": current, "latest": latest, "update": update})
         }
     };
-    let (a, b, c, d) = tokio::join!(
+    let (a, b, d) = tokio::join!(
         check("singbox", sb, updater::SINGBOX_REPO_API),
         check("amneziawg", platform::find_amneziawg(paths), AWG),
-        check("openvpn", platform::find_openvpn(paths), OVPN),
         check_tg_proxy
     );
-    Ok(json!({"singbox":a,"amneziawg":b,"openvpn":c,"tg_proxy":d}))
+    Ok(json!({"singbox":a,"amneziawg":b,"tg_proxy":d}))
 }
 
 #[cfg(windows)]
@@ -174,50 +172,7 @@ async fn awg_package() -> Result<Vec<u8>, String> {
 }
 
 #[cfg(windows)]
-fn fresh_openvpn_install() -> bool {
-    use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
-    let system = RegKey::predef(HKEY_LOCAL_MACHINE);
-    platform::find_openvpn(&AppPaths::discover()).is_none()
-        && [r"SOFTWARE\OpenVPN", r"SYSTEM\CurrentControlSet\Services\OpenVPNServiceInteractive"]
-            .iter().all(|key| system.open_subkey(key).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
-}
-
-#[cfg(windows)]
-fn openvpn_options(fresh: bool) -> Vec<&'static str> {
-    let mut args = vec![
-        "install", "--id", "OpenVPNTechnologies.OpenVPN", "--exact",
-        "--source", "winget", "--silent", "--disable-interactivity",
-        "--accept-source-agreements", "--accept-package-agreements",
-    ];
-    // Keep vendor defaults for the available network drivers. Don't change
-    // feature selections on upgrades of an existing standalone client.
-    if fresh {
-        args.extend(["--custom", "REMOVE=OpenVPN.GUI.OnLogon,OpenVPN.GUI,OpenVPN.Service,OpenVPN.PLAP.Register"]);
-    }
-    args
-}
-
-#[cfg(windows)]
-async fn stop_new_openvpn_service() -> Result<(), String> {
-    // The core MSI feature also installs the interactive helper. ZHub
-    // runs the CLI elevated and has no use for an always-on broker.
-    let name = "OpenVPNServiceInteractive";
-    for args in [vec!["config", name, "start=", "demand"], vec!["stop", name]] {
-        let status = Command::new(r"C:\Windows\System32\sc.exe")
-            .args(&args).creation_flags(0x08000000).status().await.map_err(|e| e.to_string())?;
-        match status.code() {
-            Some(0) => (),
-            Some(1060) => return Ok(()), // helper not installed
-            Some(1062) if args[0] == "stop" => (), // already stopped
-            _ => return Err(format!("{name} {}: {status}", args[0])),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
 pub async fn install(id: &str) -> Result<(), String> {
-    let fresh = id == "openvpn" && fresh_openvpn_install();
     let status = match id {
         "amneziawg" => {
             let msi = awg_package().await?;
@@ -233,25 +188,10 @@ pub async fn install(id: &str) -> Result<(), String> {
             let _ = tokio::fs::remove_file(path).await;
             result
         }
-        "openvpn" => {
-            let local_winget = std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .map(|p| p.join(r"Microsoft\WindowsApps\winget.exe"))
-                .filter(|p| p.is_file());
-            let exe = local_winget.unwrap_or_else(|| PathBuf::from("winget.exe"));
-            Command::new(exe)
-                .args(openvpn_options(fresh))
-                .creation_flags(0x08000000)
-                .status()
-                .await
-        }
         _ => return Err("Invalid component".into()),
     }
     .map_err(|e| e.to_string())?;
     if status.success() || status.code() == Some(3010) {
-        if fresh {
-            stop_new_openvpn_service().await?;
-        }
         Ok(())
     } else {
         Err(format!("Installer: {status}"))
@@ -303,11 +243,8 @@ pub async fn uninstall_amneziawg() -> Result<(), String> {
 #[cfg(not(windows))]
 fn package_command(manager: &str, id: &str) -> Option<&'static [&'static str]> {
     match (manager, id) {
-        ("pacman", "openvpn") => Some(&["/usr/bin/pacman", "-S", "--needed", "--noconfirm", "openvpn", "openresolv"]),
         ("pacman", "amneziawg") => Some(&["/usr/bin/pacman", "-S", "--needed", "--noconfirm", "amneziawg-tools", "amneziawg-dkms"]),
-        ("apt", "openvpn") => Some(&["/usr/bin/apt-get", "-y", "install", "openvpn"]),
         ("apt", "amneziawg") => Some(&["/usr/bin/apt-get", "-y", "install", "amneziawg-tools", "amneziawg-dkms"]),
-        ("dnf", "openvpn") => Some(&["/usr/bin/dnf", "-y", "install", "openvpn"]),
         _ => None,
     }
 }
@@ -362,22 +299,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn background_packages_are_fixed_and_noninteractive() {
-        for manager in ["apt", "pacman", "dnf"] {
-            let args = package_command(manager, "openvpn").unwrap();
-            assert!(args.contains(&"openvpn"));
+        for manager in ["apt", "pacman"] {
+            let args = package_command(manager, "amneziawg").unwrap();
+            assert!(args.contains(&"amneziawg-dkms"));
             assert!(args.contains(&"-y") || args.contains(&"--noconfirm"));
-            assert!(package_command(manager, "openvpn --extra").is_none());
-        }
-        assert!(package_command("pacman", "amneziawg").unwrap().contains(&"amneziawg-dkms"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn silent_install_preserves_existing_openvpn_features() {
-        for fresh in [true, false] {
-            let args = openvpn_options(fresh);
-            assert!(args.contains(&"--silent") && args.contains(&"--disable-interactivity"));
-            assert_eq!(args.iter().any(|a| a.starts_with("REMOVE=")), fresh);
+            assert!(package_command(manager, "amneziawg --extra").is_none());
         }
     }
     #[test]
@@ -386,7 +312,6 @@ mod tests {
             version("sing-box version 1.14.10").as_deref(),
             Some("1.14.10")
         );
-        assert_eq!(version("OpenVPN 2.7.10 x86_64").as_deref(), Some("2.7.10"));
         assert_eq!(
             version("amneziawg-tools v3.1.20260812").as_deref(),
             Some("3.1.20260812")
@@ -398,7 +323,7 @@ mod tests {
     async fn component_download_check_only() {
         if std::env::var_os("ZHUB_VERIFY_COMPONENT_DOWNLOAD").is_some() {
             let versions = versions(&AppPaths::discover(), true).await.unwrap();
-            for id in ["singbox", "amneziawg", "openvpn"] {
+            for id in ["singbox", "amneziawg"] {
                 assert!(
                     versions[id]["latest"].as_str().is_some(),
                     "{id}: {versions}"

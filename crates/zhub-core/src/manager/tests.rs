@@ -299,7 +299,7 @@
             Some("active")
         );
         let profiles = vec![
-            ("active".to_string(), "openvpn".to_string()),
+            ("active".to_string(), "amneziawg".to_string()),
             ("combined".to_string(), "trojan".to_string()),
             ("last".to_string(), "wireguard".to_string()),
         ];
@@ -1805,19 +1805,9 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         mgr.save_combined_rules(vec![], "direct".into()).await.unwrap();
         mgr.persist_state(&old).unwrap();
         assert_eq!(AppManager::new(paths.clone()).get_state().combined_default_route, "direct");
-        for kind in ["amneziawg", "openvpn"] {
-            let profile = if kind == "amneziawg" {
-                test_awg_native_profile(&id)
-            } else {
-                serde_json::from_value(serde_json::json!({
-                    "id": id, "name":"OpenVPN fixture", "kind":"openvpn",
-                    "ovpn_config":"client\ndev tun\nproto udp\nremote 192.0.2.1 1194\n"
-                })).unwrap()
-            };
-            mgr.secrets.write().unwrap()[0] = profile;
-            assert!(matches!(mgr.prepare_vpn(Some(&id), "vpn").await,
-                Err(ZhubError::Config(msg)) if msg.contains("нативный профиль") || msg.contains("native profile")));
-        }
+        mgr.secrets.write().unwrap()[0] = test_awg_native_profile(&id);
+        assert!(matches!(mgr.prepare_vpn(Some(&id), "vpn").await,
+            Err(ZhubError::Config(msg)) if msg.contains("нативный профиль") || msg.contains("native profile")));
         std::fs::remove_file(&paths.secrets_file).unwrap();
         std::fs::create_dir(&paths.secrets_file).unwrap();
         assert!(mgr.delete_vpn(id.clone()).await.is_err());
@@ -2057,11 +2047,79 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
             r["domain_suffix"][0] == "chat.example.org" && r["server"] == "dns-direct"));
         assert!(cfg["experimental"]["clash_api"]["external_controller"].as_str().is_some());
         assert_eq!(cfg["inbounds"][1]["mtu"], 1480);
-        assert_eq!(cfg["inbounds"][1]["endpoint_independent_nat"], true);
+        assert!(cfg["inbounds"][1].get("endpoint_independent_nat").is_none());
+        assert_eq!(cfg["inbounds"][1]["udp_timeout"], "5m");
+        assert!(cfg["dns"]["rules"].as_array().unwrap().iter().any(|r|
+            r["rule_set"][0] == "apps-default-vpn" && r["server"] == "dns"));
         assert!(!mgr.save_domain_rules(vec![]).await.unwrap().combined_pending);
         assert!(!mgr.save_combined_rules(vec![], "vpn".into()).await.unwrap().combined_pending);
         assert!(!mgr.save_domain_rules(rules).await.unwrap().combined_pending);
         mgr.set_mode("off".into()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tunnel_probe_rejects_502_and_accepts_204() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..5 {
+                let Ok((mut sock, _)) = listener.accept().await else { break; };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("GET /ok") || req.contains("HEAD /ok") {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await;
+                    } else {
+                        let _ = sock.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let bad = format!("http://{addr}/bad");
+        let ok = format!("http://{addr}/ok");
+
+        // All 502 responses must fail.
+        assert!(probe_tunnel_endpoints(&client, &[bad.as_str(), bad.as_str(), bad.as_str()]).await.is_err());
+        // Fast 502 + slower 204 must succeed.
+        assert!(probe_tunnel_endpoints(&client, &[bad.as_str(), ok.as_str()]).await.is_ok());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn save_domain_rules_surfaces_error_when_apply_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+        let res = mgr.import_vpn_profiles(
+            "vless://11111111-2222-3333-4444-555555555555@192.0.2.1:443?security=tls&sni=example.com#Lab".into(), None,
+        ).unwrap();
+        let id = res.state.profiles[0].id.clone();
+        mgr.connect_vpn(id).await.unwrap();
+
+        // Break sing-box.json write path so both apply and rollback fail.
+        let sb_file = paths.config_dir.join("sing-box.json");
+        std::fs::remove_file(&sb_file).unwrap();
+        std::fs::create_dir(&sb_file).unwrap();
+
+        let err = mgr.save_domain_rules(vec![DomainRouteRule {
+            domain_suffix: "example.org".into(),
+            route: "vpn".into(),
+            source: "manual".into(),
+        }]).await;
+        assert!(err.is_err(), "failed domain apply must not return Ok");
+        assert_eq!(mgr.get_state().mode, "off");
+        std::fs::remove_dir(&sb_file).unwrap();
     }
 
     #[tokio::test]
@@ -2220,13 +2278,16 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         let manager = AppManager::new(paths.clone());
         let previous = manager.import_vpn_profiles(STORE_TEST_PROFILE.into(), None)
             .unwrap().state.profiles[0].id.clone();
+        let private = base64::engine::general_purpose::STANDARD.encode([1u8; 32]);
+        let public = base64::engine::general_purpose::STANDARD.encode([2u8; 32]);
+        let awg_cfg = format!("[Interface]\nPrivateKey = {private}\nAddress = 192.0.2.3/32\nListenPort = 51820\nJc = 4\n[Peer]\nPublicKey = {public}\nEndpoint = 192.0.2.1:4123\nAllowedIPs = 0.0.0.0/0\n");
         let candidate = manager.import_vpn_profiles(
-            "client\nremote 192.0.2.1 1194\n".into(), Some("Local OpenVPN fixture".into()),
-        ).unwrap().state.profiles.into_iter().find(|p| p.kind == "openvpn").unwrap().id;
+            awg_cfg, Some("Local AWG fixture".into()),
+        ).unwrap().state.profiles.into_iter().find(|p| p.kind == "amneziawg").unwrap().id;
         manager.connect_vpn(previous.clone()).await.unwrap();
         let old_runtime = manager.running_vpn.read().unwrap().clone().unwrap();
         let old_bytes = std::fs::read(&old_runtime.path).unwrap();
-        let candidate_path = paths.config_dir.join("openvpn.ovpn");
+        let candidate_path = paths.config_dir.join("zhub-awg.conf");
         // Both profiles prepare normally; only the launch-time atomic writes fail.
         let plan = manager.prepare_vpn(Some(&candidate), "vpn").await.unwrap();
         assert_eq!(plan.path, candidate_path);
@@ -2396,7 +2457,6 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
                     "uuid": "11111111-1111-1111-1111-111111111111"
                 })),
                 endpoint: None,
-                ovpn_config: None,
                 awg_config: None,
                 source_url: url,
                 source_group: grp.map(|s| s.to_string()),
@@ -2568,7 +2628,6 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
             kind: "amneziawg".to_string(),
             outbound: None,
             endpoint: None,
-            ovpn_config: None,
             awg_config: Some("   ".to_string()),
             source_url: None,
             source_group: None,
@@ -2699,7 +2758,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         let paths = test_paths(dir.path());
         let manager = AppManager::new(paths.clone());
         let profile = |id: &str, group: &str| serde_json::json!({
-            "id":id, "name":id, "kind":"openvpn", "ovpn_config":"client\nremote example.test 443",
+            "id":id, "name":id, "kind":"socks", "outbound":{"type":"socks","server":"example.test","server_port":443},
             "source_group":group
         });
         manager.restore_backup_payload(serde_json::json!({"schema":1,"profiles":[
@@ -2816,7 +2875,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         let dir = tempfile::tempdir().unwrap();
         let paths = test_paths(&dir.path().join("Профили 日本 #3"));
         let manager = AppManager::new(paths.clone());
-        let p = |id: &str, group: &str| serde_json::json!({"id":id,"name":id,"kind":"openvpn","ovpn_config":"client","source_group":group});
+        let p = |id: &str, group: &str| serde_json::json!({"id":id,"name":id,"kind":"socks","outbound":{"type":"socks","server":"192.0.2.1","server_port":1080},"source_group":group});
         manager.restore_backup_payload(serde_json::json!({"schema":1,"profiles":[p("chosen","Targets"),p("extra","Targets"),p("keep","Keep")],"startup_vpn_profile":"chosen","notifications":false})).unwrap();
         let state_bytes = std::fs::read(&paths.state_file).unwrap();
         let store_bytes = std::fs::read(&paths.secrets_file).unwrap();
@@ -3183,7 +3242,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
             assert!(matches!(manager.export_encrypted_backup(pass.into()), Err(ZhubError::Busy(_))),
                 "an in-flight profile edit must not produce an archive");
         }
-        let profile = serde_json::json!({"id":"B","name":"Local B","kind":"openvpn","ovpn_config":"client"});
+        let profile = serde_json::json!({"id":"B","name":"Local B","kind":"socks","outbound":{"type":"socks","server":"192.0.2.1","server_port":1080}});
         manager.restore_backup_payload(serde_json::json!({
             "schema":1,"profiles":[profile],"startup_vpn_profile":"B","tele2drive_bridge":false
         })).unwrap();
@@ -3465,14 +3524,14 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         let before_state = std::fs::read(&paths.state_file).unwrap();
         let before_store = std::fs::read(&paths.secrets_file).unwrap();
         let before = manager.get_state();
-        let good = serde_json::json!({"id":"B", "name":"New profile", "kind":"openvpn", "ovpn_config":"client\nremote example.test 443"});
+        let good = serde_json::json!({"id":"B", "name":"New profile", "kind":"socks", "outbound":{"type":"socks","server":"example.test","server_port":443}});
         for (case, field) in [
             ("null field", serde_json::Value::Null),
             ("not an array", serde_json::json!({})),
             ("incomplete entry after valid", serde_json::json!([good, {"name":"incomplete"}])),
             ("null entry", serde_json::json!([null])),
             ("duplicate IDs", serde_json::json!([good, good])),
-            ("empty id", serde_json::json!([{"id":" ", "name":"B", "kind":"openvpn", "ovpn_config":"client"}])),
+            ("empty id", serde_json::json!([{"id":" ", "name":"B", "kind":"socks", "outbound":{"type":"socks","server":"192.0.2.1","server_port":1080}}])),
             ("invalid endpoint shape", serde_json::json!([{"id":"B", "name":"B", "kind":"wireguard", "endpoint":42}])),
             ("no usable payload", serde_json::json!([{"id":"B", "name":"B", "kind":"wireguard", "endpoint":null}])),
         ] {
@@ -3504,13 +3563,13 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         assert_eq!(settings_only.profiles.len(), 1);
         assert_eq!(settings_only.startup_vpn_profile, prior_id);
         assert_eq!(std::fs::read(&paths.secrets_file).unwrap(), before);
-        let legacy = serde_json::json!({"id":"legacy-B", "name":"Legacy", "kind":"openvpn", "config":"client\nremote example.test 443"});
-        let restored = manager.restore_backup_payload(serde_json::json!({"schema":1,"profiles":[legacy]})).unwrap();
-        assert_eq!(restored.profiles[0].id, "legacy-B");
+        let replacement = serde_json::json!({"id":"next-B", "name":"Next", "kind":"socks", "outbound":{"type":"socks","server":"example.test","server_port":443}});
+        let restored = manager.restore_backup_payload(serde_json::json!({"schema":1,"profiles":[replacement]})).unwrap();
+        assert_eq!(restored.profiles[0].id, "next-B");
         assert!(restored.startup_vpn_profile.is_empty());
-        manager.update_settings(SettingsPatch { startup_vpn_profile: Some("legacy-B".into()), ..Default::default() }).unwrap();
-        let same = manager.restore_backup_payload(serde_json::json!({"schema":1,"profiles":[legacy]})).unwrap();
-        assert_eq!(same.startup_vpn_profile, "legacy-B");
+        manager.update_settings(SettingsPatch { startup_vpn_profile: Some("next-B".into()), ..Default::default() }).unwrap();
+        let same = manager.restore_backup_payload(serde_json::json!({"schema":1,"profiles":[replacement]})).unwrap();
+        assert_eq!(same.startup_vpn_profile, "next-B");
         let empty = manager.restore_backup_payload(serde_json::json!({"schema":1,"profiles":[]})).unwrap();
         assert!(empty.profiles.is_empty());
         assert!(empty.startup_vpn_profile.is_empty());
@@ -3524,24 +3583,17 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         let bad_awg = serde_json::json!({"id":"invalid-awg", "name":"AWG", "kind":"amneziawg",
             "awg_config":"[Interface]\nAddress = 192.0.2.3/32\n# private-fixture-marker\n"});
-        let bad_ovpn = serde_json::json!({"id":"invalid-ovpn", "name":"OVPN", "kind":"openvpn",
-            "ovpn_config":"client\nremote 192.0.2.1 1194\n<private-fixture-marker>\n"});
-        let profiles: Vec<VpnProfileSecret> = serde_json::from_value(serde_json::json!([bad_awg, bad_ovpn])).unwrap();
+        let profiles: Vec<VpnProfileSecret> = serde_json::from_value(serde_json::json!([bad_awg])).unwrap();
         write_secrets_file(&paths, &profiles).unwrap();
         let saved = std::fs::read(&paths.secrets_file).unwrap();
         let mgr = AppManager::new(paths.clone());
-        for (id, kind) in [("invalid-awg", "AmneziaWG"), ("invalid-ovpn", "OpenVPN")] {
-            // Neither fixture can reach a backend in combined mode, even on the
-            // old path. Require validation to precede the mode error as well.
-            let error = match mgr.prepare_vpn(Some(id), "combined").await {
-                Err(e) => e.to_string(),
-                Ok(_) => panic!("invalid native profile reached runtime preparation"),
-            };
-            assert!(error.contains("Saved") && error.contains(kind) && error.contains("invalid"));
-            assert!(!error.contains("private-fixture-marker"));
-        }
+        let error = match mgr.prepare_vpn(Some("invalid-awg"), "combined").await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("invalid native profile reached runtime preparation"),
+        };
+        assert!(error.contains("Saved") && error.contains("AmneziaWG") && error.contains("invalid"));
+        assert!(!error.contains("private-fixture-marker"));
         assert!(!paths.config_dir.join("zhub-awg.conf").exists());
-        assert!(!paths.config_dir.join("openvpn.ovpn").exists());
         assert_eq!(std::fs::read(&paths.secrets_file).unwrap(), saved);
         // An invalid replacement must fail before stopping the previous session.
         mgr.mutate_and_persist(|s| {
@@ -3554,37 +3606,19 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         assert!(!paths.config_dir.join("zhub-awg.conf").exists());
     }
 
-    #[tokio::test]
-    async fn saved_native_openvpn_keeps_original_valid_legacy_bytes_after_restart() {
-        for prefix in ["", "\u{feff}"] {
-            let dir = tempfile::tempdir().unwrap();
-            let paths = test_paths(dir.path());
-            std::fs::create_dir_all(&paths.config_dir).unwrap();
-            let original = format!("{prefix}# legacy note\r\nclient\r\nremote 192.0.2.1 1194\r\n");
-            let legacy = serde_json::json!({"profiles":[{"id":"legacy-native", "name":"Legacy", "kind":"openvpn","config":original}]});
-            std::fs::write(&paths.state_file, serde_json::to_vec(&legacy).unwrap()).unwrap();
-            drop(AppManager::new(paths.clone()));
-            let manager = AppManager::new(paths.clone());
-            let plan = manager.prepare_vpn(Some("legacy-native"), "vpn").await.expect("prepare only");
-            assert_eq!(plan.kind, "openvpn");
-            assert!(plan.bytes.as_slice() == original.as_bytes());
-            assert!(!paths.config_dir.join("openvpn.ovpn").exists());
-        }
-    }
-
     #[test]
     fn state_load_detects_conflicting_store_without_partial_writes() {
         for conflict in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let paths = test_paths(dir.path());
             std::fs::create_dir_all(&paths.config_dir).unwrap();
-            let mut stored = serde_json::json!({"id":"stable-id", "name":"Stable", "kind":"openvpn", "ovpn_config":"client\nremote 192.0.2.1 443"});
+            let mut stored = serde_json::json!({"id":"stable-id", "name":"Stable", "kind":"socks", "outbound":{"type":"socks","server":"192.0.2.1","server_port":443}});
             let native = serde_json::to_vec(&serde_json::json!([stored])).unwrap();
             std::fs::write(&paths.secrets_file, &native).unwrap();
             if conflict {
-                stored["ovpn_config"] = serde_json::json!("client\nremote 192.0.2.9 443\n# private-fixture-marker");
+                stored["outbound"] = serde_json::json!({"type":"socks","server":"192.0.2.9","server_port":443,"tag":"private-fixture-marker"});
             }
-            let additional = serde_json::json!({"id":"extra", "name":"Other", "kind":"openvpn", "config":"client\nremote 192.0.2.2 443"});
+            let additional = serde_json::json!({"id":"extra", "name":"Other", "kind":"socks", "outbound":{"type":"socks","server":"192.0.2.2","server_port":443}});
             let state = serde_json::to_vec(&serde_json::json!({"profiles":[additional, stored]})).unwrap();
             std::fs::write(&paths.state_file, &state).unwrap();
             let mgr = AppManager::new(paths.clone());
@@ -3605,7 +3639,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
 
     #[test]
     fn state_load_never_replaces_partially_migrated_legacy_profiles() {
-        let legacy = serde_json::json!({"id":"legacy-B", "name":"Legacy", "kind":"openvpn", "config":"client\nremote example.test 443"});
+        let legacy = serde_json::json!({"id":"legacy-B", "name":"Legacy", "kind":"socks", "outbound":{"type":"socks","server":"example.test","server_port":443}});
         for raw in [
             serde_json::json!([legacy, null]),
             serde_json::json!([legacy, legacy]),
@@ -3627,19 +3661,19 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
     }
 
     #[test]
-    fn state_load_accepts_native_and_legacy_openvpn_payloads_in_one_file() {
+    fn state_load_skips_removed_legacy_openvpn_profiles_without_failing() {
         let dir = tempfile::tempdir().unwrap();
         let paths = test_paths(dir.path());
         std::fs::create_dir_all(&paths.config_dir).unwrap();
-        let native = serde_json::json!({"id":"native", "name":"Current", "kind":"openvpn","ovpn_config":"client\nremote 192.0.2.1 443"});
-        let legacy = serde_json::json!({"id":"legacy", "name":"Legacy", "kind":"openvpn","config":"client\nremote 192.0.2.2 443"});
-        let raw = serde_json::to_vec(&serde_json::json!({"profiles":[native, legacy]})).unwrap();
+        let kept = serde_json::json!({"id":"kept", "name":"Current", "kind":"socks", "outbound":{"type":"socks","server":"192.0.2.1","server_port":1080}});
+        let legacy = serde_json::json!({"id":"legacy", "name":"Legacy", "kind":"openvpn", "ovpn_config":"client\nremote 192.0.2.2 443"});
+        let raw = serde_json::to_vec(&serde_json::json!({"profiles":[kept, legacy]})).unwrap();
         std::fs::write(&paths.state_file, raw).unwrap();
-        AppManager::new(paths.clone()).require_profile_store_ready().unwrap();
+        let mgr = AppManager::new(paths.clone());
+        mgr.require_profile_store_ready().unwrap();
         let migrated = load_secrets_file(&paths).unwrap().unwrap();
-        assert_eq!(migrated.len(), 2);
-        assert!(migrated[0].ovpn_config.as_deref().unwrap().contains("192.0.2.1"));
-        assert!(migrated[1].ovpn_config.as_deref().unwrap().contains("192.0.2.2"));
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].id, "kept");
     }
 
     #[test]
@@ -3704,8 +3738,8 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
 
     #[test]
     fn profile_store_rejects_duplicate_ids_and_invalid_connection_shapes_on_startup() {
-        let good = serde_json::json!({"id":"same-id", "name":"existing", "kind":"openvpn", "ovpn_config":"client"});
-        let second = serde_json::json!({"id":"same-id", "name":"private-marker", "kind":"openvpn", "ovpn_config":"client"});
+        let good = serde_json::json!({"id":"same-id", "name":"existing", "kind":"socks", "outbound":{"type":"socks","server":"192.0.2.1","server_port":1080}});
+        let second = serde_json::json!({"id":"same-id", "name":"private-marker", "kind":"socks", "outbound":{"type":"socks","server":"192.0.2.1","server_port":1080}});
         let malformed = serde_json::json!({"id":"B", "name":"private-marker", "kind":"wireguard", "endpoint":42});
         for entries in [serde_json::json!([good, second]), serde_json::json!([good, malformed])] {
             let dir = tempfile::tempdir().unwrap();
@@ -3726,20 +3760,20 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
     }
 
     #[test]
-    fn profile_store_accepts_unique_modern_and_legacy_records_without_rewriting() {
+    fn profile_store_skips_legacy_openvpn_records_without_rewriting() {
         let dir = tempfile::tempdir().unwrap();
         let paths = test_paths(dir.path());
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         let data = br#"[
-            {"id":"A","name":"modern","kind":"openvpn","ovpn_config":"client"},
+            {"id":"A","name":"modern","kind":"socks","outbound":{"type":"socks","server":"192.0.2.1","server_port":1080}},
             {"id":"B","name":"legacy","kind":"openvpn","config":"client"}
         ]"#;
         std::fs::write(&paths.secrets_file, data).unwrap();
         let manager = AppManager::new(paths.clone());
         assert!(manager.require_profile_store_ready().is_ok());
         let profiles = manager.secrets.read().unwrap();
-        assert_eq!(profiles.len(), 2);
-        assert!(profiles.iter().all(|p| p.ovpn_config.as_deref() == Some("client")));
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, "A");
         assert_eq!(std::fs::read(&paths.secrets_file).unwrap(), data);
     }
 
@@ -4066,4 +4100,176 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         );
         assert!(after_sni.game_settings.twitch_sni_active_ip.is_none());
         assert!(after_sni.game_settings.twitch_sni_last_ms.is_none());
+    }
+
+    #[test]
+    fn backup_restore_rejects_while_zapret_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        let blob = mgr.export_encrypted_backup("correct-horse-battery-staple".to_string()).unwrap();
+
+        {
+            let mut st = mgr.state.write().unwrap();
+            st.mode = "zapret".to_string();
+            st.zapret_active = true;
+            st.active_profile = None;
+        }
+
+        let err = mgr
+            .import_encrypted_backup(blob, "correct-horse-battery-staple".to_string())
+            .unwrap_err();
+        assert!(matches!(err, ZhubError::Busy(_)), "expected Busy, got {err:?}");
+    }
+
+    #[test]
+    fn backup_roundtrip_syncs_custom_excludes_and_zapret2_hostlists() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let paths_a = test_paths(dir_a.path());
+        let mgr_a = AppManager::new(paths_a.clone());
+        {
+            let mut st = mgr_a.state.write().unwrap();
+            st.custom_domains = vec!["my-custom.example".to_string()];
+        }
+        game_fixes::write_user_exclude_domains(&paths_a, &["skip-me.example".to_string()]).unwrap();
+        let blob_with_excludes = mgr_a.export_encrypted_backup("correct-horse-battery-staple".to_string()).unwrap();
+
+        // Restore onto a second installation with different local excludes and an enabled game fix.
+        let dir_b = tempfile::tempdir().unwrap();
+        let paths_b = test_paths(dir_b.path());
+        let mgr_b = AppManager::new(paths_b.clone());
+        game_fixes::write_user_exclude_domains(&paths_b, &["other-pc.example".to_string()]).unwrap();
+        let fix = game_fixes::builtin_game_fixes()
+            .into_iter()
+            .find(|f| !f.domains.is_empty())
+            .expect("at least one builtin game fix with domains");
+        let fix_domain = fix.domains[0].to_ascii_lowercase();
+        {
+            let mut st = mgr_b.state.write().unwrap();
+            st.game_settings.enabled_fixes = vec![fix.id.clone()];
+        }
+
+        mgr_b
+            .import_encrypted_backup(blob_with_excludes, "correct-horse-battery-staple".to_string())
+            .expect("restore backup with excludes");
+
+        assert_eq!(
+            game_fixes::read_user_exclude_domains(&paths_b),
+            vec!["skip-me.example".to_string()]
+        );
+        let z1_user = platform::read_hostlist_file(&paths_b.lists_dir.join("zapret-hosts-user.txt"));
+        let z2_user = platform::read_hostlist_file(&paths_b.lists_dir.join("list-general-user.txt"));
+        let z2_excl = platform::read_hostlist_file(&paths_b.lists_dir.join("list-exclude-user.txt"));
+        assert!(z1_user.contains(&"my-custom.example".to_string()));
+        assert!(z2_user.contains(&"my-custom.example".to_string()));
+        assert!(z2_user.contains(&fix_domain));
+        assert!(z2_excl.contains(&"skip-me.example".to_string()));
+        assert!(!z2_excl.contains(&"other-pc.example".to_string()));
+
+        // Legacy archive without custom_exclude_domains preserves local excludes.
+        let legacy_payload = serde_json::json!({
+            "schema": 1,
+            "custom_domains": ["legacy.example"]
+        });
+        let legacy_blob = base64::engine::general_purpose::STANDARD
+            .encode(vpn::encrypt_backup(&legacy_payload, "correct-horse-battery-staple").unwrap());
+        mgr_b
+            .import_encrypted_backup(legacy_blob, "correct-horse-battery-staple".to_string())
+            .expect("restore legacy backup");
+        assert_eq!(
+            game_fixes::read_user_exclude_domains(&paths_b),
+            vec!["skip-me.example".to_string()]
+        );
+
+        // Explicit empty custom_exclude_domains clears local excludes.
+        let empty_excl_payload = serde_json::json!({
+            "schema": 1,
+            "custom_domains": ["clean.example"],
+            "custom_exclude_domains": []
+        });
+        let empty_excl_blob = base64::engine::general_purpose::STANDARD
+            .encode(vpn::encrypt_backup(&empty_excl_payload, "correct-horse-battery-staple").unwrap());
+        mgr_b
+            .import_encrypted_backup(empty_excl_blob, "correct-horse-battery-staple".to_string())
+            .expect("restore backup with empty excludes");
+        assert!(game_fixes::read_user_exclude_domains(&paths_b).is_empty());
+    }
+
+    #[tokio::test]
+    async fn subscription_refresh_cannot_resurrect_deleted_or_reimported_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+
+        let sub_url = "https://example.com/sub/alpha";
+        let sub_id = subscription_id_for_url(sub_url);
+        let make_secret = |id: &str, name: &str| VpnProfileSecret {
+            id: id.to_string(),
+            name: name.to_string(),
+            kind: "vless".to_string(),
+            outbound: Some(serde_json::json!({
+                "type": "vless",
+                "server": "203.0.113.10",
+                "server_port": 443,
+                "uuid": "11111111-1111-1111-1111-111111111111"
+            })),
+            endpoint: None,
+            awg_config: None,
+            source_url: Some(sub_url.to_string()),
+            source_group: Some("Alpha".to_string()),
+            awg_junk: None,
+            dns_server: None,
+        };
+        let meta = SubscriptionMeta {
+            subscription_id: sub_id.clone(),
+            ..Default::default()
+        };
+
+        // Initial import
+        mgr.merge_vpn_profiles_with_meta(
+            vec![make_secret("node-1", "Node 1")],
+            vec![],
+            vec![meta.clone()],
+        )
+        .expect("initial import");
+        let gen_before_delete = mgr.subscription_generation(&sub_id);
+
+        // User deletes the group while a refresh is in flight
+        mgr.delete_vpn_group(format!("sub:{sub_id}"))
+            .await
+            .expect("delete group");
+        assert!(mgr.get_state().profiles.is_empty());
+        assert!(!mgr.get_state().subscriptions.contains_key(&sub_id));
+
+        // Stale refresh response arrives -> must be rejected without resurrecting the group
+        let err = mgr
+            .merge_vpn_profiles_with_meta_inner(
+                vec![make_secret("node-2", "Node 2")],
+                vec![],
+                vec![meta.clone()],
+                Some((sub_id.clone(), gen_before_delete)),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ZhubError::NotFound(_)), "expected NotFound, got {err:?}");
+        assert!(mgr.get_state().profiles.is_empty());
+        assert!(!mgr.get_state().subscriptions.contains_key(&sub_id));
+        assert!(mgr.secrets.read().unwrap().is_empty());
+
+        // User re-imports the same URL; stale refresh from before re-import must still be rejected
+        mgr.merge_vpn_profiles_with_meta(
+            vec![make_secret("node-new", "Node New")],
+            vec![],
+            vec![meta.clone()],
+        )
+        .expect("re-import");
+        let err2 = mgr
+            .merge_vpn_profiles_with_meta_inner(
+                vec![make_secret("node-stale", "Node Stale")],
+                vec![],
+                vec![meta],
+                Some((sub_id.clone(), gen_before_delete)),
+            )
+            .unwrap_err();
+        assert!(matches!(err2, ZhubError::NotFound(_)), "expected NotFound, got {err2:?}");
+        assert_eq!(mgr.get_state().profiles.len(), 1);
+        assert_eq!(mgr.get_state().profiles[0].name, "Node New");
     }

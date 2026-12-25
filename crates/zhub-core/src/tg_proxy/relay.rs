@@ -105,7 +105,6 @@ pub(super) async fn cf_connect_ws(
         first_available(vec![
             dial(true, true, Duration::ZERO),
             dial(true, false, Duration::from_millis(250)),
-            dial(false, false, Duration::from_millis(650)),
         ])
         .await
     }

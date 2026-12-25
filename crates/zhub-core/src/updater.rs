@@ -303,10 +303,30 @@ fn validate_zapret2_download_url(raw_url: &str) -> ZhubResult<Url> {
 
 pub(super) fn build_api_client() -> ZhubResult<reqwest::Client> {
     crate::init_crypto_provider();
+    let redirect_policy = Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects");
+        }
+        let url = attempt.url();
+        let host = url.host_str().unwrap_or("");
+        if url.scheme() != "https"
+            || !matches!(
+                host,
+                "api.github.com"
+                    | "github.com"
+                    | "objects.githubusercontent.com"
+                    | "release-assets.githubusercontent.com"
+                    | "codeload.github.com"
+            )
+        {
+            return attempt.error("Redirect target is not an allowed HTTPS GitHub host");
+        }
+        attempt.follow()
+    });
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(API_TIMEOUT_SECS))
-        .redirect(Policy::limited(5))
+        .redirect(redirect_policy)
         .build()
         .map_err(|e| ZhubError::Network(format!("Failed to initialize HTTP client: {e}")))
 }

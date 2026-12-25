@@ -1767,7 +1767,10 @@ pub fn parse_custom_endpoint_address(
     }
 
     let mut from_connect_cmd = false;
-    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("connect") {
+    if s.as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"connect"))
+    {
         let rest = &s[7..];
         if rest.starts_with(char::is_whitespace) {
             s = rest.trim_start();
@@ -2296,7 +2299,9 @@ pub async fn probe_custom_endpoint(
         None => (None, None, String::new()),
     };
 
-    let ok = if is_https_port || is_plain_http_port {
+    let ok = if is_https_port {
+        tcp_ok && failure_stage.is_empty() && (http_status.is_some() || tls_ok == Some(true))
+    } else if is_plain_http_port {
         tcp_ok && http_status.is_some() && failure_stage.is_empty()
     } else if udp_ok.is_some() {
         tcp_ok || udp_ok == Some(true)
@@ -2931,5 +2936,11 @@ mod tests {
         assert!(res.tcp_ok);
         assert_eq!(res.http_status, Some(200));
         assert_eq!(res.resolved_ips, vec!["127.0.0.1".to_string()]);
+    }
+
+    #[test]
+    fn parse_custom_endpoint_handles_cyrillic_without_panicking() {
+        let _ = parse_custom_endpoint_address("пример.рф", None);
+        let _ = parse_custom_endpoint_address("сервер:443", None);
     }
 }

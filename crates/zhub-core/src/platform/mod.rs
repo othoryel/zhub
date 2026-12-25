@@ -140,7 +140,7 @@ impl AppPaths {
             let data = if custom || cfg!(test) || !data.is_absolute() {
                 data
             } else {
-                adopt_directory(&data, data.with_file_name("Programs").join("ZHub/data"))
+                adopt_directory(&data, data.with_file_name("Programs").join("ZHub").join("data"))
             };
             let cfg = if custom || cfg!(test) || !data.is_absolute() || data == cfg {
                 cfg
@@ -605,7 +605,7 @@ pub(crate) fn ensure_no_foreign_zapret(exclude_pid: Option<u32>) -> ZhubResult<(
     if processes.is_empty() {
         Ok(())
     } else {
-        Err(ZhubError::Platform(zapret_conflict_message(&processes)))
+        Err(ZhubError::ZapretConflict(zapret_conflict_message(&processes)))
     }
 }
 
@@ -786,6 +786,10 @@ impl VpnProcessGuard {
         if let Some(tunnel) = self.awg_tunnel.as_deref() {
             return awg_service_status::query(tunnel).verified_exit();
         }
+        #[cfg(not(windows))]
+        if self.awg_tunnel.is_some() {
+            return !Path::new("/sys/class/net/zhub-awg").exists();
+        }
         self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))))
     }
 }
@@ -923,7 +927,7 @@ fn atomic_write_bytes_inner(
 
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8], secret: bool) -> ZhubResult<()> {
     let mode = if secret { 0o600 } else { 0o644 };
-    atomic_write_bytes_inner(path, bytes, mode, false)
+    atomic_write_bytes_inner(path, bytes, mode, secret)
 }
 
 pub fn atomic_write_executable_bytes(path: &Path, bytes: &[u8]) -> ZhubResult<()> {

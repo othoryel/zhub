@@ -404,41 +404,101 @@ fn write_hosts_bytes_checked(next: &[u8], current: &[u8]) -> ZhubResult<bool> {
         return Ok(false);
     }
     let path = system_hosts_path();
-    if let Some(parent) = path.parent() {
-        let orig_perms = fs::metadata(&path).ok().map(|m| m.permissions());
-        let tmp_name = format!(
-            ".hosts.zhub.{}.{}.tmp",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
-        let tmp_path = parent.join(tmp_name);
-        if fs::write(&tmp_path, next).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = orig_perms
-                    .as_ref()
-                    .map(|p| p.mode() | 0o644)
-                    .unwrap_or(0o644);
-                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode));
-            }
-            #[cfg(not(unix))]
-            if let Some(perms) = orig_perms {
-                let _ = fs::set_permissions(&tmp_path, perms);
-            }
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err(ZhubError::Security(format!(
+                "Refusing to overwrite symlinked hosts file: {}",
+                path.display()
+            )));
+        }
+    }
+    let parent = path.parent().ok_or_else(|| {
+        ZhubError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "hosts path has no parent directory",
+        ))
+    })?;
+    let orig_perms = fs::metadata(&path).ok().map(|m| m.permissions());
+    let mut nonce = [0u8; 8];
+    use rand::RngCore;
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let tmp_path = parent.join(format!(".hosts.zhub.{}.tmp", hex::encode(nonce)));
+
+    let write_res = (|| -> ZhubResult<()> {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mode = orig_perms.as_ref().map(|p| p.mode() & 0o777).unwrap_or(0o644);
+            opts.mode(mode);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|err| map_hosts_io_err(&path, err))?;
+        file.write_all(next).map_err(|err| map_hosts_io_err(&path, err))?;
+        file.sync_all().map_err(|err| map_hosts_io_err(&path, err))?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = orig_perms.as_ref().map(|p| p.mode() & 0o777).unwrap_or(0o644);
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode));
+        }
+        #[cfg(not(unix))]
+        if let Some(perms) = orig_perms {
+            let _ = fs::set_permissions(&tmp_path, perms);
+        }
+        let mut last_err = None;
+        for attempt in 0..5 {
             match fs::rename(&tmp_path, &path) {
-                Ok(()) => return Ok(true),
-                Err(_) => {
-                    let _ = fs::remove_file(&tmp_path);
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
                 }
             }
         }
+        let rename_err = last_err.unwrap_or_else(|| std::io::Error::other("rename failed"));
+        // On Windows, AV or Dnscache can hold a handle on hosts preventing atomic rename
+        // (ERROR_ACCESS_DENIED=5 / ERROR_SHARING_VIOLATION=32). Fall back to an in-place
+        // write only after re-verifying that the target is not a symlink or reparse point.
+        #[cfg(windows)]
+        if rename_err.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(rename_err.raw_os_error(), Some(5 | 32))
+        {
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(ZhubError::Security(format!(
+                        "Refusing to overwrite symlinked or reparse-point hosts file: {}",
+                        path.display()
+                    )));
+                }
+            }
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path)
+                .map_err(|err| map_hosts_io_err(&path, err))?;
+            file.write_all(next).map_err(|err| map_hosts_io_err(&path, err))?;
+            file.sync_all().map_err(|err| map_hosts_io_err(&path, err))?;
+            let _ = fs::remove_file(&tmp_path);
+            return Ok(());
+        }
+        Err(map_hosts_io_err(&path, rename_err))
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
-    fs::write(&path, next).map_err(|err| map_hosts_io_err(&path, err))?;
-    Ok(true)
+    write_res.map(|()| true)
 }
 
 pub fn write_hosts_for_domains(ip: IpAddr, domains: &[&str]) -> ZhubResult<()> {

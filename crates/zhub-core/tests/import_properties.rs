@@ -229,30 +229,3 @@ fn malformed_small_documents_and_fixed_size_boundaries() {
     }
     println!("3 in-memory count boundaries: 999 / 1000 / 1001");
 }
-
-#[test]
-fn openvpn_bom_comments_line_endings_and_private_errors() {
-    exercise(128, 5, |i, rng| {
-        let host = rng.pick(&["192.0.2.10", "server.example.test", "2001:db8::1"]);
-        let port = rng.pick(&[22u16, 443, 1194, 65535]);
-        let name = rng.pick(&["\u{041e}\u{0412}\u{041f}\u{041d}", "\u{6c34}", "fixture"]);
-        let bom = if i % 2 == 0 { "\u{feff}" } else { "" };
-        let remote = format!("remote {host} {port}");
-        let mut doc = format!("{bom}client\n# {name}\n{remote}\ndev tun\nproto udp\n");
-        if i % 3 == 0 {
-            doc = doc.replace("\n", "\r\n");
-        }
-        if i % 4 == 0 {
-            // No executable directives or real credentials: an unknown option is sufficient.
-            doc.push_str(&format!("{MARK} ignored\n"));
-            reject(&doc);
-        } else {
-            let p = accept(&doc, name);
-            assert_eq!(p.kind, "openvpn");
-            let body = p.ovpn_config.as_deref().unwrap();
-            assert!(body.lines().any(|line| line == remote));
-            let again = accept(body, name);
-            assert_eq!(p.ovpn_config, again.ovpn_config);
-        }
-    })
-}

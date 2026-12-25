@@ -5,12 +5,12 @@
         let base = temp.path().join("Apps, vendor \u{0394}");
         let bin = base.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let exe = bin.join("openvpn.exe");
+        let exe = bin.join("amneziawg.exe");
         std::fs::write(&exe, b"fixture only, never executed").unwrap();
         let icon = bin.join("vpn,ui.exe");
         for raw in [format!(r#""{}", -7"#, icon.display()), format!("{}", icon.display())] {
             let actual = super::registered_icon_path(&raw).and_then(std::path::Path::parent)
-                .and_then(|dir| super::component_in(dir, "openvpn.exe"));
+                .and_then(|dir| super::component_in(dir, "amneziawg.exe"));
             assert_eq!(actual.as_ref(), Some(&exe));
         }
         assert!(super::registered_icon_path("relative.exe,0").is_none());
@@ -853,9 +853,6 @@ Exec=/usr/bin/should-ignore
 
     #[test]
     fn unix_vpn_and_resolv_conf_helpers_parse_correctly() {
-        assert!(ovpn_config_has_dev_directive("client\ndev tun\nproto udp\n"));
-        assert!(!ovpn_config_has_dev_directive("# dev tun\nclient\nproto udp\n"));
-
         assert!(awg_config_has_dns_directive("[Interface]\nDNS = 1.1.1.1\n"));
         assert!(!awg_config_has_dns_directive("[Interface]\n# DNS = 1.1.1.1\nAddress = 10.0.0.2/32\n"));
 

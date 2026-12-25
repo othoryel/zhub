@@ -680,6 +680,24 @@ pub fn compile_zapret2_plan(
                         }
                     }
                 }
+                ("--debug", Some(v)) => {
+                    let clean = v.trim();
+                    if clean.starts_with('@')
+                        || clean.contains('/')
+                        || clean.contains('\\')
+                        || clean.contains(':')
+                        || !matches!(clean, "0" | "1" | "syslog" | "none")
+                    {
+                        return Err(ZhubError::Security(format!(
+                            "unsafe --debug value is forbidden: {clean:?}"
+                        )));
+                    }
+                }
+                ("--wf-raw-part" | "--wf-raw-filter", Some(v)) if for_windows => {
+                    if let Some(raw_path_part) = v.strip_prefix('@') {
+                        validate_path_inside_dir(raw_path_part, lists_dir, flag_name)?;
+                    }
+                }
                 _ => {}
             }
 

@@ -294,11 +294,23 @@ pub(super) fn read_autostart_file(path: &Path) -> ZhubResult<Option<String>> {
 
 #[cfg(not(windows))]
 pub(super) fn validate_managed_block(content: &str, path: &Path) -> ZhubResult<()> {
-    if content.contains(AUTOSTART_BEGIN) != content.contains(AUTOSTART_END) {
+    let begin_count = content.matches(AUTOSTART_BEGIN).count();
+    let end_count = content.matches(AUTOSTART_END).count();
+    if begin_count != end_count || begin_count > 1 {
         return Err(ZhubError::Platform(format!(
             "Malformed zhub autostart block in {}",
             path.display()
         )));
+    }
+    if begin_count == 1 {
+        let begin_idx = content.find(AUTOSTART_BEGIN).unwrap_or(0);
+        let end_idx = content.find(AUTOSTART_END).unwrap_or(0);
+        if end_idx < begin_idx {
+            return Err(ZhubError::Platform(format!(
+                "Malformed zhub autostart block in {}",
+                path.display()
+            )));
+        }
     }
     Ok(())
 }

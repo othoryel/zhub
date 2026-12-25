@@ -19,8 +19,7 @@ impl AppManager {
             let st = self.state.read().expect("state lock");
             let requested: Vec<String> = match services {
                 Some(list) if !list.is_empty() => list,
-                _ if !st.monitored_services.is_empty() => st.monitored_services.clone(),
-                _ => st.catalog.iter().map(|c| c.id.clone()).collect(),
+                _ => st.monitored_services.clone(),
             };
             let req_set: HashSet<String> = requested.into_iter().collect();
             let items = st
@@ -180,11 +179,7 @@ impl AppManager {
 
             // Keep active Zapret strategy rating synchronized with live monitored probe results
             if st.mode == "zapret" && st.zapret_active && !st.active_strategy.is_empty() {
-                let mon_ids: Vec<String> = if st.monitored_services.is_empty() {
-                    st.catalog.iter().map(|c| c.id.clone()).collect()
-                } else {
-                    st.monitored_services.clone()
-                };
+                let mon_ids: Vec<String> = st.monitored_services.clone();
                 if !mon_ids.is_empty() && mon_ids.iter().all(|id| st.results.contains_key(id)) {
                     let monitored_results: HashMap<String, Vec<ProbeResult>> = mon_ids
                         .iter()
@@ -250,7 +245,8 @@ impl AppManager {
             for (detail, ok) in histories.into_iter().rev() {
                 let decision = history_decisions
                     .iter()
-                    .find(|decision| detail.contains(&decision.domain))
+                    .filter(|decision| detail.contains(&decision.domain))
+                    .max_by_key(|decision| decision.domain.len())
                     .cloned();
                 push_history(st, "auto_fix", detail, ok);
                 if let (Some(decision), Some(entry)) = (decision, st.history.first_mut()) {
@@ -512,9 +508,7 @@ impl AppManager {
                 st.zapret_engine.clone(),
             )
         };
-        let scan_exclude_domains = platform::read_hostlist_file(
-            &self.paths.lists_dir.join("zapret-hosts-user-exclude.txt"),
-        );
+        let scan_exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
         let _ = game_fixes::apply_game_settings_to_disk(
             &self.paths,
             &scan_game_settings,
@@ -1645,6 +1639,7 @@ impl AppManager {
 
     // Publish one state change only after the config and derived Zapret list are saved.
     pub(super) fn commit_watchlist(&self, remove: &[String], change: impl FnOnce(&mut AppState)) -> ZhubResult<AppState> {
+        self.require_profile_store_ready()?;
         let _save = self.save_lock.lock().expect("save lock");
         let mut state = self.state.write().expect("state lock");
         let mut next = state.clone();
@@ -1658,11 +1653,37 @@ impl AppManager {
             &self.paths.lists_dir.join("zapret-hosts-user.txt"),
             platform::format_hostlist(domains).as_bytes(), false,
         );
+        let game_settings = next.game_settings.clone();
+        let custom_domains = next.custom_domains.clone();
+        let user_excludes = game_fixes::read_user_exclude_domains(&self.paths);
         if changed {
             write_list(&next.custom_domains)?;
+            if let Err(err) = game_fixes::apply_game_settings_to_disk(
+                &self.paths,
+                &game_settings,
+                &custom_domains,
+                &user_excludes,
+            ) {
+                let _ = write_list(&state.custom_domains);
+                let _ = game_fixes::apply_game_settings_to_disk(
+                    &self.paths,
+                    &state.game_settings,
+                    &state.custom_domains,
+                    &user_excludes,
+                );
+                return Err(err);
+            }
         }
         if let Err(err) = platform::atomic_write_bytes(&self.paths.state_file, &bytes, true) {
-            if changed { write_list(&state.custom_domains)?; }
+            if changed {
+                let _ = write_list(&state.custom_domains);
+                let _ = game_fixes::apply_game_settings_to_disk(
+                    &self.paths,
+                    &state.game_settings,
+                    &state.custom_domains,
+                    &user_excludes,
+                );
+            }
             return Err(err);
         }
         *state = next.clone();
@@ -2258,6 +2279,19 @@ impl AppManager {
                     }
                 } else if !was_zapret_active {
                     let _ = self.stop_zapret_internal().await;
+                } else if !combined_scan {
+                    if let Err(err) = self.apply_strategy_internal(&prev_strategy).await {
+                        tracing::warn!("failover: failed to restore previous strategy {prev_strategy}: {err}");
+                        let vpn_alive = self
+                            .vpn_guard
+                            .lock()
+                            .await
+                            .as_mut()
+                            .is_some_and(|p| !p.exited());
+                        let _ = self.mutate_and_persist(|st| {
+                            super::zapret_ops::clear_zapret_mode_after_failure(st, vpn_alive);
+                        });
+                    }
                 }
 
                 let now = now_unix_secs();
@@ -2346,20 +2380,25 @@ impl AppManager {
                 token.cancel();
             }
         }
-        self.mutate_and_persist(|st| {
-            st.scan.running = false;
-            if st.busy == "failover" {
-                st.busy = String::new();
-            }
-        })
+        // Only clear scan.running directly if no scan task currently holds op_lock;
+        // otherwise let the active scan task publish the final stopped state cleanly.
+        if let Ok(_op) = self.op_lock.try_lock() {
+            return self.mutate_and_persist(|st| {
+                st.scan.running = false;
+                if st.busy == "failover" {
+                    st.busy = String::new();
+                }
+            });
+        }
+        Ok(self.get_state())
     }
 
     pub async fn undo_strategy(&self) -> ZhubResult<AppState> {
         let _op = self.op_lock.lock().await;
 
         let (prev_id, prev_raw) = {
-            let mut undo = self.undo_snapshot.write().expect("undo lock");
-            undo.take().ok_or_else(|| {
+            let undo = self.undo_snapshot.read().expect("undo lock");
+            undo.clone().ok_or_else(|| {
                 ZhubError::NotFound("No previous strategy snapshot available to undo".to_string())
             })?
         };
@@ -2369,35 +2408,79 @@ impl AppManager {
             (st.zapret_active, st.game_settings.clone())
         };
         let prev_engine = self.strategy_engine_for(&prev_id, &prev_raw);
-        if prev_engine == "zapret2" {
-            platform::atomic_write_bytes(
-                &self.current_zapret2_preset_path(),
-                prev_raw.as_bytes(),
-                false,
-            )?;
+        if should_restart {
+            self.ensure_no_foreign_zapret().await?;
+        }
+        let target_path = if prev_engine == "zapret2" {
+            self.current_zapret2_preset_path()
+        } else {
+            self.current_config_path()
+        };
+        let prev_disk_bytes = std::fs::read(&target_path).ok();
+        let restart_res = if prev_engine == "zapret2" {
+            platform::atomic_write_bytes(&target_path, prev_raw.as_bytes(), false)?;
             if should_restart {
                 let mut guard = self.winws_guard.lock().await;
                 platform::stop_zapret_process(&mut guard, &self.paths)?;
-                *guard = platform::start_zapret2_scoped(
+                platform::start_zapret2_scoped(
                     &self.paths,
                     &prev_raw,
                     &game_settings,
                     self.capture_scope().as_ref(),
-                )?;
+                )
+                .map(|c| *guard = c)
+            } else {
+                Ok(())
             }
         } else {
             let (cfg, _) = zapret_config::parse_config(&prev_raw)?;
             let rendered = render_strategy_config(&cfg, &self.paths)?;
-            platform::atomic_write_bytes(&self.current_config_path(), rendered.as_bytes(), false)?;
+            platform::atomic_write_bytes(&target_path, rendered.as_bytes(), false)?;
 
             if should_restart {
                 let mut guard = self.winws_guard.lock().await;
                 platform::stop_zapret_process(&mut guard, &self.paths)?;
-                *guard = platform::start_zapret_scoped(&self.paths, &cfg, self.capture_scope().as_ref(), Some((&prev_id, &game_settings)))?;
+                platform::start_zapret_scoped(
+                    &self.paths,
+                    &cfg,
+                    self.capture_scope().as_ref(),
+                    Some((&prev_id, &game_settings)),
+                )
+                .map(|c| *guard = c)
+            } else {
+                Ok(())
             }
+        };
+
+        if let Err(err) = restart_res {
+            if let Some(old_bytes) = prev_disk_bytes {
+                let _ = platform::atomic_write_bytes(&target_path, &old_bytes, false);
+            }
+            let vpn_alive = self
+                .vpn_guard
+                .lock()
+                .await
+                .as_mut()
+                .is_some_and(|p| !p.exited());
+            let _ = self.mutate_and_persist(|st| {
+                super::zapret_ops::clear_zapret_mode_after_failure(st, vpn_alive);
+                push_history(
+                    st,
+                    "undo",
+                    format!("Failed to restore previous strategy {prev_id}: {err}"),
+                    false,
+                );
+            });
+            return Err(err);
+        }
+
+        {
+            let mut undo = self.undo_snapshot.write().expect("undo lock");
+            *undo = None;
         }
 
         self.mutate_and_persist(|st| {
+            st.zapret_engine = prev_engine.to_string();
             st.active_strategy = prev_id.clone();
             st.undo_available = false;
             push_history(

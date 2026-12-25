@@ -67,7 +67,7 @@
     }
 
     #[test]
-    fn wireguard_and_openvpn_sanitization() {
+    fn wireguard_sanitization_and_openvpn_rejection() {
         let wg_key = STANDARD.encode([7u8; 32]);
         let wg = format!(
             "[Interface]\nPrivateKey = {wg_key}\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = {wg_key}\nEndpoint = 198.51.100.1:51820\nAllowedIPs = 0.0.0.0/0, ::/0\n"
@@ -87,17 +87,7 @@
         assert!(import_profiles_report(&wg_two_peers, None).is_err());
 
         let ovpn = "client\ndev tun\nproto udp\nremote vpn.example.com 1194\nnobind\npersist-key\npersist-tun\n<ca>\nCERT\n</ca>\n";
-        let (ovpn_profiles, _) = import_profiles_report(ovpn, Some("OVPN")).expect("ovpn");
-        assert_eq!(ovpn_profiles.len(), 1);
-        let clean = ovpn_profiles[0].ovpn_config.as_deref().unwrap();
-        assert!(clean.contains("dev tun"));
-        assert!(clean.contains("remote vpn.example.com 1194"));
-
-        let ovpn_bad = format!("{ovpn}up /tmp/evil.sh\n");
-        assert!(import_profiles_report(&ovpn_bad, None).is_err());
-
-        let ovpn_unclosed = "client\nremote vpn.example.com 1194\n<ca>\nCERT\n";
-        assert!(import_profiles_report(ovpn_unclosed, None).is_err());
+        assert!(import_profiles_report(ovpn, Some("OVPN")).is_err());
     }
 
     #[test]
@@ -124,7 +114,10 @@
         assert_eq!(cfg["route"]["final"], "direct");
         assert_eq!(cfg["route"]["default_interface"], "Ethernet");
         assert_eq!(cfg["inbounds"][0]["tag"], "hub-check");
-        assert_eq!(cfg["inbounds"][0]["listen_port"], 19876);
+        assert_eq!(cfg["inbounds"][0]["listen"], "127.0.0.1");
+        assert!(cfg["inbounds"][0]["listen_port"].as_u64().unwrap_or(0) > 0);
+        assert!(cfg["inbounds"][0]["users"][0]["username"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(cfg["inbounds"][0]["users"][0]["password"].as_str().is_some_and(|s| s.len() >= 32));
         assert_eq!(cfg["inbounds"][1]["type"], "tun");
         assert_eq!(cfg["dns"]["servers"][1]["tag"], "bootstrap");
         assert!(cfg["dns"]["servers"][1].get("detour").is_none());
@@ -169,6 +162,19 @@
     async fn fetch_subscription_rejects_http() {
         let err = fetch_subscription("http://example.com/sub").await;
         assert!(err.is_err());
+    }
+
+    #[tokio::test]
+    async fn fetch_subscription_rejects_unscoped_or_wrong_port_local_http() {
+        let loopback = std::net::Ipv4Addr::LOCALHOST;
+        let sub_url = format!("{}://{loopback}:18443/sub/tok", "http");
+        let wrong_port_url = format!("{}://{loopback}:9999/sub/tok", "http");
+        let wrong_path_url = format!("{}://{loopback}:18443/admin", "http");
+        // Without an active sub_proxy port, loopback HTTP must be rejected.
+        assert!(fetch_subscription_with_meta_scoped(&sub_url, None, None).await.is_err());
+        // Wrong port or non-/sub/ path must be rejected even when a port is allowed.
+        assert!(fetch_subscription_with_meta_scoped(&wrong_port_url, None, Some(18443)).await.is_err());
+        assert!(fetch_subscription_with_meta_scoped(&wrong_path_url, None, Some(18443)).await.is_err());
     }
 
     #[test]
@@ -714,69 +720,6 @@
     }
 
     #[test]
-    fn openvpn_preserves_routing_and_dev_tun_and_blocks_dangerous_hooks() {
-        // Preserves dev, dev-type, route, redirect-gateway, dhcp-option
-        let full_ovpn = "\
-client
-dev tun0
-dev-type tun
-proto udp
-remote vpn.example.com 1194
-route 10.10.0.0 255.255.0.0
-redirect-gateway def1 bypass-dhcp
-dhcp-option DNS 1.1.1.1
-<ca>
-CERT
-</ca>
-";
-        let clean = sanitize_openvpn(full_ovpn).expect("valid ovpn");
-        assert!(clean.contains("dev tun0"));
-        assert!(clean.contains("dev-type tun"));
-        assert!(clean.contains("route 10.10.0.0 255.255.0.0"));
-        assert!(clean.contains("redirect-gateway def1 bypass-dhcp"));
-        assert!(clean.contains("dhcp-option DNS 1.1.1.1"));
-
-        // Automatically appends `dev tun` when missing
-        let no_dev_ovpn = "client\nproto udp\nremote vpn.example.com 1194\n<ca>\nCERT\n</ca>\n";
-        let clean_no_dev = sanitize_openvpn(no_dev_ovpn).expect("ovpn without dev");
-        assert!(clean_no_dev.lines().any(|l| l.trim() == "dev tun"));
-
-        // Strictly blocks every dangerous script/hook/file directive
-        let blocked_directives = [
-            "up /tmp/evil.sh",
-            "down /tmp/evil.sh",
-            "route-up /tmp/evil.sh",
-            "route-pre-down /tmp/evil.sh",
-            "ipchange /tmp/evil.sh",
-            "client-connect /tmp/evil.sh",
-            "client-disconnect /tmp/evil.sh",
-            "learn-address /tmp/evil.sh",
-            "auth-user-pass-verify /tmp/evil.sh via-env",
-            "tls-verify /tmp/evil.sh",
-            "script-security 2",
-            "plugin /tmp/evil.so",
-            "setenv FOO bar",
-            "setenv-safe FOO bar",
-            "management 127.0.0.1 7505",
-            "log /tmp/ovpn.log",
-            "log-append /tmp/ovpn.log",
-            "writepid /tmp/ovpn.pid",
-            "status /tmp/ovpn.status",
-            "chroot /tmp",
-            "cd /tmp",
-            "config /tmp/other.ovpn",
-        ];
-        for bad in blocked_directives {
-            let cfg = format!("client\ndev tun\nremote vpn.example.com 1194\n{bad}\n");
-            let res = sanitize_openvpn(&cfg);
-            assert!(
-                matches!(res, Err(ZhubError::Security(_))),
-                "Expected ZhubError::Security for directive: {bad}"
-            );
-        }
-    }
-
-    #[test]
     fn linux_process_rule_normalization_strips_exe_and_skips_windows_paths() {
         assert_eq!(
             normalize_rule_process_for_platform("discord.exe", true),
@@ -878,4 +821,105 @@ CERT
                 "expected blocked extra header: ({k:?}, {v:?})"
             );
         }
+    }
+
+    #[test]
+    fn parse_link_rejects_opaque_uris_without_panicking() {
+        for bad in ["vmess:a", "ss:a", "ss:aф", "socks:x"] {
+            assert!(parse_link(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn validate_saved_profile_secret_blocks_plugins_paths_and_insecure_tls() {
+        let base = |outbound: serde_json::Value| VpnProfileSecret {
+            id: "test-1".to_string(),
+            name: "Test".to_string(),
+            kind: "shadowsocks".to_string(),
+            outbound: Some(outbound),
+            endpoint: None,
+            awg_config: None,
+            source_url: None,
+            source_group: None,
+            awg_junk: None,
+            dns_server: None,
+        };
+        assert!(validate_saved_profile_secret(&base(serde_json::json!({
+            "type": "shadowsocks",
+            "server": "1.2.3.4",
+            "server_port": 443,
+            "plugin": "/bin/sh",
+            "plugin_opts": "-c id"
+        })))
+        .is_err());
+        assert!(validate_saved_profile_secret(&base(serde_json::json!({
+            "type": "vless",
+            "server": "1.2.3.4",
+            "server_port": 443,
+            "private_key_path": "/etc/shadow"
+        })))
+        .is_err());
+        assert!(validate_saved_profile_secret(&base(serde_json::json!({
+            "type": "vless",
+            "server": "1.2.3.4",
+            "server_port": 443,
+            "tls": { "enabled": true, "insecure": true }
+        })))
+        .is_err());
+
+        // MASQUE profiles must validate both with explicit "type": "masque" and legacy payloads without "type".
+        let masque_legacy = VpnProfileSecret {
+            id: "warp-masque-1".to_string(),
+            name: "Cloudflare WARP (MASQUE)".to_string(),
+            kind: "masque".to_string(),
+            outbound: Some(serde_json::json!({
+                "server": "162.159.198.1",
+                "server_port": 443,
+                "credentials": { "endpoint_v4": "162.159.198.1" }
+            })),
+            endpoint: None,
+            awg_config: None,
+            source_url: None,
+            source_group: None,
+            awg_junk: None,
+            dns_server: None,
+        };
+        assert!(validate_saved_profile_secret(&masque_legacy).is_ok());
+
+        // UTF-8 BOM on the first line must not bypass AWG hook rejection.
+        let mut bom_awg = base(serde_json::json!({
+            "type": "vless",
+            "server": "1.2.3.4",
+            "server_port": 443
+        }));
+        bom_awg.awg_config = Some("\u{feff}PostUp = /bin/sh -c id\n".to_string());
+        assert!(validate_backup_profile_security(&bom_awg).is_err());
+
+        // Service/routing outbound types must not be accepted as user VPN profiles.
+        for disallowed in ["direct", "block", "dns", "selector", "urltest"] {
+            assert!(
+                validate_backup_profile_security(&base(serde_json::json!({
+                    "type": disallowed
+                })))
+                .is_err(),
+                "outbound type {disallowed} must be rejected"
+            );
+        }
+
+        // Internal standalone-Zapret local-split profile is allowed at runtime,
+        // but must never pass backup validation or accept tampered fields.
+        let local_split = crate::combined::local_profile();
+        assert!(validate_saved_profile_secret(&local_split).is_ok());
+        assert!(validate_backup_profile_security(&local_split).is_err());
+
+        let mut tampered_id = local_split.clone();
+        tampered_id.id = "spoofed".to_string();
+        assert!(validate_saved_profile_secret(&tampered_id).is_err());
+
+        let mut tampered_outbound = local_split;
+        tampered_outbound.outbound = Some(serde_json::json!({
+            "type": "direct",
+            "override_address": "127.0.0.1"
+        }));
+        assert!(validate_saved_profile_secret(&tampered_outbound).is_err());
     }

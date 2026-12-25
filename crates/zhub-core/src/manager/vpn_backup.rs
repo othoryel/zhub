@@ -41,6 +41,10 @@ impl AppManager {
                 .refresh_vpn_subscription(subscription_id.clone())
                 .await
             {
+                if matches!(err, ZhubError::NotFound(_)) {
+                    // Subscription was removed or replaced while auto-refresh was in flight.
+                    continue;
+                }
                 let _ = self.mutate_and_persist(|st| {
                     if let Some(meta) = st.subscriptions.get_mut(&subscription_id) {
                         meta.retry_count = meta.retry_count.saturating_add(1);
@@ -69,11 +73,7 @@ impl AppManager {
         }
         let state = self.get_state();
         let boot_id = current_boot_id();
-        let monitored_ids = if state.monitored_services.is_empty() {
-            state.catalog.iter().map(|item| item.id.clone()).collect::<Vec<_>>()
-        } else {
-            state.monitored_services.clone()
-        };
+        let monitored_ids = state.monitored_services.clone();
         let monitored_total = monitored_ids.len() as u32;
         let monitored_ok = monitored_ids
             .iter()
@@ -163,6 +163,7 @@ impl AppManager {
         rules: Vec<AppRouteRule>,
         default_route: String,
     ) -> ZhubResult<AppState> {
+        self.require_profile_store_ready()?;
         let rules = crate::combined::validate(rules, &default_route)?;
         let _op = self.op_lock.lock().await;
         let count = rules.len();
@@ -173,22 +174,49 @@ impl AppManager {
             Some(session) => match &session.live_routes {
                 Some(routes) => Some(routes.stage(&self.paths, &session.bytes, &default_route, &rules).await?),
                 None if direct => return Err(ZhubError::Config(
-                    "Direct routes require a sing-box profile, not OpenVPN or AmneziaWG".into(),
+                    "Direct routes require a sing-box profile, not AmneziaWG".into(),
                 )),
                 None => None,
             },
             None => None,
         };
         let mut live_committed = false;
+        let mut changed_processes: Vec<String> = Vec::new();
+        let mut unchanged_processes: Vec<String> = Vec::new();
+        let default_changed;
         // Match persist_state's lock order. Publish neither the revision nor the
         // new rules to the UI until both the files and settings are committed.
         let snapshot = {
             let _save = self.save_lock.lock().expect("save lock");
             let mut current = self.state.write().expect("state lock");
+            default_changed = current.combined_default_route != default_route;
+            let old_map: std::collections::HashMap<&str, &str> = current
+                .combined_rules
+                .iter()
+                .map(|r| (r.process.as_str(), r.route.as_str()))
+                .collect();
+            let new_map: std::collections::HashMap<&str, &str> = rules
+                .iter()
+                .map(|r| (r.process.as_str(), r.route.as_str()))
+                .collect();
+            for (proc_name, new_route) in &new_map {
+                match old_map.get(proc_name) {
+                    Some(old_route) if old_route == new_route => {
+                        unchanged_processes.push((*proc_name).to_string());
+                    }
+                    _ => changed_processes.push((*proc_name).to_string()),
+                }
+            }
+            for proc_name in old_map.keys() {
+                if !new_map.contains_key(proc_name) {
+                    changed_processes.push((*proc_name).to_string());
+                }
+            }
+
             let mut next = current.clone();
             next.combined_pending = (next.mode == "zapret" && running.is_none() && direct)
                 || running.as_ref().is_some_and(|session|
-                    (!matches!(session.kind.as_str(), "openvpn" | "amneziawg") || session.live_routes.is_some()) && session.domains != domains);
+                    (session.kind != "amneziawg" || session.live_routes.is_some()) && session.domains != domains);
             next.combined_rules = rules;
             next.combined_default_route = default_route;
             next.revision = next.revision.saturating_add(1);
@@ -208,7 +236,9 @@ impl AppManager {
         let _ = self.events.send(AppEvent::StateChanged(Box::new(snapshot.clone())));
         if live_committed {
             if let Some(routes) = running.as_deref().and_then(|s| s.live_routes.as_ref()) {
-                routes.close_connections().await;
+                routes
+                    .close_connections(&changed_processes, default_changed, &unchanged_processes)
+                    .await;
             }
         }
         // If standalone Zapret now needs (or no longer needs) local-split routing,
@@ -219,7 +249,21 @@ impl AppManager {
             match self.switch_unlocked("zapret", None).await {
                 Ok(applied) => return Ok(applied),
                 Err(err) => {
-                    tracing::warn!("save_combined_rules: auto-apply in zapret mode deferred: {err}");
+                    let actual = self.get_state();
+                    let _ = self.events.send(AppEvent::StateChanged(Box::new(actual.clone())));
+                    let ru = actual.ui_prefs.language == "ru";
+                    let detail = if actual.mode == "off" {
+                        if ru {
+                            format!("Правила сохранены, но применить их не удалось и защита была остановлена: {err}")
+                        } else {
+                            format!("Rules saved, but applying them failed and protection was stopped: {err}")
+                        }
+                    } else if ru {
+                        format!("Правила сохранены и ожидают применения (восстановлен прежний режим): {err}")
+                    } else {
+                        format!("Rules saved and pending apply (previous mode restored): {err}")
+                    };
+                    return Err(ZhubError::Platform(detail));
                 }
             }
         }
@@ -234,7 +278,7 @@ impl AppManager {
         let _op = self.op_lock.lock().await;
         let count = domain_rules.len();
         let running = self.running_vpn.read().expect("runtime lock").clone();
-        let native_session = running.as_ref().filter(|v| matches!(v.kind.as_str(), "openvpn" | "amneziawg") && v.live_routes.is_none());
+        let native_session = running.as_ref().filter(|v| v.kind == "amneziawg" && v.live_routes.is_none());
         if running.as_ref().is_some_and(|v| v.live_routes.is_none()) && !domain_rules.is_empty() {
             let st = self.get_state();
             let (fallback, rules, domains) = crate::combined::effective(
@@ -272,7 +316,21 @@ impl AppManager {
             match self.switch_unlocked(&mode, active_id.as_deref()).await {
                 Ok(applied) => return Ok(applied),
                 Err(err) => {
-                    tracing::warn!("save_domain_rules: auto-apply deferred: {err}");
+                    let actual = self.get_state();
+                    let _ = self.events.send(AppEvent::StateChanged(Box::new(actual.clone())));
+                    let ru = actual.ui_prefs.language == "ru";
+                    let detail = if actual.mode == "off" {
+                        if ru {
+                            format!("Правила доменов сохранены, но применить их не удалось и защита была остановлена: {err}")
+                        } else {
+                            format!("Domain rules saved, but applying them failed and protection was stopped: {err}")
+                        }
+                    } else if ru {
+                        format!("Правила доменов сохранены и ожидают применения (восстановлен прежний режим): {err}")
+                    } else {
+                        format!("Domain rules saved and pending apply (previous mode restored): {err}")
+                    };
+                    return Err(ZhubError::Platform(detail));
                 }
             }
         }
@@ -330,6 +388,24 @@ impl AppManager {
         })
     }
 
+    pub(super) fn subscription_generation(&self, sub_id: &str) -> u64 {
+        self.subscription_generations
+            .read()
+            .expect("sub gen lock")
+            .get(sub_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_subscription_generation(&self, sub_id: &str) -> u64 {
+        let next = self.subscription_gen_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.subscription_generations
+            .write()
+            .expect("sub gen lock")
+            .insert(sub_id.to_string(), next);
+        next
+    }
+
     pub(super) fn merge_vpn_profiles(
         &self,
         imported: Vec<VpnProfileSecret>,
@@ -344,9 +420,20 @@ impl AppManager {
         rejected: Vec<String>,
         metas: Vec<SubscriptionMeta>,
     ) -> ZhubResult<ImportVpnResult> {
+        self.merge_vpn_profiles_with_meta_inner(imported, rejected, metas, None)
+    }
+
+    pub(super) fn merge_vpn_profiles_with_meta_inner(
+        &self,
+        imported: Vec<VpnProfileSecret>,
+        rejected: Vec<String>,
+        metas: Vec<SubscriptionMeta>,
+        refresh_guard: Option<(String, u64)>,
+    ) -> ZhubResult<ImportVpnResult> {
         let _op = self.op_lock.try_lock().map_err(|_| ZhubError::Busy("Another operation is in progress".into()))?;
         self.require_profile_store_ready()?;
         let running = self.state.read().expect("state lock").active_profile.clone();
+        let mut touched_sub_ids: Vec<String> = Vec::new();
         let (added, profiles, summaries) = {
             let existing_pings: HashMap<String, PingResult> = self
                 .state
@@ -360,6 +447,27 @@ impl AppManager {
             // op_lock serializes profile writers. Plan the entire merge in memory first.
             let mut draft = self.secrets.read().expect("secrets lock").clone();
             let secrets = &mut draft;
+
+            // For background/manual subscription refreshes, verify under op_lock that the
+            // target subscription still exists and has not been deleted or re-imported while
+            // the network fetch was in flight.
+            if let Some((ref target_id, expected_gen)) = refresh_guard {
+                let still_exists = secrets.iter().any(|s| {
+                    s.source_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                        .map(subscription_id_for_url)
+                        .as_deref()
+                        == Some(target_id.as_str())
+                });
+                let current_gen = self.subscription_generation(target_id);
+                if !still_exists || current_gen != expected_gen {
+                    return Err(ZhubError::NotFound(format!(
+                        "VPN subscription '{target_id}' was removed or replaced during refresh"
+                    )));
+                }
+            }
 
             // Group incoming subscription batches by normalized subscription_id so refreshing
             // a subscription replaces its profiles in-place while preserving IDs & cached pings
@@ -442,6 +550,7 @@ impl AppManager {
 
                 let mut prepared_batches: HashMap<String, Vec<VpnProfileSecret>> = HashMap::new();
                 for sub_id in &sub_order {
+                    touched_sub_ids.push(sub_id.clone());
                     if let Some(batch) = sub_batches.remove(sub_id) {
                         // An endpoint can host several different profiles. Only treat a label
                         // change as a rename when this subscription has one old and one new
@@ -582,6 +691,12 @@ impl AppManager {
             );
         })?;
 
+        if refresh_guard.is_none() {
+            for sub_id in touched_sub_ids {
+                self.bump_subscription_generation(&sub_id);
+            }
+        }
+
         Ok(ImportVpnResult {
             added,
             rejected,
@@ -605,8 +720,14 @@ impl AppManager {
     ) -> ZhubResult<ImportVpnResult> {
         self.require_profile_store_ready()?;
         let identity = self.sub_proxy.active_spoof_identity().await;
-        let (imported, rejected, metas) =
-            vpn::import_smart_with_meta_as(&text, name.as_deref(), identity.as_ref()).await?;
+        let local_port = self.sub_proxy.active_port().await;
+        let (imported, rejected, metas) = vpn::import_smart_with_meta_scoped(
+            &text,
+            name.as_deref(),
+            identity.as_ref(),
+            local_port,
+        )
+        .await?;
         self.merge_vpn_profiles_with_meta(imported, rejected, metas)
     }
 
@@ -644,8 +765,9 @@ impl AppManager {
     pub async fn fetch_vpn_subscription(&self, url: String) -> ZhubResult<ImportVpnResult> {
         self.require_profile_store_ready()?;
         let identity = self.sub_proxy.active_spoof_identity().await;
+        let local_port = self.sub_proxy.active_port().await;
         let (imported, rejected, meta) =
-            vpn::fetch_subscription_with_meta_as(&url, identity.as_ref()).await?;
+            vpn::fetch_subscription_with_meta_scoped(&url, identity.as_ref(), local_port).await?;
         self.merge_vpn_profiles_with_meta(imported, rejected, vec![meta])
     }
 
@@ -662,9 +784,9 @@ impl AppManager {
             ));
         }
 
-        let (source_url, existing_group) = {
+        let (source_url, existing_group, expected_gen) = {
             let secrets = self.secrets.read().expect("secrets lock");
-            secrets
+            let found = secrets
                 .iter()
                 .find_map(|s| {
                     let url = s.source_url.as_deref()?.trim();
@@ -676,12 +798,15 @@ impl AppManager {
                 })
                 .ok_or_else(|| {
                     ZhubError::NotFound(format!("VPN subscription '{target_id}' not found"))
-                })?
+                })?;
+            (found.0, found.1, self.subscription_generation(&target_id))
         };
 
         let identity = self.sub_proxy.active_spoof_identity().await;
+        let local_port = self.sub_proxy.active_port().await;
         let (mut imported, rejected, meta) =
-            vpn::fetch_subscription_with_meta_as(&source_url, identity.as_ref()).await?;
+            vpn::fetch_subscription_with_meta_scoped(&source_url, identity.as_ref(), local_port)
+                .await?;
         if imported.is_empty() {
             return Err(ZhubError::validation(
                 "subscription",
@@ -700,7 +825,12 @@ impl AppManager {
                 item.source_group = existing_group.clone();
             }
         }
-        self.merge_vpn_profiles_with_meta(imported, rejected, vec![meta])
+        self.merge_vpn_profiles_with_meta_inner(
+            imported,
+            rejected,
+            vec![meta],
+            Some((target_id, expected_gen)),
+        )
     }
 
     pub async fn delete_vpn_group(&self, group_key: String) -> ZhubResult<AppState> {
@@ -906,7 +1036,26 @@ impl AppManager {
             }.into()))?;
             self.emit_ephemeral(clear_session);
         }
+        let removed_sub_ids: HashSet<String> = self
+            .secrets
+            .read()
+            .expect("secrets lock")
+            .iter()
+            .filter(|s| ids.contains(&s.id))
+            .filter_map(|s| {
+                s.source_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(subscription_id_for_url)
+            })
+            .collect();
         let result = self.commit_profile_delete(&ids, detail);
+        if result.is_ok() {
+            for sub_id in removed_sub_ids {
+                self.bump_subscription_generation(&sub_id);
+            }
+        }
         if active.is_some() {
             return result.map_err(|err| ZhubError::Config(if ru {
                 format!("Управляемое подключение VPN остановлено, но удаление не завершено: {err}")
@@ -1003,13 +1152,14 @@ impl AppManager {
 
         // Profile operations update two stores. Capture both under their operation guard,
         // then release it before serializing or encrypting. No runtime network status is exported.
-        let (state, secrets) = {
+        let (state, secrets, custom_exclude_domains) = {
             let _op = self.op_lock.try_lock().map_err(|_| {
                 ZhubError::Busy("Another operation is in progress; retry the backup when it finishes".into())
             })?;
             let state = self.state.read().expect("state lock").clone();
             let secrets = self.secrets.read().expect("secrets lock").clone();
-            (state, secrets)
+            let custom_exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
+            (state, secrets, custom_exclude_domains)
         };
 
         let payload = serde_json::json!({
@@ -1031,6 +1181,7 @@ impl AppManager {
             "favorite_strategies": state.favorite_strategies,
             "favorites": state.favorite_strategies,
             "custom_domains": state.custom_domains,
+            "custom_exclude_domains": custom_exclude_domains,
             "watchlist": state.watchlist,
             "site_fix_decisions": state.site_fix_decisions,
             "domain_rules": state.domain_rules,
@@ -1119,6 +1270,9 @@ impl AppManager {
         let custom_domains = obj
             .get("custom_domains")
             .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
+        let custom_exclude_domains = obj
+            .get("custom_exclude_domains")
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
         let watchlist = obj
             .get("watchlist")
             .and_then(|v| serde_json::from_value::<Vec<WatchEntry>>(v.clone()).ok());
@@ -1162,6 +1316,14 @@ impl AppManager {
 
         let _op = self.op_lock.try_lock().map_err(|_| ZhubError::Busy("Another operation is in progress".into()))?;
         self.require_combined_off()?;
+        let current_state = self.get_state();
+        if current_state.zapret_active {
+            return Err(ZhubError::Busy(if current_state.ui_prefs.language == "ru" {
+                "Сначала остановите Zapret перед восстановлением резервной копии"
+            } else {
+                "Stop Zapret before restoring a backup"
+            }.into()));
+        }
         // A settings-only archive cannot supply a missing profile. Reject the entire restore
         // before any writes instead of persisting an ID that can lock a fresh installation.
         if restored_profiles.is_none() {
@@ -1171,15 +1333,69 @@ impl AppManager {
                 }
             }
         }
-        if restored_profiles.is_some() && self.get_state().active_profile.is_some() {
+        if restored_profiles.is_some() && current_state.active_profile.is_some() {
             return Err(ZhubError::Busy("Disconnect the active VPN before restoring profiles".into()));
         }
+        let prev_sub_ids: HashSet<String> = if restored_profiles.is_some() {
+            self.secrets
+                .read()
+                .expect("secrets lock")
+                .iter()
+                .filter_map(|p| {
+                    p.source_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                        .map(subscription_id_for_url)
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let summaries = restored_profiles.as_ref().map(|profiles| {
             profiles.iter().map(|p| p.to_summary(None)).collect::<Vec<_>>()
         });
 
         let system_theme = theme::detect_system_theme();
-        let domains_for_hostlist = custom_domains.clone();
+        let hostlists_need_sync = custom_domains.is_some() || custom_exclude_domains.is_some();
+        let prev_user_excludes = if hostlists_need_sync {
+            game_fixes::read_user_exclude_domains(&self.paths)
+        } else {
+            Vec::new()
+        };
+        let prev_custom_domains = current_state.custom_domains.clone();
+        let effective_domains = custom_domains
+            .clone()
+            .map(dedup_strings)
+            .unwrap_or_else(|| prev_custom_domains.clone());
+        let effective_excludes = custom_exclude_domains
+            .clone()
+            .map(dedup_strings)
+            .unwrap_or_else(|| prev_user_excludes.clone());
+        let wrote_user_excludes = custom_exclude_domains.is_some();
+        if hostlists_need_sync {
+            self.require_profile_store_ready()?;
+            if wrote_user_excludes {
+                game_fixes::write_user_exclude_domains(&self.paths, &effective_excludes)?;
+            }
+            if let Err(err) = game_fixes::apply_game_settings_to_disk(
+                &self.paths,
+                &current_state.game_settings,
+                &effective_domains,
+                &effective_excludes,
+            ) {
+                if wrote_user_excludes {
+                    let _ = game_fixes::write_user_exclude_domains(&self.paths, &prev_user_excludes);
+                }
+                let _ = game_fixes::apply_game_settings_to_disk(
+                    &self.paths,
+                    &current_state.game_settings,
+                    &prev_custom_domains,
+                    &prev_user_excludes,
+                );
+                return Err(err);
+            }
+        }
 
         let apply_settings = |st: &mut AppState| {
             if let Some(v) = auto_check {
@@ -1285,13 +1501,32 @@ impl AppManager {
             };
             push_history(st, "backup", detail, true);
         };
-        let snapshot = self.commit_profile_update(restored_profiles, apply_settings)?;
+        let snapshot = match self.commit_profile_update(restored_profiles, apply_settings) {
+            Ok(snap) => snap,
+            Err(err) => {
+                if hostlists_need_sync {
+                    if wrote_user_excludes {
+                        let _ = game_fixes::write_user_exclude_domains(&self.paths, &prev_user_excludes);
+                    }
+                    let _ = game_fixes::apply_game_settings_to_disk(
+                        &self.paths,
+                        &current_state.game_settings,
+                        &prev_custom_domains,
+                        &prev_user_excludes,
+                    );
+                }
+                return Err(err);
+            }
+        };
 
-        if let Some(domains) = domains_for_hostlist {
-            let exclude_domains = platform::read_hostlist_file(
-                &self.paths.lists_dir.join("zapret-hosts-user-exclude.txt"),
-            );
-            let _ = platform::write_hostlists(&self.paths, &domains, &exclude_domains);
+        let mut all_sub_ids = prev_sub_ids;
+        for p in &snapshot.profiles {
+            if let Some(ref sid) = p.subscription_id {
+                all_sub_ids.insert(sid.clone());
+            }
+        }
+        for sub_id in all_sub_ids {
+            self.bump_subscription_generation(&sub_id);
         }
 
         self.schedule_notify.notify_one();

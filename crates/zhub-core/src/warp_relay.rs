@@ -1244,7 +1244,10 @@ pub async fn attach_native_awg_to_singbox_config(
 
     // Exclude real remote peer IPs from TUN route table to prevent routing loops
     // on multi-NIC / Hyper-V / WSL hosts (matching attach_awg_to_singbox_config).
+    // Note: this also excludes non-WireGuard traffic to the same peer IP; keep
+    // until Windows multi-NIC routing behavior is verified without it.
     if !peer_ips.is_empty() {
+        let mut excluded_cidrs = Vec::new();
         if let Some(inbounds) = cfg.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
             if let Some(tun) = inbounds
                 .iter_mut()
@@ -1259,10 +1262,17 @@ pub async fn attach_native_awg_to_singbox_config(
                         let cidr = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
                         if !list.iter().any(|v| v.as_str() == Some(cidr.as_str())) {
                             list.push(json!(cidr));
+                            excluded_cidrs.push(cidr);
                         }
                     }
                 }
             }
+        }
+        if !excluded_cidrs.is_empty() {
+            tracing::info!(
+                "warp_relay: native AWG route_exclude_address excludes peer IPs {:?} from TUN to prevent routing loops",
+                excluded_cidrs
+            );
         }
     }
 

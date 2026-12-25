@@ -65,18 +65,22 @@ impl LiveRoutes {
         let mut process_index = routes.len().checked_sub(domain_count)
             .ok_or_else(|| ZhubError::Config("Missing domain routes".into()))?;
         let mut process_dns_rules = Vec::new();
+        let mut default_dns_rules = Vec::new();
         for set in sets(mode, default, rules)? {
             let path = dir.path().join(&set.tag);
             platform::atomic_write_bytes(&path, &set.bytes, true)?;
             sources.push(json!({"type":"local", "tag":set.tag, "format":"source", "path":path}));
             let entry = json!({"rule_set":[set.tag], "action":"route", "outbound":set.outbound});
+            let dns_server = if set.outbound == "vpn" { "dns" } else { "bootstrap" };
             if set.tag.starts_with("apps-default-") {
                 routes.push(entry);
+                // Keep default DNS policy synchronized with live default-route changes
+                // (apps-default-* sits after explicit process and domain DNS rules).
+                default_dns_rules.push(json!({"rule_set": [set.tag], "server": dns_server}));
             } else {
                 // Process-level DNS rules mirror route priority so apps routed
                 // to VPN resolve through VPN DNS while Zapret/Direct apps use
                 // local bootstrap DNS (avoiding ISP DNS poisoning or CDN mismatch).
-                let dns_server = if set.outbound == "vpn" { "dns" } else { "bootstrap" };
                 process_dns_rules.push(json!({"rule_set": [set.tag], "server": dns_server}));
                 routes.insert(process_index, entry);
                 process_index += 1;
@@ -84,14 +88,16 @@ impl LiveRoutes {
         }
         cfg["route"]["rule_set"] = Value::Array(sources);
         cfg["route"]["find_process"] = json!(true);
-        if !process_dns_rules.is_empty() {
+        if !process_dns_rules.is_empty() || !default_dns_rules.is_empty() {
             if cfg["dns"].get("rules").is_none() {
                 cfg["dns"]["rules"] = json!([]);
             }
             if let Some(dns_rules) = cfg["dns"]["rules"].as_array_mut() {
-                // Insert explicit process DNS rules ahead of domain DNS rules.
+                // Insert explicit process DNS rules ahead of domain DNS rules,
+                // and catch-all default DNS rules after domain DNS rules.
                 let mut combined_dns = process_dns_rules;
                 combined_dns.append(dns_rules);
+                combined_dns.append(&mut default_dns_rules);
                 *dns_rules = combined_dns;
             }
         }
@@ -148,48 +154,208 @@ impl LiveRoutes {
         Ok(Update(changes))
     }
 
-    /// Close active sing-box connections via the local Clash API after a brief
-    /// settle delay so sing-box's file watcher finishes reloading the updated
-    /// rule_set files. Existing apps (Discord, Spotify, browsers) reconnect
-    /// immediately on the new route without needing an app restart.
-    pub(crate) async fn close_connections(&self) {
+    /// Close only affected sing-box connections via the local Clash API after a
+    /// brief settle delay so sing-box's file watcher finishes reloading the
+    /// updated rule_set files without tearing down unrelated sessions (downloads,
+    /// voice calls, SSH).
+    pub(crate) async fn close_connections(
+        &self,
+        changed_processes: &[String],
+        default_changed: bool,
+        unchanged_processes: &[String],
+    ) {
         #[cfg(test)]
         {
-            let _ = &self.clash_api;
+            let _ = (&self.clash_api, changed_processes, default_changed, unchanged_processes);
         }
         #[cfg(not(test))]
         {
             let Some((port, secret)) = &self.clash_api else {
                 return;
             };
+            if changed_processes.is_empty() && !default_changed {
+                return;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            let Ok(client) = reqwest::Client::builder()
+            let base = format!("http://127.0.0.1:{port}");
+            close_affected_connections_at(
+                &base,
+                secret,
+                changed_processes,
+                default_changed,
+                unchanged_processes,
+            )
+            .await;
+        }
+    }
+}
+
+fn process_matches_rule(rule_proc: &str, conn_path: &str, conn_name: &str) -> bool {
+    let norm = |s: &str| {
+        let s = s.trim().replace('\\', "/");
+        if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+    };
+    let rule_n = norm(rule_proc);
+    if rule_n.is_empty() {
+        return false;
+    }
+    let path_n = norm(conn_path);
+    let name_n = if !conn_name.trim().is_empty() {
+        norm(conn_name)
+    } else {
+        path_n.rsplit('/').next().unwrap_or("").to_string()
+    };
+    if rule_n.contains('/') {
+        path_n == rule_n
+    } else {
+        name_n == rule_n || path_n.rsplit('/').next() == Some(rule_n.as_str())
+    }
+}
+
+fn clash_api_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::init_crypto_provider();
+            reqwest::Client::builder()
                 .no_proxy()
                 .timeout(std::time::Duration::from_secs(2))
                 .build()
-            else {
-                return;
-            };
-            let url = format!("http://127.0.0.1:{port}/connections");
-            match client
-                .delete(&url)
-                .header("Authorization", format!("Bearer {secret}"))
-                .send()
-                .await
-            {
-                Ok(resp) if !resp.status().is_success() => {
-                    tracing::warn!(
-                        "live_routes: Clash API connection flush returned HTTP {}",
-                        resp.status()
-                    );
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!("live_routes: Clash API connection flush skipped: {err}");
-                }
-            }
+                .ok()
+        })
+        .as_ref()
+}
+
+async fn close_affected_connections_at(
+    base_url: &str,
+    secret: &str,
+    changed_processes: &[String],
+    default_changed: bool,
+    unchanged_processes: &[String],
+) {
+    let Some(client) = clash_api_client() else {
+        return;
+    };
+    let auth = format!("Bearer {secret}");
+    let list_url = format!("{base_url}/connections");
+    if default_changed && unchanged_processes.is_empty() {
+        match client
+            .delete(&list_url)
+            .header("Authorization", &auth)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {}
+            Ok(r) => tracing::warn!(
+                "live_routes: Clash API DELETE /connections returned HTTP {}",
+                r.status()
+            ),
+            Err(err) => tracing::warn!("live_routes: Clash API DELETE /connections failed: {err}"),
         }
+        return;
     }
+
+    let resp = match client
+        .get(&list_url)
+        .header("Authorization", &auth)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            tracing::warn!(
+                "live_routes: Clash API GET /connections returned HTTP {}",
+                r.status()
+            );
+            return;
+        }
+        Err(err) => {
+            tracing::warn!("live_routes: Clash API GET /connections skipped: {err}");
+            return;
+        }
+    };
+    let Ok(body) = resp.json::<Value>().await else {
+        return;
+    };
+    let Some(conns) = body.get("connections").and_then(|v| v.as_array()) else {
+        return;
+    };
+    let ids: Vec<String> = conns
+        .iter()
+        .filter_map(|conn| {
+            let id = conn
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 128
+                        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                })?;
+            let meta = conn.get("metadata");
+            let proc_path = meta
+                .and_then(|m| m.get("processPath"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let proc_name = meta
+                .and_then(|m| m.get("process"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
+            let is_full_path = |p: &str| p.contains('/') || p.contains('\\');
+            let unchanged_full_path = unchanged_processes
+                .iter()
+                .any(|p| is_full_path(p) && process_matches_rule(p, proc_path, proc_name));
+            let explicitly_changed = changed_processes.iter().any(|p| {
+                (!unchanged_full_path || is_full_path(p))
+                    && process_matches_rule(p, proc_path, proc_name)
+            });
+            let affected_by_default = default_changed
+                && !unchanged_processes
+                    .iter()
+                    .any(|p| process_matches_rule(p, proc_path, proc_name));
+            (explicitly_changed || affected_by_default).then(|| id.to_string())
+        })
+        .collect();
+
+    if ids.is_empty() {
+        return;
+    }
+
+    use futures_util::stream::{self, StreamExt};
+    let bail = std::sync::atomic::AtomicBool::new(false);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        stream::iter(ids)
+            .map(|id| {
+                let client = &client;
+                let auth = auth.as_str();
+                let bail = &bail;
+                async move {
+                    if bail.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let del_url = format!("{base_url}/connections/{id}");
+                    match client.delete(&del_url).header("Authorization", auth).send().await {
+                        Ok(r) if r.status().is_success() => {}
+                        Ok(r) => tracing::warn!(
+                            "live_routes: Clash API DELETE /connections/{id} returned HTTP {}",
+                            r.status()
+                        ),
+                        Err(err) => {
+                            tracing::warn!(
+                                "live_routes: Clash API DELETE /connections/{id} failed: {err}"
+                            );
+                            if err.is_connect() || err.is_timeout() {
+                                bail.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(16)
+            .for_each(|_| async {})
+            .await;
+    })
+    .await;
 }
 
 pub(crate) struct Update(Vec<(PathBuf, Vec<u8>, Vec<u8>)>);
@@ -298,5 +464,57 @@ mod tests {
         }).is_err());
         assert_eq!(std::fs::read(a).unwrap(), vec![1]);
         assert_eq!(std::fs::read(b).unwrap(), vec![3]);
+    }
+
+    #[tokio::test]
+    async fn targeted_clash_api_close_only_closes_changed_process_connections() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deleted_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let deleted_clone = deleted_paths.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break; };
+                let deleted = deleted_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("GET /connections ") {
+                        let body = r#"{"connections":[{"id":"conn-chrome","metadata":{"process":"chrome.exe","processPath":"C:\\Program Files\\Chrome\\chrome.exe"}},{"id":"../bad-id","metadata":{"process":"chrome.exe","processPath":"C:\\Program Files\\Chrome\\chrome.exe"}},{"id":"bad?q=1","metadata":{"process":"chrome.exe","processPath":"C:\\Program Files\\Chrome\\chrome.exe"}},{"id":"conn-ssh","metadata":{"process":"ssh.exe","processPath":"C:\\Windows\\System32\\OpenSSH\\ssh.exe"}}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("DELETE ") {
+                        let path = first_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                        deleted.lock().unwrap().push(path);
+                        let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        close_affected_connections_at(
+            &base,
+            "test-secret",
+            &["chrome.exe".to_string()],
+            false,
+            &["ssh.exe".to_string()],
+        )
+        .await;
+
+        let calls = deleted_paths.lock().unwrap().clone();
+        assert_eq!(calls, vec!["/connections/conn-chrome".to_string()]);
+        server.abort();
     }
 }

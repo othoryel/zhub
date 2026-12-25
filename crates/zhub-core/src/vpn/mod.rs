@@ -65,69 +65,6 @@ fn check_import_text_size(text: &str) -> ZhubResult<()> {
 const MAX_REDIRECTS: usize = 5;
 const SUBSCRIPTION_TIMEOUT_SECS: u64 = 15;
 
-static OVPN_ALLOWED: &[&str] = &[
-    "client",
-    "dev",
-    "dev-type",
-    "proto",
-    "remote",
-    "remote-random",
-    "resolv-retry",
-    "nobind",
-    "persist-key",
-    "persist-tun",
-    "remote-cert-tls",
-    "verify-x509-name",
-    "cipher",
-    "data-ciphers",
-    "data-ciphers-fallback",
-    "auth",
-    "auth-nocache",
-    "auth-user-pass",
-    "verb",
-    "mute",
-    "connect-retry",
-    "connect-retry-max",
-    "connect-timeout",
-    "tls-client",
-    "tls-version-min",
-    "tls-cipher",
-    "tls-ciphersuites",
-    "key-direction",
-    "reneg-sec",
-    "explicit-exit-notify",
-    "tun-mtu",
-    "mssfix",
-    "sndbuf",
-    "rcvbuf",
-    "ping",
-    "ping-restart",
-    "pull",
-    "route",
-    "route-ipv6",
-    "redirect-gateway",
-    "dhcp-option",
-    "ignore-unknown-option",
-];
-
-static OVPN_DROPPED: &[&str] = &["ignore-unknown-option"];
-
-static OVPN_INLINE_BLOCKS: &[&str] = &[
-    "<ca>",
-    "<cert>",
-    "<key>",
-    "<tls-auth>",
-    "<tls-crypt>",
-    "<tls-crypt-v2>",
-    "<auth-user-pass>",
-];
-
-static OVPN_DETECT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^\s*(?:client|remote\s)").expect("valid ovpn detect regex"));
-static OVPN_REMOTE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^remote\s+").expect("valid ovpn remote regex"));
-static OVPN_AUTH_LINE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^auth-user-pass[ \t]*$").expect("valid ovpn auth regex"));
 static SCHEME_START_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?im)^\s*(?:vless|vmess|trojan|ss|hysteria2|hy2|hysteria|tuic|anytls|wireguard|wg|awg|vpn|socks|socks5|socks4|socks4a|ssh)://",
@@ -593,7 +530,6 @@ fn parse_wireguard_uri(
         kind: "wireguard".to_string(),
         outbound: None,
         endpoint: Some(endpoint),
-        ovpn_config: None,
         awg_config: None,
         source_url: None,
         source_group: None,
@@ -729,7 +665,10 @@ fn parse_link(raw_link: &str) -> ZhubResult<VpnProfileSecret> {
     let mut default_alpn: Option<Vec<&str>> = None;
 
     if kind == "vmess" {
-        let decoded = decode64(&link[8..])?;
+        let Some((_, payload)) = link.split_once("://") else {
+            return Err(ZhubError::validation("vmess", "missing '://' in vmess URI"));
+        };
+        let decoded = decode64(payload)?;
         let v: Value = serde_json::from_str(&decoded)
             .map_err(|e| ZhubError::validation("vmess", format!("invalid JSON: {e}")))?;
         let obj = v
@@ -831,8 +770,12 @@ fn parse_link(raw_link: &str) -> ZhubResult<VpnProfileSecret> {
         if kind_norm == "ss"
             || matches!(kind_norm, "socks" | "socks5" | "socks4" | "socks4a")
         {
-            let scheme_prefix_len = kind.len() + 3; // "<scheme>://"
-            let after_scheme = &link[scheme_prefix_len..];
+            let Some((_, after_scheme)) = link.split_once("://") else {
+                return Err(ZhubError::validation(
+                    kind_norm,
+                    format!("missing '://' in {kind_norm} URI"),
+                ));
+            };
             let (before_frag, frag) = match after_scheme.split_once('#') {
                 Some((a, f)) => (a, Some(f)),
                 None => (after_scheme, None),
@@ -1253,7 +1196,6 @@ fn parse_link(raw_link: &str) -> ZhubResult<VpnProfileSecret> {
         kind: out_kind,
         outbound: Some(Value::Object(out)),
         endpoint: None,
-        ovpn_config: None,
         awg_config: None,
         source_url: None,
         source_group: None,
@@ -1486,7 +1428,6 @@ fn parse_wireguard(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
         kind: "wireguard".to_string(),
         outbound: None,
         endpoint: Some(endpoint),
-        ovpn_config: None,
         awg_config: None,
         source_url: None,
         source_group: None,
@@ -1844,7 +1785,6 @@ fn parse_amneziawg(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
         kind: "amneziawg".to_string(),
         outbound: None,
         endpoint: None,
-        ovpn_config: None,
         awg_config: Some(out),
         source_url: None,
         source_group: None,
@@ -2161,7 +2101,6 @@ fn parse_amnezia_vpn_uri(
                                     "password": password,
                                 })),
                                 endpoint: None,
-                                ovpn_config: None,
                                 awg_config: None,
                                 source_url: None,
                                 source_group: None,
@@ -2206,28 +2145,6 @@ fn parse_amnezia_vpn_uri(
                     }
                 }
             }
-            "amnezia-openvpn" | "amnezia-openvpn-cloak" => {
-                if let Some(sec) = container.get("openvpn") {
-                    if let Some(cfg_text) = extract_last_config(sec) {
-                        match sanitize_openvpn(&cfg_text) {
-                            Ok(clean) => profiles.push(VpnProfileSecret {
-                                id: Uuid::new_v4().simple().to_string(),
-                                name: truncate_name(&format!("{server_desc} (OpenVPN)")),
-                                kind: "openvpn".to_string(),
-                                outbound: None,
-                                endpoint: None,
-                                ovpn_config: Some(clean),
-                                awg_config: None,
-                                source_url: None,
-                                source_group: None,
-        awg_junk: None,
-        dns_server: None,
-                            }),
-                            Err(e) => rejected.push(format!("{cname}: {e}")),
-                        }
-                    }
-                }
-            }
             _ => {
                 // Unknown or auxiliary container (e.g. amnezia-dns); skip quietly
             }
@@ -2238,165 +2155,183 @@ fn parse_amnezia_vpn_uri(
     if profiles.is_empty() && rejected.is_empty() {
         return Err(ZhubError::validation(
             "amnezia",
-            "В контейнере vpn:// не найдено поддерживаемых профилей (AmneziaWG / WireGuard / Xray / OpenVPN)",
+            "В контейнере vpn:// не найдено поддерживаемых профилей (AmneziaWG / WireGuard / Xray)",
         ));
     }
 
     Ok((profiles, rejected))
 }
 
-fn shlex_split(line: &str) -> ZhubResult<Vec<String>> {
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let mut in_token = false;
-    let mut quote: Option<char> = None;
-    let mut chars = line.chars();
+const ALLOWED_SINGBOX_OUTBOUND_TYPES: &[&str] = &[
+    "vless",
+    "vmess",
+    "trojan",
+    "shadowsocks",
+    "hysteria2",
+    "hysteria",
+    "tuic",
+    "anytls",
+    "socks",
+    "http",
+    "ssh",
+    "wireguard",
+    "masque",
+];
 
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some(q) => {
-                if ch == q {
-                    quote = None;
-                } else if q == '"' && ch == '\\' {
-                    match chars.next() {
-                        Some(esc) => cur.push(esc),
-                        None => {
-                            return Err(ZhubError::validation(
-                                "openvpn",
-                                "trailing backslash in directive",
-                            ))
-                        }
-                    }
-                } else {
-                    cur.push(ch);
+fn has_insecure_tls_flag(val: &Value) -> bool {
+    match val {
+        Value::Object(map) => {
+            if let Some(tls) = map.get("tls").and_then(|v| v.as_object()) {
+                if tls.get("insecure").and_then(|v| v.as_bool()) == Some(true) {
+                    return true;
                 }
             }
-            None => match ch {
-                '\'' | '"' => {
-                    in_token = true;
-                    quote = Some(ch);
-                }
-                '\\' => {
-                    in_token = true;
-                    match chars.next() {
-                        Some(esc) => cur.push(esc),
-                        None => {
-                            return Err(ZhubError::validation(
-                                "openvpn",
-                                "trailing backslash in directive",
-                            ))
-                        }
-                    }
-                }
-                c if c.is_whitespace() => {
-                    if in_token {
-                        parts.push(std::mem::take(&mut cur));
-                        in_token = false;
-                    }
-                }
-                c => {
-                    in_token = true;
-                    cur.push(c);
-                }
-            },
+            map.values().any(has_insecure_tls_flag)
         }
+        Value::Array(items) => items.iter().any(has_insecure_tls_flag),
+        _ => false,
     }
-
-    if quote.is_some() {
-        return Err(ZhubError::validation(
-            "openvpn",
-            "unclosed quote in directive",
-        ));
-    }
-    if in_token {
-        parts.push(cur);
-    }
-    Ok(parts)
 }
 
-fn sanitize_openvpn(text: &str) -> ZhubResult<String> {
-    // Native OpenVPN accepts a UTF-8 byte-order mark at the start of a file.
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let allowed: HashSet<&str> = OVPN_ALLOWED.iter().copied().collect();
-    let dropped: HashSet<&str> = OVPN_DROPPED.iter().copied().collect();
+/// Validates security properties of a backup-imported profile without requiring
+/// legacy native AWG fixtures to already include all runtime fields at restore time.
+pub(crate) fn validate_backup_profile_security(profile: &VpnProfileSecret) -> ZhubResult<()> {
+    struct ZeroizeJsonGuard(Value);
+    impl Drop for ZeroizeJsonGuard {
+        fn drop(&mut self) {
+            crate::types::zeroize_json_value(&mut self.0);
+        }
+    }
 
-    let mut result = Vec::new();
-    let mut active_block: Option<String> = None;
-    let mut has_dev = false;
+    if let Some(awg) = profile.awg_config.as_deref() {
+        for raw in awg.lines() {
+            let line = raw.trim_start_matches('\u{feff}').trim();
+            if let Some((k, _)) = line.split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                if matches!(key.as_str(), "preup" | "postup" | "predown" | "postdown" | "saveconfig") {
+                    return Err(ZhubError::Security(format!(
+                        "disallowed AmneziaWG hook in profile: {key}"
+                    )));
+                }
+            }
+        }
+    }
 
-    for (index, raw) in text.lines().enumerate() {
-        let line_number = index + 1;
-        let line = raw.trim();
-        if let Some(ref block) = active_block {
-            result.push(raw.to_string());
-            if line == format!("</{block}>") {
-                active_block = None;
-            }
-            continue;
-        }
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if line.starts_with('<') {
-            if !OVPN_INLINE_BLOCKS.contains(&line) {
-                return Err(ZhubError::Security(format!(
-                    "unsupported OpenVPN inline block on line {line_number}"
-                )));
-            }
-            active_block = Some(line[1..line.len() - 1].to_string());
-            result.push(raw.to_string());
-            continue;
-        }
-        let parts = shlex_split(line)?;
-        let Some(first) = parts.first() else {
-            continue;
-        };
-        let key = first.strip_prefix("--").unwrap_or(first.as_str());
-        if !allowed.contains(key) {
+    for (label, raw) in [
+        ("outbound", profile.outbound.as_ref()),
+        ("endpoint", profile.endpoint.as_ref()),
+    ] {
+        let Some(value) = raw else { continue };
+        let obj = value.as_object().ok_or_else(|| {
+            ZhubError::Security(format!("VPN profile {label} must be a JSON object"))
+        })?;
+        let out_type = obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_else(|| {
+                if label == "outbound" && profile.kind.eq_ignore_ascii_case("masque") {
+                    "masque"
+                } else {
+                    ""
+                }
+            });
+        if !ALLOWED_SINGBOX_OUTBOUND_TYPES.contains(&out_type) {
             return Err(ZhubError::Security(format!(
-                "OpenVPN directive on line {line_number} is not allowed; use inline certificates"
+                "unsupported or disallowed VPN {label} type: {out_type:?}"
             )));
         }
-        if key == "auth-user-pass" && parts.len() != 1 {
+        let mut copy = ZeroizeJsonGuard(value.clone());
+        sanitize_and_reject_path_fields(&mut copy.0)?;
+        if has_insecure_tls_flag(&copy.0) {
             return Err(ZhubError::Security(
-                "external auth-user-pass file is not allowed; use inline <auth-user-pass>"
+                "insecure TLS verification (tls.insecure=true) is not allowed in VPN profiles"
                     .to_string(),
             ));
         }
-        if dropped.contains(key) {
-            continue;
+        if out_type == "shadowsocks" {
+            if let Some(plugin_val) = obj.get("plugin") {
+                if let Some(plugin_str) = plugin_val.as_str() {
+                    if !plugin_str.trim().is_empty() {
+                        let opts = obj.get("plugin_opts").and_then(|v| v.as_str());
+                        validate_and_normalize_ss_plugin(plugin_str, opts)?;
+                    }
+                } else if !plugin_val.is_null() {
+                    return Err(ZhubError::Security(
+                        "Shadowsocks plugin must be a string".to_string(),
+                    ));
+                }
+            }
         }
-        if key == "dev" {
-            has_dev = true;
+    }
+
+    if let Some(dns) = profile
+        .dns_server
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if dns.chars().any(|c| c.is_whitespace() || c.is_control())
+            || dns.parse::<std::net::IpAddr>().is_err()
+        {
+            return Err(ZhubError::validation(
+                "vpn.dns_server",
+                "DNS server must be a valid IP address",
+            ));
         }
-        result.push(line.to_string());
     }
 
-    if active_block.is_some() {
-        return Err(ZhubError::validation(
-            "openvpn",
-            "unclosed inline block in OpenVPN config",
-        ));
+    if let Some(src) = profile
+        .source_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if src.chars().any(|c| c.is_control()) {
+            return Err(ZhubError::validation(
+                "vpn.source_url",
+                "subscription source URL contains control characters",
+            ));
+        }
+        let parsed = Url::parse(src)
+            .map_err(|_| ZhubError::validation("vpn.source_url", "invalid source URL"))?;
+        let is_local_http = parsed.scheme() == "http"
+            && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+        if parsed.scheme() != "https" && !is_local_http {
+            return Err(ZhubError::Security(
+                "VPN profile source_url must use HTTPS".to_string(),
+            ));
+        }
     }
 
-    if !has_dev {
-        result.push("dev tun".to_string());
-    }
+    Ok(())
+}
 
-    let clean = format!("{}\n", result.join("\n"));
-    if !OVPN_REMOTE_RE.is_match(&clean) {
-        return Err(ZhubError::validation(
-            "openvpn",
-            "OpenVPN config is missing a 'remote' directive",
-        ));
+fn is_internal_local_split_profile(profile: &VpnProfileSecret) -> bool {
+    profile.id.is_empty()
+        && profile.kind == "local-split"
+        && profile.endpoint.is_none()
+        && profile.awg_config.is_none()
+        && profile
+            .outbound
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .is_some_and(|obj| {
+                obj.len() == 1 && obj.get("type").and_then(|v| v.as_str()) == Some("direct")
+            })
+}
+
+/// Validates a saved or backup-imported `VpnProfileSecret` before storing or
+/// passing it to `sing-box` / native VPN engines.
+pub(crate) fn validate_saved_profile_secret(profile: &VpnProfileSecret) -> ZhubResult<()> {
+    if is_internal_local_split_profile(profile) {
+        return Ok(());
     }
-    if OVPN_AUTH_LINE_RE.is_match(&clean) && !clean.contains("<auth-user-pass>") {
-        return Err(ZhubError::validation(
-            "openvpn",
-            "auth-user-pass requires an inline <auth-user-pass> block",
-        ));
+    validate_backup_profile_security(profile)?;
+    if profile.kind.eq_ignore_ascii_case("amneziawg") {
+        return validate_saved_native_profile(profile);
     }
-    Ok(clean)
+    Ok(())
 }
 
 /// A stored native profile can originate from a legacy state or backup, not
@@ -2413,11 +2348,6 @@ pub(crate) fn validate_saved_native_profile(profile: &VpnProfileSecret) -> ZhubR
         parse_amneziawg(config, &profile.name)
             .map(|_| ())
             .map_err(|_| bad("AmneziaWG", "Check the Interface, Peer, endpoint and allowed routes."))
-    } else if profile.kind.eq_ignore_ascii_case("openvpn") {
-        let config = profile.ovpn_config.as_deref().unwrap_or("");
-        sanitize_openvpn(config)
-            .map(|_| ())
-            .map_err(|_| bad("OpenVPN", "Check the remote directive and inline blocks."))
     } else {
         Ok(())
     }
@@ -2449,6 +2379,7 @@ mod subscription;
 mod singbox;
 mod backup;
 pub use subscription::*;
+pub(crate) use subscription::{fetch_subscription_with_meta_scoped, import_smart_with_meta_scoped};
 pub use singbox::*;
 pub use backup::*;
 pub(crate) use singbox::{is_windows_abs_path, normalize_rule_process_for_platform};

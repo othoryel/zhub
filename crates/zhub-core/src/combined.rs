@@ -440,7 +440,6 @@ pub(crate) fn local_profile() -> VpnProfileSecret {
         outbound: Some(json!({"type":"direct"})),
         endpoint: None,
         awg_config: None,
-        ovpn_config: None,
         source_url: None,
         source_group: None,
         awg_junk: None,
@@ -487,7 +486,7 @@ pub(crate) fn vpn_only(
     domain_rules: Vec<DomainRouteRule>,
     fallback: &str,
 ) -> ZhubResult<Value> {
-    if matches!(profile.kind.as_str(), "openvpn" | "amneziawg") && !domain_rules.is_empty() {
+    if profile.kind == "amneziawg" && !domain_rules.is_empty() {
         return Err(ZhubError::validation(
             "combined_profile",
             "Domain routing requires a sing-box profile",
@@ -658,7 +657,7 @@ pub(crate) async fn prepare(
     domain_rules: Vec<DomainRouteRule>,
     default_route: &str,
 ) -> ZhubResult<(Value, CaptureScope)> {
-    if matches!(profile.kind.as_str(), "openvpn" | "amneziawg")
+    if profile.kind == "amneziawg"
         || (profile.outbound.is_none() && profile.endpoint.is_none())
     {
         return Err(ZhubError::validation(
@@ -925,9 +924,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn combined_domain_openvpn_profile_is_rejected() {
+    async fn combined_domain_amneziawg_profile_is_rejected() {
         let mut profile = sample();
-        profile.kind = "openvpn".into();
+        profile.kind = "amneziawg".into();
         let err = prepare(
             &profile,
             vec![],
@@ -1116,12 +1115,10 @@ mod tests {
         assert!(prepare(&profile, vec![rule("chat", "vpn")], vec![], "vpn")
             .await
             .is_ok());
-        for kind in ["amneziawg", "openvpn"] {
-            profile.kind = kind.into();
-            assert!(prepare(&profile, vec![rule("chat", "vpn")], vec![], "zapret")
-                .await
-                .is_err());
-        }
+        profile.kind = "amneziawg".into();
+        assert!(prepare(&profile, vec![rule("chat", "vpn")], vec![], "zapret")
+            .await
+            .is_err());
     }
 
     #[cfg(windows)]

@@ -45,6 +45,12 @@ pub fn read_user_exclude_domains(paths: &AppPaths) -> Vec<String> {
         .collect()
 }
 
+fn is_safe_hostlist_domain(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('#')
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// Persists only user-owned exclude domains so runtime merges stay reversible.
 pub fn write_user_exclude_domains(paths: &AppPaths, domains: &[String]) -> ZhubResult<()> {
     paths.ensure_dirs()?;
@@ -52,7 +58,7 @@ pub fn write_user_exclude_domains(paths: &AppPaths, domains: &[String]) -> ZhubR
     let mut clean = Vec::new();
     for raw in domains {
         let trimmed = raw.trim().to_ascii_lowercase();
-        if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+        if is_safe_hostlist_domain(&trimmed) && seen.insert(trimmed.clone()) {
             clean.push(trimmed);
         }
     }
@@ -908,7 +914,10 @@ pub fn parse_game_server_address(raw: &str) -> ZhubResult<(String, u16)> {
     }
 
     // Strip leading "connect " (case-insensitive)
-    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("connect") {
+    if s.as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"connect"))
+    {
         let rest = &s[7..];
         if rest.starts_with(char::is_whitespace) {
             s = rest.trim_start();
@@ -1080,7 +1089,7 @@ pub fn apply_game_settings_to_disk(
         let mut out = Vec::new();
         for item in items {
             let trimmed = item.trim().to_ascii_lowercase();
-            if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+            if is_safe_hostlist_domain(&trimmed) && seen.insert(trimmed.clone()) {
                 out.push(trimmed);
             }
         }
@@ -2297,5 +2306,30 @@ mod tests {
             std::fs::read_to_string(paths.lists_dir.join("zapret-hosts-user-exclude.txt")).unwrap();
         assert!(!merged_off.lines().any(|l| l == "faceit.com"));
         assert!(merged_off.lines().any(|l| l == "my-manual-direct.example"));
+    }
+
+    #[test]
+    fn parse_game_server_address_handles_cyrillic_without_panicking() {
+        let _ = parse_game_server_address("сервер:27015");
+        let _ = parse_game_server_address("пример.рф");
+    }
+
+    #[test]
+    fn write_user_exclude_domains_strips_injected_lines_and_comments() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(dir.path());
+        paths.ensure_dirs().unwrap();
+        write_user_exclude_domains(
+            &paths,
+            &[
+                "valid.example".to_string(),
+                "bad.example\nevil.example".to_string(),
+                "#comment".to_string(),
+                "has space.example".to_string(),
+            ],
+        )
+        .unwrap();
+        let content = std::fs::read_to_string(paths.lists_dir.join(USER_EXCLUDE_FILE)).unwrap();
+        assert_eq!(content, "valid.example\n");
     }
 }

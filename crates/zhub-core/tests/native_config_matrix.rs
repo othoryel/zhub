@@ -92,55 +92,6 @@ fn native_awg_rejects_missing_routes_endpoint_and_extra_peer_without_starting_it
     }
 }
 
-#[test]
-fn openvpn_native_and_legacy_normalize_once_after_persistence() {
-    // Includes both the legacy minimum and a profile with an opaque inline
-    // certificate placeholder. This tests parsing, never authentication.
-    for source in [
-        "client\nremote 192.0.2.1 1194\n",
-        "# exported\r\nclient\r\ndev tun\r\nproto udp\r\nremote 192.0.2.1 1194\r\n<ca>\r\nTEST-ONLY\r\n</ca>\r\n",
-    ] {
-        let stored = persisted(&one(source));
-        assert_eq!(stored.kind, "openvpn");
-        let canonical = stored.ovpn_config.as_deref().unwrap();
-        let reread = one(canonical);
-        assert!(reread.ovpn_config.as_deref() == Some(canonical));
-        assert!(canonical.lines().any(|line| line == "dev tun"));
-        assert!(canonical.lines().any(|line| line == "remote 192.0.2.1 1194"));
-        if source.contains("TEST-ONLY") {
-            assert!(canonical.contains("<ca>\nTEST-ONLY\n</ca>"));
-        }
-    }
-}
-
-#[test]
-fn openvpn_rejects_incomplete_native_configuration_before_launch() {
-    for invalid in [
-        "client\ndev tun\n",
-        "client\nremote 192.0.2.1 1194\n<ca>\nTEST-ONLY\n",
-        "client\nremote 192.0.2.1 1194\nunsupported_fixture_setting enabled\n",
-    ] {
-        assert!(rejected(invalid));
-    }
-}
-
-#[test]
-fn openvpn_manual_errors_report_line_without_echoing_unrecognized_input() {
-    let marker = "protected-fixture-marker";
-    for (bad, category) in [
-        (format!("<{marker}>"), "inline block"),
-        (format!("--{marker} example"), "directive"),
-    ] {
-        let source = format!("client\n# fixture note\nremote 192.0.2.1 1194\n{bad}\n");
-        let err = match import_profiles_report(&source, None) {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("unknown input must not be accepted"),
-        };
-        assert!(err.contains(category) && err.contains("line 4"));
-        assert!(!err.contains(marker));
-    }
-}
-
 #[tokio::test]
 async fn base64_native_ini_without_intro_comment_uses_same_importer_as_commented_ini() {
     use zhub_core::vpn::import_smart_with_meta;
@@ -220,17 +171,6 @@ async fn offline_profile_count_and_unicode_group_boundaries() {
     assert!(import_smart_with_meta(&links.join("\n"), None)
         .await
         .is_err());
-}
-
-#[test]
-fn existing_openvpn_utf8_bom_is_valid_native_text() {
-    let source = "\u{feff}client\r\nremote 192.0.2.1 1194\r\n";
-    let p = one(source);
-    assert_eq!(p.kind, "openvpn");
-    let clean = p.ovpn_config.as_deref().unwrap();
-    assert!(clean.starts_with("client\n") && clean.contains("remote 192.0.2.1 1194"));
-    // A BOM placed inside a directive is not a valid leading signature.
-    assert!(rejected("client\n\u{feff}remote 192.0.2.1 1194\n"));
 }
 
 #[test]

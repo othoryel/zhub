@@ -168,6 +168,8 @@ pub struct SubProxySyncPayload {
 #[derive(Debug, Clone)]
 struct CachedUpstreamResponse {
     fetched_at: Instant,
+    entry_hwid: String,
+    entry_url: String,
     status_code: u16,
     reason: String,
     headers: Vec<(String, String)>,
@@ -202,6 +204,7 @@ struct RunningCapture {
 pub struct SubProxyManager {
     config_path: PathBuf,
     config: Arc<RwLock<SubProxyConfig>>,
+    save_lock: Arc<AsyncMutex<()>>,
     cache: ResponseCache,
     listener: AsyncMutex<Option<RunningListener>>,
     capture: AsyncMutex<Option<RunningCapture>>,
@@ -231,7 +234,7 @@ pub fn generate_random_hwid() -> String {
 }
 
 fn generate_token() -> String {
-    let mut bytes = [0u8; 8];
+    let mut bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
@@ -287,6 +290,7 @@ impl SubProxyManager {
         Arc::new(Self {
             config_path,
             config: Arc::new(RwLock::new(loaded)),
+            save_lock: Arc::new(AsyncMutex::new(())),
             cache: Arc::new(RwLock::new(HashMap::new())),
             listener: AsyncMutex::new(None),
             capture: AsyncMutex::new(None),
@@ -297,9 +301,19 @@ impl SubProxyManager {
         !self.config.read().await.entries.is_empty()
     }
 
-    async fn save_config(&self, cfg: &SubProxyConfig) -> ZhubResult<()> {
-        let json = serde_json::to_string_pretty(cfg)?;
-        crate::platform::atomic_write_bytes(&self.config_path, json.as_bytes(), true)?;
+    async fn mutate_and_save_config<F>(&self, mutate: F) -> ZhubResult<()>
+    where
+        F: FnOnce(&mut SubProxyConfig) -> ZhubResult<()>,
+    {
+        let _save_guard = self.save_lock.lock().await;
+        let mut next = self.config.read().await.clone();
+        mutate(&mut next)?;
+        let save_path = self.config_path.clone();
+        let to_write = next.clone();
+        tokio::task::spawn_blocking(move || save_config_sync(&save_path, &to_write))
+            .await
+            .map_err(|e| ZhubError::Platform(format!("sub_proxy save task failed: {e}")))??;
+        *self.config.write().await = next;
         Ok(())
     }
 
@@ -394,6 +408,11 @@ impl SubProxyManager {
         }
     }
 
+    pub async fn active_port(&self) -> Option<u16> {
+        let guard = self.listener.lock().await;
+        guard.as_ref().map(|l| l.port)
+    }
+
     pub async fn active_spoof_identity(&self) -> Option<DeviceIdentity> {
         let cfg = self.config.read().await;
         if !cfg.spoof_enabled {
@@ -423,18 +442,17 @@ impl SubProxyManager {
         if id.captured_at == 0 {
             id.captured_at = now_unix_secs();
         }
-        {
-            let mut cfg = self.config.write().await;
+        self.mutate_and_save_config(|cfg| {
             cfg.spoof_identity = Some(id);
             cfg.spoof_enabled = enabled;
-            self.save_config(&cfg).await?;
-        }
+            Ok(())
+        })
+        .await?;
         Ok(self.status().await)
     }
 
     pub async fn set_spoof_enabled(&self, enabled: bool) -> ZhubResult<SubProxyStatus> {
-        {
-            let mut cfg = self.config.write().await;
+        self.mutate_and_save_config(|cfg| {
             if enabled && cfg.spoof_identity.is_none() {
                 return Err(ZhubError::validation(
                     "spoof_enabled",
@@ -442,18 +460,19 @@ impl SubProxyManager {
                 ));
             }
             cfg.spoof_enabled = enabled;
-            self.save_config(&cfg).await?;
-        }
+            Ok(())
+        })
+        .await?;
         Ok(self.status().await)
     }
 
     pub async fn clear_spoof_identity(&self) -> ZhubResult<SubProxyStatus> {
-        {
-            let mut cfg = self.config.write().await;
+        self.mutate_and_save_config(|cfg| {
             cfg.spoof_identity = None;
             cfg.spoof_enabled = false;
-            self.save_config(&cfg).await?;
-        }
+            Ok(())
+        })
+        .await?;
         Ok(self.status().await)
     }
 
@@ -482,6 +501,7 @@ impl SubProxyManager {
         }));
 
         let config_arc = Arc::clone(&self.config);
+        let save_lock_arc = Arc::clone(&self.save_lock);
         let config_path = self.config_path.clone();
         let runtime_clone = Arc::clone(&runtime);
         let token_clone = token.clone();
@@ -492,6 +512,7 @@ impl SubProxyManager {
                 listener,
                 token_clone,
                 config_arc,
+                save_lock_arc,
                 config_path,
                 runtime_clone,
                 shutdown_tx_clone,
@@ -664,11 +685,11 @@ impl SubProxyManager {
         };
         let created_id = entry.id.clone();
 
-        {
-            let mut cfg = self.config.write().await;
+        self.mutate_and_save_config(|cfg| {
             cfg.entries.insert(0, entry);
-            self.save_config(&cfg).await?;
-        }
+            Ok(())
+        })
+        .await?;
 
         self.ensure_running().await?;
         let status = self.status().await;
@@ -691,40 +712,42 @@ impl SubProxyManager {
         custom_hwid: Option<String>,
     ) -> ZhubResult<SubProxyStatus> {
         let new_hwid = normalize_hwid(custom_hwid)?;
-        {
-            let mut cfg = self.config.write().await;
+        let id_for_mut = id.clone();
+        self.mutate_and_save_config(|cfg| {
             let entry = cfg
                 .entries
                 .iter_mut()
-                .find(|e| e.id == id)
+                .find(|e| e.id == id_for_mut)
                 .ok_or_else(|| ZhubError::validation("id", "Прокси-ссылка не найдена."))?;
             entry.hwid = new_hwid;
-            self.save_config(&cfg).await?;
-        }
+            Ok(())
+        })
+        .await?;
         self.cache.write().await.remove(&id);
         Ok(self.status().await)
     }
 
     pub async fn delete_proxy(&self, id: String) -> ZhubResult<SubProxyStatus> {
-        {
-            let mut cfg = self.config.write().await;
+        let id_for_mut = id.clone();
+        self.mutate_and_save_config(|cfg| {
             let before = cfg.entries.len();
-            cfg.entries.retain(|e| e.id != id);
+            cfg.entries.retain(|e| e.id != id_for_mut);
             if cfg.entries.len() == before {
                 return Err(ZhubError::validation("id", "Прокси-ссылка не найдена."));
             }
-            self.save_config(&cfg).await?;
-        }
+            Ok(())
+        })
+        .await?;
         self.cache.write().await.remove(&id);
         Ok(self.status().await)
     }
 
     pub async fn set_allow_lan(&self, allow_lan: bool) -> ZhubResult<SubProxyStatus> {
-        {
-            let mut cfg = self.config.write().await;
+        self.mutate_and_save_config(|cfg| {
             cfg.allow_lan = allow_lan;
-            self.save_config(&cfg).await?;
-        }
+            Ok(())
+        })
+        .await?;
         self.ensure_running().await?;
         Ok(self.status().await)
     }
@@ -1027,8 +1050,29 @@ async fn handle_connection(
         && accept_html
         && is_likely_browser_without_hwid(&req_hwid, &req_ua)
     {
-        let host = validate_request_host(&req_host)
-            .unwrap_or_else(|| format!("127.0.0.1:{local_port}"));
+        let allow_lan = config.read().await.allow_lan;
+        let lan_ip = if allow_lan { detect_lan_ipv4() } else { None };
+        let candidate_host = validate_request_host(&req_host);
+        let is_allowed_host = candidate_host.as_deref().is_some_and(|h| {
+            let bare = if let Some(rest) = h.strip_prefix('[') {
+                rest.split_once(']').map(|(ip, _)| ip).unwrap_or(h)
+            } else {
+                h.rsplit_once(':').map(|(ip, _)| ip).unwrap_or(h)
+            };
+            matches!(bare, "127.0.0.1" | "localhost" | "::1")
+                || (allow_lan
+                    && (lan_ip.as_deref().is_some_and(|lan| bare == lan)
+                        || bare
+                            .parse::<std::net::Ipv4Addr>()
+                            .is_ok_and(|ip| ip.is_private() || ip.is_link_local())))
+        });
+        let host = if is_allowed_host {
+            candidate_host.unwrap_or_else(|| format!("127.0.0.1:{local_port}"))
+        } else if let Some(lan) = lan_ip {
+            format!("{lan}:{local_port}")
+        } else {
+            format!("127.0.0.1:{local_port}")
+        };
         let sub_url = format!("http://{host}/sub/{token}");
         let html = build_browser_sub_helper_html(&entry.name, &sub_url);
         let resp = format!(
@@ -1042,11 +1086,16 @@ async fn handle_connection(
     }
 
     // Serve fresh 15s cache so HEAD + GET preflights (Hiddify / V2RayTun) hit upstream only once.
+    // Match both HWID and upstream URL so a concurrent HWID update never serves stale data.
     let cached = {
         let guard = cache.read().await;
         guard
             .get(token)
-            .filter(|c| c.fetched_at.elapsed() < Duration::from_secs(RESPONSE_CACHE_TTL_SECS))
+            .filter(|c| {
+                c.fetched_at.elapsed() < Duration::from_secs(RESPONSE_CACHE_TTL_SECS)
+                    && c.entry_hwid == entry.hwid
+                    && c.entry_url == entry.source_url
+            })
             .cloned()
     };
 
@@ -1055,28 +1104,40 @@ async fn handle_connection(
         None => match fetch_upstream(&entry).await {
             Ok((status_code, reason, headers, body)) => {
                 if (200..300).contains(&status_code) {
-                    let mut guard = cache.write().await;
-                    let ttl = Duration::from_secs(RESPONSE_CACHE_TTL_SECS);
-                    guard.retain(|_, v| v.fetched_at.elapsed() < ttl);
-                    if guard.len() >= MAX_CACHE_ENTRIES && !guard.contains_key(token) {
-                        if let Some(oldest_key) = guard
-                            .iter()
-                            .min_by_key(|(_, v)| v.fetched_at)
-                            .map(|(k, _)| k.clone())
-                        {
-                            guard.remove(&oldest_key);
+                    let still_matches = {
+                        let cfg = config.read().await;
+                        cfg.entries.iter().any(|e| {
+                            ct_str_eq(&e.id, token)
+                                && e.hwid == entry.hwid
+                                && e.source_url == entry.source_url
+                        })
+                    };
+                    if still_matches {
+                        let mut guard = cache.write().await;
+                        let ttl = Duration::from_secs(RESPONSE_CACHE_TTL_SECS);
+                        guard.retain(|_, v| v.fetched_at.elapsed() < ttl);
+                        if guard.len() >= MAX_CACHE_ENTRIES && !guard.contains_key(token) {
+                            if let Some(oldest_key) = guard
+                                .iter()
+                                .min_by_key(|(_, v)| v.fetched_at)
+                                .map(|(k, _)| k.clone())
+                            {
+                                guard.remove(&oldest_key);
+                            }
                         }
+                        guard.insert(
+                            token.to_string(),
+                            CachedUpstreamResponse {
+                                fetched_at: Instant::now(),
+                                entry_hwid: entry.hwid.clone(),
+                                entry_url: entry.source_url.clone(),
+                                status_code,
+                                reason: reason.clone(),
+                                headers: headers.clone(),
+                                body: body.clone(),
+                            },
+                        );
                     }
-                    guard.insert(
-                        token.to_string(),
-                        CachedUpstreamResponse {
-                            fetched_at: Instant::now(),
-                            status_code,
-                            reason: reason.clone(),
-                            headers: headers.clone(),
-                            body: body.clone(),
-                        },
-                    );
                 }
                 Ok((status_code, reason, headers, body))
             }
@@ -1246,6 +1307,7 @@ async fn run_capture_loop(
     listener: TcpListener,
     token: String,
     config: Arc<RwLock<SubProxyConfig>>,
+    save_lock: Arc<AsyncMutex<()>>,
     config_path: PathBuf,
     runtime: Arc<RwLock<CaptureRuntimeState>>,
     shutdown_tx: watch::Sender<bool>,
@@ -1278,12 +1340,13 @@ async fn run_capture_loop(
                         };
                         let tok = token.clone();
                         let cfg = Arc::clone(&config);
+                        let sl = Arc::clone(&save_lock);
                         let cfg_path = config_path.clone();
                         let rt = Arc::clone(&runtime);
                         let tx = shutdown_tx.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let _ = handle_capture_connection(stream, peer, &tok, cfg, cfg_path, rt, tx).await;
+                            let _ = handle_capture_connection(stream, peer, &tok, cfg, sl, cfg_path, rt, tx).await;
                         });
                     }
                     Err(e) => {
@@ -1301,6 +1364,7 @@ async fn handle_capture_connection(
     peer: SocketAddr,
     expected_token: &str,
     config: Arc<RwLock<SubProxyConfig>>,
+    save_lock: Arc<AsyncMutex<()>>,
     config_path: PathBuf,
     runtime: Arc<RwLock<CaptureRuntimeState>>,
     shutdown_tx: watch::Sender<bool>,
@@ -1418,20 +1482,54 @@ async fn handle_capture_connection(
     };
     id.label = build_identity_label(&id);
 
-    let cfg_snapshot = {
-        let mut cfg = config.write().await;
-        cfg.spoof_identity = Some(id.clone());
-        cfg.spoof_enabled = true;
-        cfg.clone()
-    };
-    let save_path = config_path.clone();
-    let _ = tokio::task::spawn_blocking(move || save_config_sync(&save_path, &cfg_snapshot)).await;
-    {
-        let mut rt = runtime.write().await;
-        rt.captured = Some(id);
-        rt.active = false;
-        rt.last_browser_hit = None;
+    // Serialize config persistence via save_lock without holding config.write() across
+    // blocking disk I/O so concurrent /sub/{token} readers are never stalled.
+    let mut rt = runtime.write().await;
+    if !rt.active || *shutdown_tx.borrow() {
+        drop(rt);
+        let body = "Capture session is no longer active";
+        let resp = format!(
+            "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            if method == "HEAD" { "" } else { body }
+        );
+        let _ = write_half.write_all(resp.as_bytes()).await;
+        let _ = write_half.flush().await;
+        return Ok(());
     }
+    let save_res = {
+        let _save_guard = save_lock.lock().await;
+        let mut next_cfg = config.read().await.clone();
+        next_cfg.spoof_identity = Some(id.clone());
+        next_cfg.spoof_enabled = true;
+        let to_write = next_cfg.clone();
+        let save_path = config_path.clone();
+        let res = tokio::task::spawn_blocking(move || save_config_sync(&save_path, &to_write))
+            .await
+            .map_err(|e| ZhubError::Platform(format!("capture save task failed: {e}")))
+            .and_then(|r| r);
+        if res.is_ok() {
+            *config.write().await = next_cfg;
+        }
+        res
+    };
+    if let Err(err) = save_res {
+        drop(rt);
+        tracing::warn!("sub_proxy: failed to persist captured identity: {err}");
+        let body = "Failed to save captured device profile";
+        let resp = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            if method == "HEAD" { "" } else { body }
+        );
+        let _ = write_half.write_all(resp.as_bytes()).await;
+        let _ = write_half.flush().await;
+        return Err(std::io::Error::other(err.to_string()));
+    }
+    rt.captured = Some(id);
+    rt.active = false;
+    rt.last_browser_hit = None;
+    drop(rt);
 
     let resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nProfile-Title: base64:Wkh1YiBPSyAoZGVsZXRlIG1lKQ==\r\nSubscription-Userinfo: upload=0; download=0; total=1073741824; expire=0\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
@@ -1520,7 +1618,15 @@ async fn validate_upstream_resolved_ips(url: &Url) -> Result<(), String> {
     Ok(())
 }
 
-struct SafeUpstreamResolver;
+pub(crate) fn is_disallowed_upstream_ip_pub(ip: IpAddr) -> bool {
+    is_disallowed_upstream_ip(ip)
+}
+
+pub(crate) fn validate_upstream_url_host_pub(url: &Url) -> Result<(), String> {
+    validate_upstream_url_host(url)
+}
+
+pub(crate) struct SafeUpstreamResolver;
 
 impl reqwest::dns::Resolve for SafeUpstreamResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
@@ -1558,18 +1664,9 @@ fn shared_upstream_client() -> Result<&'static reqwest::Client, String> {
     CLIENT
         .get_or_init(|| {
             crate::init_crypto_provider();
-            let redirect_policy = Policy::custom(|attempt| {
-                if attempt.previous().len() >= MAX_REDIRECTS {
-                    return attempt.error("too many redirects");
-                }
-                if let Err(msg) = validate_upstream_url_host(attempt.url()) {
-                    return attempt.error(msg);
-                }
-                attempt.follow()
-            });
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(UPSTREAM_TIMEOUT_SECS))
-                .redirect(redirect_policy)
+                .redirect(Policy::none())
                 .dns_resolver(Arc::new(SafeUpstreamResolver))
                 .build()
                 .map_err(|e| format!("HTTP client error: {e}"))
@@ -1578,45 +1675,89 @@ fn shared_upstream_client() -> Result<&'static reqwest::Client, String> {
         .map_err(Clone::clone)
 }
 
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str().map(|h| h.to_ascii_lowercase())
+            == b.host_str().map(|h| h.to_ascii_lowercase())
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
 async fn fetch_upstream(
     entry: &SubProxyEntry,
 ) -> Result<(u16, String, Vec<(String, String)>, Vec<u8>), String> {
     crate::init_crypto_provider();
-    let parsed = Url::parse(&entry.source_url).map_err(|e| format!("invalid upstream URL: {e}"))?;
-    validate_upstream_resolved_ips(&parsed).await?;
+    let initial_url =
+        Url::parse(&entry.source_url).map_err(|e| format!("invalid upstream URL: {e}"))?;
+    validate_upstream_resolved_ips(&initial_url).await?;
 
     let client = shared_upstream_client()?;
+    let mut current_url = initial_url.clone();
+    let mut send_custom_headers = true;
+    let mut resp = None;
 
-    let mut req = client
-        .get(parsed)
-        .header("User-Agent", &entry.user_agent)
-        .header("Accept", "*/*")
-        .header("x-hwid", &entry.hwid)
-        .header("x-device-os", &entry.device_os)
-        .header("x-ver-os", &entry.ver_os)
-        .header("x-device-model", &entry.device_model);
+    for hop in 0..=MAX_REDIRECTS {
+        let mut req = client
+            .get(current_url.clone())
+            .header("User-Agent", &entry.user_agent)
+            .header("Accept", "*/*");
 
-    for (k, v) in &entry.extra_headers {
-        let lower = k.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "user-agent"
-                | "accept"
-                | "host"
-                | "x-hwid"
-                | "x-device-os"
-                | "x-ver-os"
-                | "x-device-model"
-        ) {
+        if send_custom_headers {
+            req = req
+                .header("x-hwid", &entry.hwid)
+                .header("x-device-os", &entry.device_os)
+                .header("x-ver-os", &entry.ver_os)
+                .header("x-device-model", &entry.device_model);
+
+            for (k, v) in &entry.extra_headers {
+                let lower = k.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "user-agent"
+                        | "accept"
+                        | "host"
+                        | "x-hwid"
+                        | "x-device-os"
+                        | "x-ver-os"
+                        | "x-device-model"
+                ) {
+                    continue;
+                }
+                req = req.header(k.as_str(), v.as_str());
+            }
+        }
+
+        let r = req
+            .send()
+            .await
+            .map_err(|e| format!("upstream fetch failed: {e}"))?;
+
+        if r.status().is_redirection() {
+            if hop == MAX_REDIRECTS {
+                return Err("too many redirects".to_string());
+            }
+            let Some(loc) = r.headers().get(reqwest::header::LOCATION) else {
+                resp = Some(r);
+                break;
+            };
+            let loc_str = loc
+                .to_str()
+                .map_err(|_| "invalid redirect Location header".to_string())?;
+            let next_url = current_url
+                .join(loc_str)
+                .map_err(|e| format!("invalid redirect URL: {e}"))?;
+            validate_upstream_resolved_ips(&next_url).await?;
+            if !same_origin(&initial_url, &next_url) {
+                send_custom_headers = false;
+            }
+            current_url = next_url;
             continue;
         }
-        req = req.header(k.as_str(), v.as_str());
+
+        resp = Some(r);
+        break;
     }
 
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| format!("upstream fetch failed: {e}"))?;
+    let mut resp = resp.ok_or_else(|| "upstream fetch returned no response".to_string())?;
 
     let status = resp.status();
     let status_code = status.as_u16();
@@ -1870,7 +2011,23 @@ mod tests {
         let port = created.status.port;
         let id = created.entry.id.clone();
 
-        // Browser GET with trailing slash should return HTML helper page with deep links.
+        // With allow_lan = false, a non-loopback LAN Host header must fall back to 127.0.0.1.
+        {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
+            let req = format!(
+                "GET /sub/{id}/ HTTP/1.1\r\nHost: 192.168.1.50:{port}\r\nAccept: text/html,application/xhtml+xml\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await.unwrap();
+            let resp = String::from_utf8_lossy(&buf[..n]);
+            assert!(resp.contains("200 OK"));
+            assert!(resp.contains(&format!("happ://add/http://127.0.0.1:{port}/sub/{id}")));
+            assert!(!resp.contains("192.168.1.50"));
+        }
+
+        // With allow_lan = true, browser GET with trailing slash returns HTML helper using the LAN host.
+        mgr.set_allow_lan(true).await.unwrap();
         {
             let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
             let req = format!(
@@ -1895,6 +2052,8 @@ mod tests {
                 id.clone(),
                 CachedUpstreamResponse {
                     fetched_at: Instant::now(),
+                    entry_hwid: created.entry.hwid.clone(),
+                    entry_url: "https://sub.example.com/sub/browser-test".to_string(),
                     status_code: 200,
                     reason: "OK".to_string(),
                     headers: vec![("content-type".to_string(), "text/plain; charset=utf-8".to_string())],
@@ -1994,5 +2153,109 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         let _ = client.await;
+    }
+
+    #[tokio::test]
+    async fn capture_connection_rejects_after_cancel_without_mutating_config() {
+        use tokio::io::AsyncReadExt;
+        let dir = std::env::temp_dir().join(format!(
+            "zhub-capture-cancel-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("sub_proxy.json");
+        let config = Arc::new(RwLock::new(SubProxyConfig::default()));
+        let runtime = Arc::new(RwLock::new(CaptureRuntimeState {
+            active: false,
+            captured: None,
+            last_browser_hit: None,
+        }));
+        let (shutdown_tx, _shutdown_rx) = watch::channel(true);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(
+                b"GET /capture/tok123 HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: HiddifyNext/2.0\r\nx-hwid: abc-123\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let (stream, peer) = listener.accept().await.unwrap();
+        let save_lock = Arc::new(AsyncMutex::new(()));
+        handle_capture_connection(
+            stream,
+            peer,
+            "tok123",
+            Arc::clone(&config),
+            save_lock,
+            cfg_path.clone(),
+            Arc::clone(&runtime),
+            shutdown_tx,
+        )
+        .await
+        .unwrap();
+
+        let resp = client.await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 409 Conflict"), "got: {resp}");
+        assert!(config.read().await.spoof_identity.is_none());
+        assert!(!cfg_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generate_token_has_128_bit_entropy() {
+        let tok = generate_token();
+        assert_eq!(tok.len(), 32);
+        assert!(tok.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(tok, generate_token());
+    }
+
+    #[test]
+    fn same_origin_strips_headers_on_cross_origin_redirect() {
+        let a = Url::parse("https://sub.example.com/path").unwrap();
+        let b = Url::parse("https://sub.example.com:443/next").unwrap();
+        let c = Url::parse("https://other.example.com/next").unwrap();
+        assert!(same_origin(&a, &b));
+        assert!(!same_origin(&a, &c));
+    }
+
+    #[test]
+    fn cached_upstream_response_is_rejected_when_hwid_or_url_changes() {
+        let mut cache = HashMap::new();
+        cache.insert(
+            "tok1".to_string(),
+            CachedUpstreamResponse {
+                fetched_at: Instant::now(),
+                entry_hwid: "hwid-old".to_string(),
+                entry_url: "https://example.com/sub".to_string(),
+                status_code: 200,
+                reason: "OK".to_string(),
+                headers: vec![],
+                body: b"old-body".to_vec(),
+            },
+        );
+        let lookup = |hwid: &str, url: &str| {
+            cache
+                .get("tok1")
+                .filter(|c| {
+                    c.fetched_at.elapsed() < Duration::from_secs(RESPONSE_CACHE_TTL_SECS)
+                        && c.entry_hwid == hwid
+                        && c.entry_url == url
+                })
+                .map(|c| c.body.as_slice())
+        };
+        assert_eq!(lookup("hwid-old", "https://example.com/sub"), Some(b"old-body".as_slice()));
+        assert_eq!(lookup("hwid-new", "https://example.com/sub"), None);
+        assert_eq!(lookup("hwid-old", "https://example.com/other"), None);
     }
 }
