@@ -18,6 +18,7 @@ import {
   Power,
   RefreshCw,
   Shield,
+  Star,
   Trash2,
   X,
 } from 'lucide-react';
@@ -49,6 +50,7 @@ interface ProfileGroup {
   title: string;
   sourceHost: string | null;
   isSubscription: boolean;
+  isFavorites?: boolean;
   subscriptionId: string | null;
   profiles: VpnProfileSummary[];
 }
@@ -279,6 +281,16 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
   const copy = vpnCopy(lang, isLinux);
   const warpCopy = warpStatus(lang, state?.masque_status);
   const profiles = state?.profiles ?? [];
+  const favoriteProfileIds = state?.favorite_profiles ?? [];
+  const updateSettings = useZhubStore((s) => s.updateSettings);
+  const favProfileSet = useMemo(() => new Set(favoriteProfileIds), [favoriteProfileIds]);
+
+  const toggleFavoriteProfile = (id: string) => {
+    const next = favProfileSet.has(id)
+      ? favoriteProfileIds.filter((x) => x !== id)
+      : [...favoriteProfileIds, id];
+    void updateSettings({ favorite_profiles: next });
+  };
 
   const pingOrder = useRef<string[]>([]);
   const groups = useMemo<ProfileGroup[]>(() => {
@@ -323,7 +335,20 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
       }
     }
 
-    const result = Array.from(map.values());
+    const result: ProfileGroup[] = [];
+    const favProfiles = profiles.filter((p) => favProfileSet.has(p.id));
+    if (favProfiles.length > 0) {
+      result.push({
+        key: 'favorites',
+        title: lang === 'ru' ? 'Избранные' : 'Favorites',
+        sourceHost: null,
+        isSubscription: false,
+        isFavorites: true,
+        subscriptionId: null,
+        profiles: favProfiles,
+      });
+    }
+    result.push(...Array.from(map.values()));
     if (sortMode === 'ping') {
       const frozen = new Map(pingOrder.current.map((id,i)=>[id,i]));
       for (const group of result) {
@@ -341,19 +366,19 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
       }
     }
     return result;
-  }, [profiles, sortMode, pingingGroupKey, copy.manualGroup, copy.subFallback]);
+  }, [profiles, favProfileSet, lang, sortMode, pingingGroupKey, copy.manualGroup, copy.subFallback]);
 
   if (!state) return null;
 
   const expandedSet = new Set(expandedGroups);
   const collapsedSet = new Set(collapsedGroups);
   const isGroupExpanded = (key: string) =>
-    defaultExpanded ? !collapsedSet.has(key) : expandedSet.has(key);
+    key === 'favorites' || defaultExpanded ? !collapsedSet.has(key) : expandedSet.has(key);
   const allCollapsed =
     groups.length > 0 && groups.every((group) => !isGroupExpanded(group.key));
 
   const toggleGroup = (groupKey: string) => {
-    if (defaultExpanded) {
+    if (groupKey === 'favorites' || defaultExpanded) {
       setCollapsedGroups((prev) =>
         prev.includes(groupKey) ? prev.filter((k) => k !== groupKey) : [...prev, groupKey],
       );
@@ -366,17 +391,13 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
 
   const toggleCollapseAll = () => {
     if (allCollapsed) {
-      if (defaultExpanded) {
-        setCollapsedGroups([]);
-      } else {
-        setExpandedGroups(groups.map((g) => g.key));
+      setCollapsedGroups([]);
+      if (!defaultExpanded) {
+        setExpandedGroups(groups.filter((g) => g.key !== 'favorites').map((g) => g.key));
       }
     } else {
-      if (defaultExpanded) {
-        setCollapsedGroups(groups.map((g) => g.key));
-      } else {
-        setExpandedGroups([]);
-      }
+      setCollapsedGroups(groups.map((g) => g.key));
+      setExpandedGroups([]);
     }
   };
 
@@ -987,7 +1008,9 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2 min-w-0">
-                        {hasConnected ? (
+                        {group.isFavorites ? (
+                          <Star size={14} className="shrink-0 text-amber-400 fill-amber-400" aria-hidden="true" />
+                        ) : hasConnected ? (
                           <span
                             className="w-2 h-2 rounded-full shrink-0"
                             style={{ backgroundColor: 'var(--status-ok)' }}
@@ -1125,6 +1148,7 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
                     </button>
                     </Tooltip>
 
+                    {!group.isFavorites && (
                     <Tooltip content={isConfirmingDelete ? copy.confirmDelete : copy.deleteGroup}>
                     <button
                       type="button"
@@ -1145,6 +1169,7 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
                       {isConfirmingDelete && <span>{copy.confirmDelete}</span>}
                     </button>
                     </Tooltip>
+                    )}
                   </div>
                 </div>
 
@@ -1170,7 +1195,7 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
                               : 'hover:bg-[var(--bg-hover)]'
                           }`}
                         >
-                          <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
                             <span
                               className="w-2 h-2 rounded-full shrink-0"
                               style={{
@@ -1179,6 +1204,35 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
                                   : 'var(--border-strong)',
                               }}
                             />
+
+                            <Tooltip
+                              content={
+                                favProfileSet.has(prof.id)
+                                  ? ru ? 'Убрать из избранного' : 'Remove from favorites'
+                                  : ru ? 'Добавить в избранное' : 'Add to favorites'
+                              }
+                            >
+                              <button
+                                type="button"
+                                onClick={() => toggleFavoriteProfile(prof.id)}
+                                aria-label={
+                                  favProfileSet.has(prof.id)
+                                    ? ru ? 'Убрать из избранного' : 'Remove from favorites'
+                                    : ru ? 'Добавить в избранное' : 'Add to favorites'
+                                }
+                                aria-pressed={favProfileSet.has(prof.id)}
+                                className={`w-7 h-7 flex items-center justify-center rounded-[7px] transition-colors shrink-0 ${
+                                  favProfileSet.has(prof.id)
+                                    ? 'text-amber-400 hover:bg-[var(--bg-active)]'
+                                    : 'text-[var(--text-muted)] hover:text-amber-400 hover:bg-[var(--bg-active)]'
+                                }`}
+                              >
+                                <Star
+                                  className={`w-3.5 h-3.5 ${favProfileSet.has(prof.id) ? 'fill-amber-400' : ''}`}
+                                  strokeWidth={1.7}
+                                />
+                              </button>
+                            </Tooltip>
 
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-2 min-w-0">

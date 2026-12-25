@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Compass,
   Globe,
+  Info,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -662,30 +663,42 @@ export function HomePage() {
                   </div>
                 )}
                 {defaultDirect && selectedAcceptsCombined && (
-                  <div className="surface-card p-2 space-y-1.5">
-                    <p className="text-[var(--status-warn)] font-medium">
-                      {ru ? 'Маршрут по умолчанию: Напрямую' : 'Default route: Direct'}
-                    </p>
-                    <p>
-                      {vpnAppCount === 0 && vpnDomainCount === 0
-                        ? ru
+                  vpnAppCount === 0 && vpnDomainCount === 0 ? (
+                    <div className="surface-card p-2.5 space-y-1.5">
+                      <p className="text-[var(--status-warn)] font-medium">
+                        {ru ? 'Маршрут по умолчанию: Напрямую' : 'Default route: Direct'}
+                      </p>
+                      <p>
+                        {ru
                           ? 'Обычный трафик сейчас идёт напрямую в обход VPN, потому что для VPN не назначено ни одного приложения и домена.'
-                          : 'Regular traffic is currently routed directly bypassing VPN because no apps or domains are assigned to VPN.'
-                        : ru
-                          ? `Обычный трафик идёт напрямую. Через VPN сейчас: ${vpnAppCount} прил. и ${vpnDomainCount} домен.`
-                          : `Regular traffic goes Direct. Currently routed via VPN: ${vpnAppCount} app(s) and ${vpnDomainCount} domain(s).`}
-                    </p>
-                    <Button size="sm" variant="secondary" disabled={isBusy}
-                      onClick={async () => {
-                        const current = useZhubStore.getState().state;
-                        if (isBusy || !current || current.busy || current.combined_default_route !== 'direct') return;
-                        setSwitchingMode(true);
-                        try { await switchDefaultRouteToVpn(false); }
-                        finally { setSwitchingMode(false); }
-                      }}>
-                      {ru ? 'Направить трафик по умолчанию через VPN' : 'Route default traffic through VPN'}
-                    </Button>
-                  </div>
+                          : 'Regular traffic is currently routed directly bypassing VPN because no apps or domains are assigned to VPN.'}
+                      </p>
+                      <Button size="sm" variant="secondary" disabled={isBusy}
+                        onClick={async () => {
+                          const current = useZhubStore.getState().state;
+                          if (isBusy || !current || current.busy || current.combined_default_route !== 'direct') return;
+                          setSwitchingMode(true);
+                          try { await switchDefaultRouteToVpn(false); }
+                          finally { setSwitchingMode(false); }
+                        }}>
+                        {ru ? 'Направить трафик по умолчанию через VPN' : 'Route default traffic through VPN'}
+                      </Button>
+                    </div>
+                  ) : (
+                    <div className="rounded-[var(--control-radius)] border border-[var(--border-subtle)] bg-[var(--bg-input)]/60 px-3 py-2 flex items-start gap-2 text-[12px] text-[var(--text-secondary)]">
+                      <Info size={14} className="shrink-0 mt-0.5 text-[var(--text-tertiary)]" strokeWidth={1.6} aria-hidden="true" />
+                      <div className="min-w-0">
+                        <span className="font-medium text-[var(--text-primary)]">
+                          {ru ? 'Раздельная маршрутизация: ' : 'Split tunneling: '}
+                        </span>
+                        <span>
+                          {ru
+                            ? `обычный трафик идёт напрямую, через VPN — ${vpnAppCount} прил. и ${vpnDomainCount} домен.`
+                            : `regular traffic goes Direct, via VPN — ${vpnAppCount} app(s) and ${vpnDomainCount} domain(s).`}
+                        </span>
+                      </div>
+                    </div>
+                  )
                 )}
               </div>
             )}
@@ -699,7 +712,7 @@ export function HomePage() {
                 <SlidersHorizontal size={14} className="shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.6} aria-hidden="true" />
                 <span
                   className={`truncate ${
-                    state.combined_pending || (vpn && (!usesVpn || defaultDirect)) || (combined && !usesZapret)
+                    state.combined_pending || (vpn && !usesVpn) || (combined && !usesZapret)
                       ? 'text-[var(--status-warn)] font-medium'
                       : ''
                   }`}

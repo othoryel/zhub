@@ -79,7 +79,7 @@ export let mockListeners: EventHandlers[] = [];
 export let mockState: AppState = createInitialMockState();
 export let mockPhoneProxyRule = false;
 export let mockDiscordRpcConfig: DiscordRpcConfig = {
-  enabled: false,
+  enabled: true,
   client_id: '1585841920775692401',
   show_strategy: false,
   show_vpn: false,
@@ -223,7 +223,7 @@ export function createDefaultZapretConfig(): ZapretConfig {
 export function createInitialMockState(): AppState {
   const ts = nowSec();
   return {
-    version: '1.4.0',
+    version: '1.4.1',
     platform: MOCK_IS_LINUX ? 'linux' : 'windows',
     distro: MOCK_IS_LINUX ? 'arch' : null,
     distro_pretty: MOCK_IS_LINUX ? 'Arch Linux' : null,
@@ -285,6 +285,7 @@ export function createInitialMockState(): AppState {
     monitored_services: ['youtube', 'discord', 'telegram', 'github', 'cloudflare'],
     favorite_services: ['youtube', 'discord'],
     favorite_strategies: ['flowseal_v2_alt6', 'general_alt6'],
+    favorite_profiles: [],
     custom_domains: ['example.org'],
     watchlist: [{ id: 'watch-youtube', label: 'YouTube', url: 'https://youtube.com/', catalog_id: 'youtube', pinned_route: null, excluded: false }],
     site_fix_decisions: [],
@@ -518,8 +519,8 @@ export function createInitialMockState(): AppState {
       lua_ready: true,
     },
     updates: {
-      zhub_current: '1.4.0',
-      zhub_latest: '1.4.0',
+      zhub_current: '1.4.1',
+      zhub_latest: '1.4.1',
       zhub_update_available: false,
       zhub_installable_tag: null,
       zhub_release_url: 'https://github.com/othoryel/zhub/releases',

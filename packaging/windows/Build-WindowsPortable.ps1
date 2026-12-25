@@ -31,8 +31,8 @@ foreach ($name in $inputs.Keys) {
     }
 }
 $ver = [Diagnostics.FileVersionInfo]::GetVersionInfo($inputs['zhub.exe'])
-if ($ver.ProductName -ine 'zhub' -or $ver.ProductVersion -notin @('1.4.0','1.4.0.0')) {
-    throw 'Expected ZHub 1.4.0 product metadata in zhub.exe.'
+if ($ver.ProductName -ine 'zhub' -or $ver.ProductVersion -notin @('1.4.1','1.4.1.0')) {
+    throw 'Expected ZHub 1.4.1 product metadata in zhub.exe.'
 }
 
 foreach ($name in 'zhub.exe','tg-ws-proxy.exe') {
@@ -51,7 +51,7 @@ try {
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $launcher -PathType Leaf)) { throw 'NSIS failed to build ZHub Startup.' }
     Assert-ZHubPEArchitecture $launcher -Startup
     [IO.File]::WriteAllLines($readme, [string[]]@(
-        'ZHub 1.4.0 for Windows 10/11 x64',
+        'ZHub 1.4.1 for Windows 10/11 x64',
         'Extract the entire folder and run zhub.exe. Windows asks for administrator approval.',
         'Keep zhub-startup.exe beside zhub.exe for optional sign-in startup.',
         'VPN components are available in VPN > VPN components.',
