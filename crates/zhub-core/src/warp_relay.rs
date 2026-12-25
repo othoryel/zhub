@@ -1327,7 +1327,12 @@ pub async fn attach_awg_to_singbox_config(
     }
 
     let remote_addr = resolve_remote(&host, port).await?;
-    let (relay, local_port) = start_inner(remote_addr, obf_with_keys, generated_warp && !remote_addr.ip().is_loopback())
+    // A selected regional or custom relay must never fail over to another country.
+    let allow_fallback = generated_warp && !remote_addr.ip().is_loopback()
+        && (host.eq_ignore_ascii_case("engage.cloudflareclient.com")
+            || (host.parse::<std::net::Ipv4Addr>().is_ok()
+                && WARP_FALLBACK_PREFIXES.iter().any(|prefix| host.starts_with(prefix))));
+    let (relay, local_port) = start_inner(remote_addr, obf_with_keys, allow_fallback)
         .await
         .map_err(|e| ZhubError::Platform(format!("Failed to start AmneziaWG relay: {e}")))?;
 
@@ -1390,6 +1395,13 @@ mod tests {
             }
             assert_eq!(next_port(first, ports[3]), first);
         }
+    }
+
+    #[tokio::test]
+    async fn warp_generator_does_not_rotate_custom_relays_to_cloudflare() {
+        let mut cfg = json!({"endpoints":[{"peers":[{"address":"192.0.2.1","port":500}]}]});
+        let relay = attach_to_singbox_config(&mut cfg, &AwgJunkConfig::default(), true).await.unwrap();
+        assert_eq!(relay.peer_ips(), vec!["192.0.2.1".parse::<IpAddr>().unwrap()]);
     }
 
     #[test]

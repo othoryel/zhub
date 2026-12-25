@@ -1,4 +1,4 @@
-import { isGeneratedWarp, warpStatus } from '../utils/warpStatus';
+import { isGeneratedWarp, warpServiceNames, warpStatus } from '../utils/warpStatus';
 import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
@@ -376,11 +376,13 @@ export function HomePage() {
   const routesToVpn = (route: string) => route === 'vpn' || (!combined && route === 'zapret');
   const vpnAppCount = state.combined_rules.filter((r) => routesToVpn(r.route)).length;
   const vpnDomainCount = state.domain_rules.filter((r) => routesToVpn(r.route)).length;
-  const usesVpn = routesToVpn(state.combined_default_route) || vpnAppCount > 0 || vpnDomainCount > 0;
+  const warpServices = warpServiceNames(chosenVpnProfile?.warp_routing);
+  const usesVpn = !!warpServices || routesToVpn(state.combined_default_route) || vpnAppCount > 0 || vpnDomainCount > 0;
   const defaultDirect = state.combined_default_route === 'direct';
   const saveAppRules = useZhubStore((s) => s.saveAppRules);
   const switchDefaultRouteToVpn = useZhubStore((s) => s.switchDefaultRouteToVpn);
   const usesZapret =
+    (combined && !!warpServices && !defaultDirect) ||
     state.combined_default_route === 'zapret' ||
     state.combined_rules.some((r) => r.route === 'zapret');
   const routeNote = state.combined_pending
@@ -636,7 +638,14 @@ export function HomePage() {
 
             {vpn && chosenVpnProfile && (
               <div className="space-y-2 text-[12px] text-[var(--text-secondary)]">
-                {isGeneratedWarp(chosenVpnProfile.id) && <p>{ru ? 'Профиль типа WARP ZHub' : 'ZHub WARP profile type'}</p>}
+                {warpServices ? (
+                  <p>{ru ? 'Через WARP' : 'Via WARP'} · {warpServices}.{' '}
+                    {combined && !defaultDirect
+                      ? (ru ? 'Остальной трафик через Zapret.' : 'Other traffic uses Zapret.')
+                      : (ru ? 'Остальной трафик напрямую.' : 'Other traffic goes direct.')}
+                    {' '}{ru ? 'Правила приложений и доменов приоритетнее.' : 'App and domain rules take precedence.'}
+                  </p>
+                ) : isGeneratedWarp(chosenVpnProfile.id) && <p>{ru ? 'Профиль типа WARP ZHub' : 'ZHub WARP profile type'}</p>}
                 {combined && !selectedAcceptsCombined && (
                   <p className="text-[var(--status-warn)]">{t(lang, 'combined.profileHelp')}</p>
                 )}
@@ -662,7 +671,7 @@ export function HomePage() {
                     )}
                   </div>
                 )}
-                {defaultDirect && selectedAcceptsCombined && (
+                {defaultDirect && selectedAcceptsCombined && !warpServices && (
                   vpnAppCount === 0 && vpnDomainCount === 0 ? (
                     <div className="surface-card p-2.5 space-y-1.5">
                       <p className="text-[var(--status-warn)] font-medium">

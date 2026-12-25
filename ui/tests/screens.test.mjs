@@ -352,6 +352,27 @@ test('AppsPage renders app name and path in separate stacked rows', async () => 
   assert.doesNotMatch(html, />undefined<|>NaN</);
 });
 
+test('a split WARP profile shows its services even with no global VPN rules', async () => {
+  const state = structuredClone(sample);
+  state.mode = 'vpn';
+  state.active_profile = 'warp-split';
+  state.profiles = [{ id: 'warp-split', kind: 'wireguard', name: 'WARP test',
+    server: '192.0.2.1', port: 500, warp_routing: { services: ['discord', 'itch'], exclude_lan: true } }];
+  state.combined_default_route = 'direct';
+  state.combined_rules = [];
+  state.domain_rules = [];
+  const home = await render('Home', 'en', state);
+  assert.ok(home.includes('Discord, Itch.io'));
+  assert.doesNotMatch(home, /No apps or domains assigned to VPN|Route default traffic through VPN/);
+  const vpn = await render('Vpn', 'ru', state, { defaultExpanded: true });
+  assert.ok(vpn.includes('Discord, Itch.io'));
+  state.combined_rules = [{process:'app.exe', route:'direct'}];
+  assert.doesNotMatch(await render('Vpn', 'en', state), /Default route via VPN|All traffic via VPN/);
+  const apps = await render('Apps', 'en', state);
+  assert.ok(apps.includes('Discord, Itch.io'));
+  assert.doesNotMatch(apps, /Change it above if you intend all traffic to use VPN/);
+});
+
 test('WARP reports ICMP and engine state separately from tunnel verification', async () => {
   const state = structuredClone(sample);
   state.capabilities.singbox_found = true;

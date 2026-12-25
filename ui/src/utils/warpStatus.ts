@@ -1,4 +1,15 @@
 import type { ResolvedLang } from '../i18n';
+import type { AppState, WarpRouting } from '../types';
+import presets from '../../../assets/warp-presets.json';
+
+export function warpServiceNames(routing?: WarpRouting | null): string {
+  return routing?.services.map((id) => presets.services[id]?.name ?? id).join(', ') ?? '';
+}
+
+export function activeWarpServices(state: AppState): string {
+  if (state.mode !== 'vpn' && state.mode !== 'combined') return '';
+  return warpServiceNames(state.profiles.find((p) => p.id === state.active_profile)?.warp_routing);
+}
 
 // Profile generation owns the warp- prefix. User-visible names can be changed.
 export function isGeneratedWarp(id?: string | null): boolean {

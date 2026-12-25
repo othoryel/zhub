@@ -11,6 +11,17 @@ const icons = import.meta.glob<string>('../../node_modules/country-flag-icons/3x
 });
 
 const dbs = new Map<number, Promise<Uint8Array>>();
+
+export function CountryFlag({ code }: { code: string }) {
+  const icon = icons['../../node_modules/country-flag-icons/3x2/' + code + '.svg'];
+  return icon ? (
+    <img alt={code} width={16} height={11}
+      className="inline-block shrink-0 rounded-[2px] border border-white/10" src={icon} />
+  ) : (
+    <span className="font-mono text-[10.5px] text-[var(--text-tertiary)]">{code}</span>
+  );
+}
+
 const resolvedHosts = new Map<string, Promise<string | null>>();
 const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\.[a-z]{2,}$/i;
 
@@ -88,23 +99,12 @@ export const IpFlag = memo(function IpFlag({ ip }: { ip: string }) {
 
   if (!result.cc || result.input !== ip.trim()) return null;
   const cc = result.cc;
-  const icon = icons['../../node_modules/country-flag-icons/3x2/' + cc + '.svg'];
   const tip = result.resolvedIp ? `${cc} · ${result.resolvedIp}` : `${cc} · DB-IP`;
 
   return (
     <Tooltip content={tip}>
       <span className="ml-1.5 inline-flex items-center align-middle shrink-0">
-        {icon ? (
-          <img
-            alt={cc}
-            width={16}
-            height={11}
-            className="inline-block rounded-[2px] border border-white/10"
-            src={icon}
-          />
-        ) : (
-          <span className="font-mono text-[10.5px] text-[var(--text-tertiary)]">{cc}</span>
-        )}
+        <CountryFlag code={cc} />
       </span>
     </Tooltip>
   );

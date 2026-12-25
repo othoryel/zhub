@@ -843,6 +843,7 @@
             source_group: None,
             awg_junk: None,
             dns_server: None,
+            warp_routing: None,
         };
         assert!(validate_saved_profile_secret(&base(serde_json::json!({
             "type": "shadowsocks",
@@ -883,6 +884,7 @@
             source_group: None,
             awg_junk: None,
             dns_server: None,
+            warp_routing: None,
         };
         assert!(validate_saved_profile_secret(&masque_legacy).is_ok());
 

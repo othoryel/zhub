@@ -535,6 +535,7 @@ fn parse_wireguard_uri(
         source_group: None,
         awg_junk: None,
         dns_server: None,
+        warp_routing: None,
     })
 }
 
@@ -1201,6 +1202,7 @@ fn parse_link(raw_link: &str) -> ZhubResult<VpnProfileSecret> {
         source_group: None,
         awg_junk: None,
         dns_server: None,
+        warp_routing: None,
     })
 }
 
@@ -1433,6 +1435,7 @@ fn parse_wireguard(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
         source_group: None,
         awg_junk: None,
         dns_server: None,
+        warp_routing: None,
     })
 }
 
@@ -1790,6 +1793,7 @@ fn parse_amneziawg(text: &str, name: &str) -> ZhubResult<VpnProfileSecret> {
         source_group: None,
         awg_junk: None,
         dns_server: None,
+        warp_routing: None,
     })
 }
 
@@ -2106,6 +2110,7 @@ fn parse_amnezia_vpn_uri(
                                 source_group: None,
                                 awg_junk: None,
         dns_server: None,
+        warp_routing: None,
                             })
                         });
                         match res {
@@ -2263,6 +2268,13 @@ pub(crate) fn validate_backup_profile_security(profile: &VpnProfileSecret) -> Zh
                 }
             }
         }
+    }
+
+    if let Some(routing) = &profile.warp_routing {
+        if profile.kind != "wireguard" || !profile.id.starts_with("warp-") {
+            return Err(ZhubError::validation("warp_routing", "WARP routing requires a generated WARP profile"));
+        }
+        routing.validate()?;
     }
 
     if let Some(dns) = profile

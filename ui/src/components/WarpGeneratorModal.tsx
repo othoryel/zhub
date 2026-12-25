@@ -6,6 +6,7 @@ import {
   Globe,
   Info,
   Loader2,
+  Route,
   Server,
   Settings2,
   Shield,
@@ -14,7 +15,9 @@ import {
 } from 'lucide-react';
 import { openExternalUrl } from '../api';
 import type { ResolvedLang } from '../i18n';
-import type { WarpGeneratorOptions } from '../types';
+import type { WarpGeneratorOptions, WarpRelayId, WarpServiceId } from '../types';
+import presets from '../../../assets/warp-presets.json';
+import { CountryFlag } from './IpFlag';
 
 interface Props {
   open: boolean;
@@ -32,23 +35,35 @@ type ServerId = NonNullable<WarpGeneratorOptions['server']>;
 type DnsId = NonNullable<WarpGeneratorOptions['dns']>;
 type VariantId = NonNullable<WarpGeneratorOptions['variant']>;
 
-const SERVERS: { id: ServerId; labelRu: string; labelEn: string; subRu: string; subEn: string }[] = [
-  { id: 'default', labelRu: 'По умолчанию', labelEn: 'Default', subRu: '162.159.192.1:2408', subEn: '162.159.192.1:2408' },
-  { id: 'default2', labelRu: 'Альтернативный', labelEn: 'Alternative', subRu: 'engage.cloudflareclient.com:2408', subEn: 'engage.cloudflareclient.com:2408' },
-  { id: 'fra1', labelRu: 'FRA #1', labelEn: 'FRA #1', subRu: '188.114.97.66:4500', subEn: '188.114.97.66:4500' },
-  { id: 'fra2', labelRu: 'FRA #2', labelEn: 'FRA #2', subRu: '188.114.96.125:4500', subEn: '188.114.96.125:4500' },
-  { id: 'random', labelRu: 'Случайный', labelEn: 'Random', subRu: 'Случайный Cloudflare IP', subEn: 'Random Cloudflare IP' },
-  { id: 'custom', labelRu: 'Свой адрес', labelEn: 'Custom address', subRu: 'ip:port или из бота', subEn: 'ip:port or from bot' },
-];
+const RELAY_IDS = Object.keys(presets.relays) as WarpRelayId[];
+const DNS_IDS = Object.keys(presets.dns) as DnsId[];
+const SERVICE_IDS = Object.keys(presets.services) as WarpServiceId[];
 
-const DNS_PRESETS: { id: DnsId; label: string; ips: string }[] = [
-  { id: 'cf', label: 'Cloudflare', ips: '1.1.1.1, 1.0.0.1' },
-  { id: 'google', label: 'Google', ips: '8.8.8.8, 8.8.4.4' },
-  { id: 'malw', label: 'MALW', ips: '179.254.166.171' },
-  { id: 'bezmezhau', label: 'Bezmezhau', ips: '143.20.64.55' },
-  { id: 'geohide', label: 'GeoHide', ips: '5.175.161.3' },
-  { id: 'geodema', label: 'GeoDema', ips: '179.236.130.10' },
-];
+const EXTRA_SERVERS = {
+  default: ['Стандартный', 'Standard', '162.159.192.1:2408'],
+  custom: ['Свой адрес', 'Custom address', ''],
+  default2: ['Альтернативный', 'Alternative', 'engage.cloudflareclient.com:2408'],
+  fra1: ['FRA #1', 'FRA #1', '188.114.97.66:4500'],
+  fra2: ['FRA #2', 'FRA #2', '188.114.96.125:4500'],
+  random: ['Случайный', 'Random', 'Cloudflare'],
+} as const;
+const SERVER_IDS: ServerId[] = ['default', ...RELAY_IDS, 'custom', 'default2', 'fra1', 'fra2', 'random'];
+
+function serverInfo(id: ServerId, ru: boolean) {
+  if (Object.hasOwn(presets.relays, id)) {
+    const relay = presets.relays[id as WarpRelayId];
+    return { label: ru ? relay.ru : relay.en, endpoint: relay.host + ':' + presets.relay_port,
+      code: relay.code, lte: id.startsWith('lte-') };
+  }
+  const [labelRu, labelEn, endpoint] = EXTRA_SERVERS[id as keyof typeof EXTRA_SERVERS];
+  return { label: ru ? labelRu : labelEn, endpoint, code: '', lte: false };
+}
+
+function choiceStyle(active: boolean) {
+  return 'rounded-[8px] border transition-colors disabled:opacity-60 ' + (active
+    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+    : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 text-[var(--text-secondary)] hover:border-[var(--text-muted)]/50');
+}
 
 const VARIANTS: {
   id: VariantId;
@@ -111,6 +126,8 @@ export function WarpGeneratorModal({
   const [server, setServer] = useState<ServerId>('default');
   const [customEndpoint, setCustomEndpoint] = useState('');
   const [dns, setDns] = useState<DnsId>('cf');
+  const [services, setServices] = useState<WarpServiceId[]>([]);
+  const [excludeLan, setExcludeLan] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [showTechDetails, setShowTechDetails] = useState(false);
   const [mtu, setMtu] = useState('1280');
@@ -135,9 +152,10 @@ export function WarpGeneratorModal({
   if (!open) return null;
 
   const customMissing = server === 'custom' && !customEndpoint.trim();
+  const selected = serverInfo(server, ru);
 
   const handleGenerate = async (variant: VariantId) => {
-    if (customMissing) return;
+    if (customMissing || busyVariant) return;
     setBusyVariant(variant);
     try {
       const parsedMtu = Number.parseInt(mtu.trim(), 10);
@@ -147,6 +165,7 @@ export function WarpGeneratorModal({
         server,
         custom_endpoint: server === 'custom' ? customEndpoint.trim() : undefined,
         dns,
+        routing: services.length || excludeLan ? { services, exclude_lan: excludeLan } : undefined,
         mtu: Number.isFinite(parsedMtu) ? parsedMtu : 1280,
         ipv6,
         keepalive: keepaliveEnabled
@@ -298,43 +317,50 @@ export function WarpGeneratorModal({
           </div>
         ) : (
         <div className="p-5 space-y-4">
-          <div className="flex items-start gap-2.5 p-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/30 text-[11.5px] text-[var(--text-muted)] leading-relaxed">
-            <Info className="w-4 h-4 text-[var(--text-tertiary)] shrink-0 mt-0.5" strokeWidth={1.6} />
-            <p>
-              {ru
-                ? 'ZHub не аффилирован с llimonix и @warp_generator_bot и не несёт ответственности за работу сторонних серверов и ботов.'
-                : 'ZHub is not affiliated with llimonix or @warp_generator_bot and is not responsible for the availability or operation of third-party servers and bots.'}
-            </p>
-          </div>
-
-          {/* Server selector */}
           <div className="space-y-2">
             <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-secondary)]">
               <Server className="w-3.5 h-3.5 text-[var(--accent)]" strokeWidth={1.6} />
               <span>{ru ? 'Сервер' : 'Server'}</span>
+              <span aria-live="polite" className="ml-auto truncate font-mono text-[11px] text-[var(--text-tertiary)]">
+                {selected.endpoint}
+              </span>
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
-              {SERVERS.map((item) => {
-                const active = server === item.id;
+            <div role="group" aria-label={ru ? 'Сервер' : 'Server'} className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              {SERVER_IDS.map((id) => {
+                const item = serverInfo(id, ru);
                 return (
                   <button
-                    key={item.id}
+                    key={id}
                     type="button"
                     disabled={!!busyVariant}
-                    onClick={() => setServer(item.id)}
-                    className={`px-2.5 py-1.5 rounded-[8px] text-left border transition-colors ${
-                      active
-                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
-                        : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 text-[var(--text-secondary)] hover:border-[var(--text-muted)]/40'
-                    }`}
+                    aria-pressed={server === id}
+                    title={item.endpoint}
+                    onClick={() => setServer(id)}
+                    className={choiceStyle(server === id) + ' flex items-center justify-center gap-1.5 min-h-9 px-1 text-[12px] font-medium'}
                   >
-                    <div className="text-[12px] font-medium">{ru ? item.labelRu : item.labelEn}</div>
-                    <div className="text-[10.5px] text-[var(--text-muted)] truncate">
-                      {ru ? item.subRu : item.subEn}
-                    </div>
+                    {item.code && <CountryFlag code={item.code} />}
+                    {item.label}
+                    {item.lte && <span className="text-[9.5px] font-semibold text-[var(--accent)]">LTE</span>}
                   </button>
                 );
               })}
+            </div>
+            <div className="flex items-start gap-2 text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
+              <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" strokeWidth={1.7} />
+              <p>
+                {ru ? 'Серверы с флагами, кроме LTE, требуют ' : 'Flagged servers except LTE require '}
+                <button type="button" className="text-[var(--accent)] hover:underline"
+                  onClick={() => void openExternalUrl('https://t.me/warp_generator_bot?start=user_cabinet')}>
+                  {ru ? 'регистрации в боте llimonix' : 'registration with the llimonix bot'}
+                  <ArrowUpRight className="inline w-3 h-3" aria-hidden="true" />
+                </button>.
+                {selected.code && !selected.lte && (
+                  <span className="text-[var(--text-secondary)]">
+                    {ru ? ' Выберите нужные сервисы ниже. У провайдера есть ограничения на объём трафика.'
+                      : ' Select services below. The operator limits traffic on these relays.'}
+                  </span>
+                )}
+              </p>
             </div>
             {server === 'custom' && (
               <div className="space-y-2 p-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40">
@@ -352,52 +378,59 @@ export function WarpGeneratorModal({
                     className="w-full px-2.5 py-1.5 rounded-[8px] text-[12.5px] font-mono bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-primary)]"
                   />
                 </label>
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--text-muted)]">
-                  <p className="min-w-0 flex-1">
-                    {ru
-                      ? 'Публичные IP Cloudflare используют Anycast (геолокация зависит от маршрута). Если нужен отдельный сервер llimonix по странам — получите адрес в боте и вставьте сюда.'
-                      : 'Public Cloudflare IPs use Anycast. For dedicated llimonix country relays, get an endpoint in the bot and paste it here.'}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => void openExternalUrl('https://t.me/warp_generator_bot')}
-                    className="inline-flex items-center gap-1 shrink-0 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
-                  >
-                    <span>{ru ? 'Открыть бота' : 'Open bot'}</span>
-                    <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.7} aria-hidden="true" />
-                  </button>
-                </div>
               </div>
             )}
           </div>
 
-          {/* DNS selector */}
           <div className="space-y-2">
             <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-secondary)]">
               <Globe className="w-3.5 h-3.5 text-[var(--accent)]" strokeWidth={1.6} />
               <span>DNS</span>
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
-              {DNS_PRESETS.map((item) => {
-                const active = dns === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    disabled={!!busyVariant}
-                    onClick={() => setDns(item.id)}
-                    className={`px-2.5 py-1.5 rounded-[8px] text-left border transition-colors ${
-                      active
-                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
-                        : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 text-[var(--text-secondary)] hover:border-[var(--text-muted)]/40'
-                    }`}
-                  >
-                    <div className="text-[12px] font-medium">{item.label}</div>
-                    <div className="text-[10.5px] text-[var(--text-muted)] truncate">{item.ips}</div>
-                  </button>
-                );
-              })}
+            <div role="group" aria-label="DNS" className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+              {DNS_IDS.map((id) => (
+                <button key={id} type="button" disabled={!!busyVariant} aria-pressed={dns === id}
+                  onClick={() => setDns(id)} className={choiceStyle(dns === id) + ' px-2.5 py-1.5 text-left'}>
+                  <div className="text-[12px] font-medium">{presets.dns[id].label}</div>
+                  <div className="text-[10.5px] font-mono text-[var(--text-tertiary)]">{presets.dns[id].ip}</div>
+                </button>
+              ))}
             </div>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center flex-wrap gap-1.5 text-[12.5px] font-medium text-[var(--text-secondary)]">
+              <Route className="w-3.5 h-3.5 text-[var(--accent)]" strokeWidth={1.6} />
+              <span>{ru ? 'Раздельное туннелирование' : 'Split tunneling'}</span>
+              {services.length > 0 && (
+                <button type="button" disabled={!!busyVariant} className="text-[11.5px] text-[var(--accent)] hover:underline"
+                  onClick={() => setServices([])}>
+                  {ru ? 'Сбросить' : 'Clear'} ({services.length})
+                </button>
+              )}
+              <label className="ml-auto flex items-center gap-1.5 text-[12px] cursor-pointer">
+                <input type="checkbox" checked={excludeLan} disabled={!!busyVariant}
+                  onChange={(e) => setExcludeLan(e.target.checked)} className="accent-[var(--accent)]" />
+                {ru ? 'Исключить LAN' : 'Exclude LAN'}
+              </label>
+            </div>
+            <div role="group" aria-label={ru ? 'Сервисы через WARP' : 'Services via WARP'}
+              className="grid grid-cols-3 sm:grid-cols-5 gap-1.5">
+              {SERVICE_IDS.map((id) => (
+                <button key={id} type="button" disabled={!!busyVariant} aria-pressed={services.includes(id)}
+                  onClick={() => setServices((ids) => ids.includes(id) ? ids.filter((v) => v !== id) : [...ids, id])}
+                  className={choiceStyle(services.includes(id)) + ' py-1.5 text-[11.5px] font-medium'}>
+                  {presets.services[id].name}
+                </button>
+              ))}
+            </div>
+            <p aria-live="polite" className="text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
+              {services.length
+                ? (ru ? 'Через WARP идут выбранные домены и сети Telegram, если он отмечен. Остальное идёт напрямую или через Zapret. Правила приложений и доменов имеют приоритет.'
+                  : 'WARP handles selected domains and, if selected, Telegram networks. Other traffic goes direct or via Zapret. App and domain rules take precedence.')
+                : (ru ? 'Без выбора действуют общие правила ZHub. Выберите сервисы, чтобы направить через WARP только их домены.'
+                  : 'With no selection, ZHub routing applies. Select services to route only their domains through WARP.')}
+            </p>
           </div>
 
           {/* Advanced collapsible */}

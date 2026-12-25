@@ -1,4 +1,5 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import warpPresets from '../../../assets/warp-presets.json';
 import type {
   AppState,
   CaptureSessionStatus,
@@ -8,6 +9,7 @@ import type {
   SubProxyCreateResult,
   SubProxyStatus,
   SubProxySyncPayload,
+  WarpRelayId,
 } from '../types';
 import {
   nowSec,
@@ -519,7 +521,10 @@ export const vpnApi = {
     if (isTauri()) return invoke<AppState>('generate_warp_profile', { format, options: options ?? null });
     await sleep(300);
     if (format === 'masque-accepted') throw new Error('MASQUE requires the desktop app');
-    const baseName = format === 'wireguard' ? 'Cloudflare WARP' : 'Cloudflare WARP (AmneziaWG)';
+    const relay = options?.server && Object.hasOwn(warpPresets.relays, options.server)
+      ? warpPresets.relays[options.server as WarpRelayId] : undefined;
+    const location = relay ? ' · ' + relay.code + (options?.server?.startsWith('lte-') ? ' LTE' : '') : '';
+    const baseName = (format === 'wireguard' ? 'Cloudflare WARP' : 'Cloudflare WARP (AmneziaWG)') + location;
     const names = new Set(mockState.profiles.map((p) => p.name));
     let name = baseName;
     for (let n = 2; names.has(name); n++) name = `${baseName} (${n})`;
@@ -534,8 +539,9 @@ export const vpnApi = {
         // a managed WireGuard endpoint in the desktop backend. Native .conf
         // imports are a separate format, not a matching profile by name.
         kind: 'wireguard',
-        server: '188.114.96.1',
-        port: 2408,
+        server: relay?.host ?? '162.159.192.1',
+        port: relay ? warpPresets.relay_port : 2408,
+        warp_routing: options?.routing,
         ping: null,
         source_group: 'Cloudflare WARP',
       },

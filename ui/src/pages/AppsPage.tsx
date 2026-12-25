@@ -16,6 +16,7 @@ import {
 import { Hint } from '../components/Hint';
 import { Button, PageHeader, StatusBadge, Tabs, Tooltip } from '../components/ui';
 import { api } from '../api';
+import { activeWarpServices } from '../utils/warpStatus';
 import { normalizeDomainRule, processKey as normalizeKey, validDomain, validProcess } from '../utils/routing';
 import { t } from '../i18n';
 import { useZhubStore } from '../store';
@@ -269,6 +270,7 @@ export function AppsPage() {
 
   if (!state) return null;
 
+  const warpServices = activeWarpServices(state);
   const locked = Boolean(savingKey) || reconnecting || !!state.busy;
   const apply = async () => {
     if (locked) return;
@@ -307,8 +309,8 @@ export function AppsPage() {
   };
 
   // Direct 1-click toggle:
-  // Choosing the same route as `defaultRoute` removes any redundant override (clean default);
-  // Choosing the opposite route stores an explicit override rule.
+  // During a service split even a rule matching the global default is an
+  // explicit override. Clearing it restores the profile's service selection.
   const handleToggleEffectiveRoute = async (
     processName: string,
     targetRoute: AppTarget,
@@ -317,7 +319,7 @@ export function AppsPage() {
     const key = processKey(processName);
     const filtered = rules.filter((r) => processKey(r.process) !== key);
     const nextRules =
-      !isManualOnly && targetRoute === defaultRoute
+      !warpServices && !isManualOnly && targetRoute === defaultRoute
         ? filtered
         : [...filtered, { process: normalizeProcess(processName), route: targetRoute }];
     await commitRules(nextRules, defaultRoute, key);
@@ -491,7 +493,9 @@ export function AppsPage() {
         <span className="text-[14px] font-medium">
           {defaultLabel}
           <span className="block text-[12px] font-normal text-[var(--text-tertiary)]">
-            {ru ? 'Для приложений без правила' : 'For apps without a rule'}
+            {warpServices
+              ? (ru ? 'Общая настройка. Выбор сервисов WARP сохраняется.' : 'Global setting. WARP service selection stays active.')
+              : (ru ? 'Для приложений без правила' : 'For apps without a rule')}
           </span>
         </span>
         <Routes
@@ -501,6 +505,12 @@ export function AppsPage() {
           ru={ru}
           onChange={(v) => void handleDefaultRouteChange(v)}
         />
+        {warpServices && (
+          <p className="w-full text-[12px] text-[var(--text-secondary)]">
+            {ru ? 'Через WARP' : 'Via WARP'} · {warpServices}.{' '}
+            {ru ? 'Чтобы изменить маршрут приложения, задайте для него правило.' : 'Set an explicit app rule to override the profile.'}
+          </p>
+        )}
       </div>
       {(directApps.length > 0 || directDomains.length > 0) && (
         <section className="surface-card p-4 space-y-3" aria-label="Direct exceptions">
@@ -515,7 +525,7 @@ export function AppsPage() {
                 ? 'Изменение маршрута по умолчанию не меняет сохранённые исключения. Нативный VPN не может применять правила «Напрямую». Меняйте отдельные правила только если хотите направить их через VPN.'
                 : 'Changing the default route does not change saved exceptions. Native-only VPN profiles cannot apply Direct exceptions. Change individual rules only if you intend them to go through VPN.'}
             </p>
-            {defaultRoute === 'direct' && (
+            {defaultRoute === 'direct' && !warpServices && (
               <p className="text-[12px] text-[var(--status-warn)]">
                 {ru ? 'Маршрут по умолчанию тоже «Напрямую». Измените его выше, если хотите направить весь трафик через VPN.' : 'The default route is also Direct. Change it above if you intend all traffic to use VPN.'}
               </p>
@@ -705,7 +715,7 @@ export function AppsPage() {
               {detected && process ? (
                 <Routes
                   name={name}
-                  value={override?.route ?? defaultRoute}
+                  value={override?.route ?? (warpServices ? '' : defaultRoute)}
                   disabled={locked}
                   ru={ru}
                   onChange={(route) =>

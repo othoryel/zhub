@@ -1,0 +1,44 @@
+{
+  "relay_port": 500,
+  "relays": {
+    "fi":     { "host": "fi.llimonix.pw",     "code": "FI", "ru": "Финляндия", "en": "Finland" },
+    "nl":     { "host": "nl.llimonix.pw",     "code": "NL", "ru": "Нидерланды", "en": "Netherlands" },
+    "pl":     { "host": "pl.llimonix.pw",     "code": "PL", "ru": "Польша", "en": "Poland" },
+    "lv":     { "host": "lv.llimonix.pw",     "code": "LV", "ru": "Латвия", "en": "Latvia" },
+    "de":     { "host": "de.llimonix.pw",     "code": "DE", "ru": "Германия", "en": "Germany" },
+    "ee":     { "host": "ee.llimonix.pw",     "code": "EE", "ru": "Эстония", "en": "Estonia" },
+    "ru":     { "host": "ru0.llimonix.pw",    "code": "RU", "ru": "Россия", "en": "Russia" },
+    "lte-fi": { "host": "tel.fi.llimonix.pw", "code": "FI", "ru": "Финляндия", "en": "Finland" },
+    "lte-pl": { "host": "tel.pl.llimonix.pw", "code": "PL", "ru": "Польша", "en": "Poland" },
+    "lte-de": { "host": "tel.de.llimonix.pw", "code": "DE", "ru": "Германия", "en": "Germany" }
+  },
+  "dns": {
+    "cf":        { "label": "Cloudflare", "ip": "1.1.1.1" },
+    "google":    { "label": "Google", "ip": "8.8.8.8" },
+    "malw":      { "label": "dns.malw.link", "ip": "179.254.166.171" },
+    "bezmezhau": { "label": "bezmezhau.com", "ip": "143.20.64.55" },
+    "geohide":   { "label": "geohide.ru", "ip": "37.221.93.141" },
+    "geodema":   { "label": "dns.geodema.love", "ip": "2.27.169.10" }
+  },
+  "services": {
+    "youtube":    { "name": "YouTube", "domains": ["youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com", "ytimg.com", "youtubei.googleapis.com", "youtube.googleapis.com", "yt3.ggpht.com"] },
+    "discord":    { "name": "Discord", "domains": ["discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media", "discordcdn.com", "discord.gift", "discordstatus.com"] },
+    "whatsapp":   { "name": "WhatsApp", "domains": ["whatsapp.com", "whatsapp.net", "wa.me"] },
+    "telegram":   {
+      "name": "Telegram",
+      "domains": ["telegram.org", "t.me", "telegram.me", "telegram.dog", "telegra.ph", "telesco.pe", "telegram-cdn.org"],
+      "cidrs": ["91.105.192.0/23", "91.108.4.0/22", "91.108.8.0/21", "91.108.16.0/21", "91.108.56.0/22", "149.154.160.0/20", "185.76.151.0/24", "2001:67c:4e8::/48", "2001:b28:f23c::/47", "2001:b28:f23f::/48", "2a0a:f280::/32"]
+    },
+    "twitter":    { "name": "Twitter", "domains": ["twitter.com", "x.com", "t.co", "twimg.com", "tweetdeck.com"] },
+    "instagram":  { "name": "Instagram", "domains": ["instagram.com", "cdninstagram.com", "instagr.am"] },
+    "facebook":   { "name": "Facebook", "domains": ["facebook.com", "facebook.net", "fb.com", "fb.me", "fbcdn.net", "messenger.com"] },
+    "viber":      { "name": "Viber", "domains": ["viber.com", "viber.me"] },
+    "itch":       { "name": "Itch.io", "domains": ["itch.io", "itch.zone"] },
+    "rutracker":  { "name": "RuTracker", "domains": ["rutracker.org", "rutracker.net", "rutracker.cr", "rutracker.nl", "rutracker.cc", "rutracker.cloud", "rutracker.me", "rutracker.is"] },
+    "rutor":      { "name": "Rutor", "domains": ["rutor.info", "rutor.org", "rutor.is", "rutor.to"] },
+    "nnmclub":    { "name": "NNMClub", "domains": ["nnmclub.to", "nnm-club.me", "nnmclub.ro"] },
+    "bestchange": { "name": "BestChange", "domains": ["bestchange.ru", "bestchange.com", "bestchange.net"] },
+    "animego":    { "name": "AnimeGo", "domains": ["animego.org", "animego.me", "animego.one"] },
+    "hdrezka":    { "name": "HDrezka", "domains": ["hdrezka.ag", "hdrezka.me", "rezka.ag", "hdrezka.co"] }
+  }
+}

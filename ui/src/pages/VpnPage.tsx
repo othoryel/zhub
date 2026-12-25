@@ -22,7 +22,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { isGeneratedWarp, warpStatus } from '../utils/warpStatus';
+import { activeWarpServices, isGeneratedWarp, warpServiceNames, warpStatus } from '../utils/warpStatus';
 import { trafficInfo } from '../utils/networkView';
 import { Hint } from '../components/Hint';
 import { acceptsCombined, missingComponent } from '../utils/routing';
@@ -370,6 +370,7 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
 
   if (!state) return null;
 
+  const activeServices = activeWarpServices(state);
   const expandedSet = new Set(expandedGroups);
   const collapsedSet = new Set(collapsedGroups);
   const isGroupExpanded = (key: string) =>
@@ -625,7 +626,14 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
           </div>
         }
       />
-      {state.combined_default_route === 'direct' &&
+      {activeServices ? (
+        <div className="surface-card p-3 text-[12.5px] text-[var(--text-secondary)]">
+          {lang === 'ru' ? 'Раздельное туннелирование WARP' : 'WARP split tunneling'} · {activeServices}.{' '}
+          {lang === 'ru'
+            ? 'Для всего трафика выберите профиль без ограничения по сервисам.'
+            : 'To route all traffic, select a profile without a service filter.'}
+        </div>
+      ) : state.combined_default_route === 'direct' &&
         (state.mode === 'vpn' || state.mode === 'combined') && (() => {
           const isNonVpnException = (route: string) =>
             state.mode === 'vpn' ? route === 'direct' : route !== 'vpn';
@@ -1247,6 +1255,11 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
                                 {prof.server}
                                 {prof.port ? `:${prof.port}` : ''}<IpFlag ip={prof.server}/>
                               </div>
+                              {!!prof.warp_routing?.services.length && (
+                                <div className="text-[12px] text-[var(--text-secondary)]">
+                                  {lang === 'ru' ? 'Через WARP' : 'Via WARP'} · {warpServiceNames(prof.warp_routing)}
+                                </div>
+                              )}
                               {warp && <div className="text-[12px] text-[var(--text-secondary)]">
                                 {isConnected ? warpCopy.active : prof.kind === 'masque'
                                   ? (lang === 'ru' ? 'Автовыбор HTTP/3 или HTTP/2 · ICMP до узла Cloudflare' : 'Automatic HTTP/3 or HTTP/2 · Cloudflare edge ICMP')

@@ -869,10 +869,21 @@ pub(crate) async fn generate_warp_profile(
         return daemon_call_state(
             &daemon,
             &mgr,
-            "generate_warp_profile",
+            // Older daemons silently ignore unsupported generator options.
+            if options.is_some() { "generate_warp_profile_v2" } else { "generate_warp_profile" },
             serde_json::json!({ "format": format, "options": options }),
         )
-        .await;
+        .await.map_err(|err| {
+            if err.contains("unknown method 'generate_warp_profile_v2'") {
+                if mgr.get_state().ui_prefs.language == "ru" {
+                    "Обновите и перезапустите zhub-daemon для применения настроек WARP".into()
+                } else {
+                    "Update and restart zhub-daemon to apply WARP settings".into()
+                }
+            } else {
+                err
+            }
+        });
     }
     let mut st = mgr
         .generate_warp_profile(format.as_deref(), options)

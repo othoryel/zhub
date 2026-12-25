@@ -842,6 +842,7 @@ mod tests {
             source_host: None,
             subscription_id: None,
             native_only: Some(false),
+            warp_routing: None,
         });
         st.tg_proxy.running = true;
         st

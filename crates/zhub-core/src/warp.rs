@@ -17,7 +17,8 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::error::{ZhubError, ZhubResult};
-use crate::types::VpnProfileSecret;
+use crate::types::{VpnProfileSecret, WarpRouting};
+use std::collections::HashMap;
 
 const WARP_REG_HOST: &str = "api.cloudflareclient.com";
 const WARP_REG_PATH: &str = "/v0a2158/reg";
@@ -372,6 +373,7 @@ pub fn build_warp_wireguard_profile(
         source_group: Some("Cloudflare WARP".to_string()),
         awg_junk: None,
         dns_server: None,
+        warp_routing: None,
     }
 }
 
@@ -455,6 +457,7 @@ pub fn build_warp_amneziawg_profile(
         source_group: Some("Cloudflare WARP".to_string()),
         awg_junk: None,
         dns_server: None,
+        warp_routing: None,
     }
 }
 
@@ -1050,10 +1053,85 @@ fn parse_custom_warp_endpoint(raw: &str) -> ZhubResult<(String, u16)> {
     ))
 }
 
+// Shared with the UI. Only preset IDs cross IPC or get persisted as routing settings.
+#[derive(Deserialize)]
+struct WarpPresets {
+    relay_port: u16,
+    relays: HashMap<String, RelayPreset>,
+    dns: HashMap<String, DnsPreset>,
+    services: HashMap<String, ServicePreset>,
+}
+
+#[derive(Deserialize)]
+struct RelayPreset {
+    host: String,
+    code: String,
+}
+
+#[derive(Deserialize)]
+struct DnsPreset {
+    ip: String,
+}
+
+#[derive(Deserialize)]
+struct ServicePreset {
+    domains: Vec<String>,
+    #[serde(default)]
+    cidrs: Vec<String>,
+}
+
+fn presets() -> &'static WarpPresets {
+    static PRESETS: std::sync::OnceLock<WarpPresets> = std::sync::OnceLock::new();
+    PRESETS.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../assets/warp-presets.json"))
+            .expect("valid bundled WARP presets")
+    })
+}
+
+impl WarpRouting {
+    pub(crate) fn validate(&self) -> ZhubResult<()> {
+        let services = &presets().services;
+        if self.services.len() > services.len()
+            || self.services.iter().any(|key| !services.contains_key(key))
+        {
+            return Err(ZhubError::validation("routing.services", "Invalid WARP service selection"));
+        }
+        Ok(())
+    }
+
+    // Called after explicit domain rules and before the live default rule sets.
+    // WireGuard AllowedIPs must still cover the tunnel health check and VPN DNS.
+    pub(crate) fn append_service_rules(&self, cfg: &mut serde_json::Value) {
+        use serde_json::json;
+        let mut domains = std::collections::BTreeSet::new();
+        let mut cidrs = std::collections::BTreeSet::new();
+        for id in &self.services {
+            let service = &presets().services[id];
+            domains.extend(service.domains.iter());
+            cidrs.extend(service.cidrs.iter());
+        }
+        let routes = cfg["route"]["rules"].as_array_mut().expect("route template");
+        routes.push(json!({"domain_suffix": domains, "action":"route", "outbound":"vpn"}));
+        if !cidrs.is_empty() {
+            routes.push(json!({"ip_cidr": cidrs, "action":"route", "outbound":"vpn"}));
+        }
+        if cfg["dns"].get("rules").is_none() {
+            cfg["dns"]["rules"] = json!([]);
+        }
+        cfg["dns"]["rules"].as_array_mut().expect("DNS template")
+            .push(json!({"domain_suffix": domains, "server":"dns"}));
+        // A combined profile's "direct" outbound belongs to Zapret. Keep an
+        // explicitly selected bypass intact.
+        if cfg["route"]["final"] == "vpn" {
+            cfg["route"]["final"] = json!("direct");
+        }
+        cfg["dns"]["final"] = json!("bootstrap");
+    }
+}
+
 fn select_warp_server_endpoint(
     server: Option<&str>,
     custom_endpoint: Option<&str>,
-    fallback: &str,
 ) -> ZhubResult<(String, u16, Option<String>)> {
     let parse_pair = |ep: &str| -> (String, u16) {
         if let Some((h, p)) = ep.rsplit_once(':') {
@@ -1092,22 +1170,19 @@ fn select_warp_server_endpoint(
             let (h, p) = parse_pair(chosen);
             Ok((h, p, Some(chosen.to_string())))
         }
-        Some(_) => {
-            let (h, p) = parse_pair(fallback);
-            Ok((h, p, None))
+        Some(id) => {
+            let relay = presets().relays.get(id)
+                .ok_or_else(|| ZhubError::validation("server", "Unknown WARP server"))?;
+            let suffix = if id.starts_with("lte-") { " LTE" } else { "" };
+            Ok((relay.host.clone(), presets().relay_port, Some(format!("{}{suffix}", relay.code))))
         }
     }
 }
 
 fn dns_preset_primary_ip(dns: Option<&str>) -> Option<&'static str> {
     match dns.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("cf") | None | Some("") => Some("1.1.1.1"),
-        Some("google") => Some("8.8.8.8"),
-        Some("malw") => Some("179.254.166.171"),
-        Some("bezmezhau") => Some("143.20.64.55"),
-        Some("geohide") => Some("5.175.161.3"),
-        Some("geodema") => Some("179.236.130.10"),
-        _ => None,
+        None | Some("") => Some(&presets().dns["cf"].ip),
+        Some(id) => presets().dns.get(id).map(|d| d.ip.as_str()),
     }
 }
 
@@ -1120,11 +1195,18 @@ pub async fn register_warp_profile_with_options(
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_else(|| "awg1".to_string());
-    // Validate custom endpoint before hitting Cloudflare registration API.
+    // Reject unsupported settings before registering a new Cloudflare account.
+    if !matches!(variant.as_str(), "awg1" | "awg2" | "awg3" | "wireguard") {
+        return Err(ZhubError::validation("variant", "Unknown WARP variant"));
+    }
+    if let Some(routing) = &opts.routing {
+        routing.validate()?;
+    }
+    let dns = dns_preset_primary_ip(opts.dns.as_deref())
+        .ok_or_else(|| ZhubError::validation("dns", "Unknown WARP DNS preset"))?;
     let (ep_host, ep_port, server_label) = select_warp_server_endpoint(
         opts.server.as_deref(),
         opts.custom_endpoint.as_deref(),
-        WARP_FALLBACK_IPV4_ENDPOINT,
     )?;
 
     let base_fmt = if variant == "wireguard" {
@@ -1172,7 +1254,11 @@ pub async fn register_warp_profile_with_options(
         }
     }
 
-    profile.dns_server = dns_preset_primary_ip(opts.dns.as_deref()).map(str::to_string);
+    profile.dns_server = Some(dns.to_string());
+    profile.warp_routing = opts.routing.clone();
+    if !matches!(opts.server.as_deref().map(str::trim), None | Some("" | "def" | "default" | "default2" | "random")) {
+        profile.warp_routing.get_or_insert_with(Default::default).pin_endpoint = true;
+    }
 
     if variant != "wireguard" {
         let mut junk = profile.awg_junk.clone().unwrap_or(crate::types::AwgJunkConfig {
@@ -1385,6 +1471,31 @@ mod tests {
         assert_eq!(ts.len(), 24);
         assert_eq!(&ts[4..5], "-");
         assert_eq!(&ts[10..11], "T");
+    }
+
+    #[test]
+    fn warp_generator_resolves_country_and_lte_relays_without_cloudflare_fallback() {
+        for (id, host, label) in [
+            ("fi", "fi.llimonix.pw", "FI"), ("nl", "nl.llimonix.pw", "NL"),
+            ("pl", "pl.llimonix.pw", "PL"), ("lv", "lv.llimonix.pw", "LV"),
+            ("de", "de.llimonix.pw", "DE"), ("ee", "ee.llimonix.pw", "EE"),
+            ("ru", "ru0.llimonix.pw", "RU"), ("lte-fi", "tel.fi.llimonix.pw", "FI LTE"),
+            ("lte-pl", "tel.pl.llimonix.pw", "PL LTE"), ("lte-de", "tel.de.llimonix.pw", "DE LTE"),
+        ] {
+            let actual = select_warp_server_endpoint(Some(id), None).unwrap();
+            assert_eq!(actual, (host.into(), 500, Some(label.into())), "{id}");
+        }
+    }
+
+    #[test]
+    fn warp_generator_does_not_substitute_unknown_locations() {
+        assert!(select_warp_server_endpoint(Some("typo"), None).is_err());
+    }
+
+    #[test]
+    fn warp_generator_current_dns_addresses() {
+        assert_eq!(dns_preset_primary_ip(Some("geohide")), Some("37.221.93.141"));
+        assert_eq!(dns_preset_primary_ip(Some("geodema")), Some("2.27.169.10"));
     }
 
     #[test]
