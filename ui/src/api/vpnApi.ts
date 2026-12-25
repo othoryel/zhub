@@ -541,7 +541,6 @@ export const vpnApi = {
         kind: 'wireguard',
         server: relay?.host ?? '162.159.192.1',
         port: relay ? warpPresets.relay_port : 2408,
-        warp_routing: options?.routing,
         ping: null,
         source_group: 'Cloudflare WARP',
       },

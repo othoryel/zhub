@@ -2270,13 +2270,6 @@ pub(crate) fn validate_backup_profile_security(profile: &VpnProfileSecret) -> Zh
         }
     }
 
-    if let Some(routing) = &profile.warp_routing {
-        if profile.kind != "wireguard" || !profile.id.starts_with("warp-") {
-            return Err(ZhubError::validation("warp_routing", "WARP routing requires a generated WARP profile"));
-        }
-        routing.validate()?;
-    }
-
     if let Some(dns) = profile
         .dns_server
         .as_deref()

@@ -103,7 +103,6 @@ export interface VpnProfileSummary {
   subscription_id?: string | null;
   source_host?: string | null;
   native_only?: boolean | null;
-  warp_routing?: WarpRouting | null;
 }
 
 export interface AppRouteRule {
@@ -825,17 +824,9 @@ export interface CustomEndpointProbeResult {
 }
 
 export type WarpRelayId = keyof typeof warpPresets.relays;
-export type WarpServiceId = keyof typeof warpPresets.services;
-
-export interface WarpRouting {
-  services: WarpServiceId[];
-  exclude_lan: boolean;
-}
-
 export interface WarpGeneratorOptions {
   variant?: 'awg1' | 'awg2' | 'awg3' | 'wireguard';
   server?: 'default' | 'default2' | 'fra1' | 'fra2' | 'random' | 'custom' | WarpRelayId;
-  routing?: WarpRouting;
   custom_endpoint?: string;
   dns?: keyof typeof warpPresets.dns;
   mtu?: number;

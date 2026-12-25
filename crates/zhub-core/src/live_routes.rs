@@ -8,7 +8,6 @@ use tempfile::TempDir;
 pub(crate) struct LiveRoutes {
     dir: TempDir,
     mode: String,
-    service_split: bool,
     clash_api: Option<(u16, String)>,
 }
 
@@ -18,13 +17,8 @@ struct Set {
     bytes: Vec<u8>,
 }
 
-fn sets(mode: &str, fallback: &str, rules: &[AppRouteRule], service_split: bool) -> ZhubResult<Vec<Set>> {
-    let (mut default, rules, _) = combined::effective(mode, fallback, rules, &[]);
-    // Keep an explicit app override, but don't let a live default change
-    // silently broaden the selected services to the entire connection.
-    if service_split && default == "vpn" {
-        default = if mode == "combined" { "zapret" } else { "direct" }.into();
-    }
+fn sets(mode: &str, fallback: &str, rules: &[AppRouteRule]) -> ZhubResult<Vec<Set>> {
+    let (default, rules, _) = combined::effective(mode, fallback, rules, &[]);
     let mut result = Vec::new();
     // Full paths before basenames, then the default for new TCP/UDP flows.
     for tier in ["path", "name", "default"] {
@@ -61,24 +55,18 @@ fn sets(mode: &str, fallback: &str, rules: &[AppRouteRule], service_split: bool)
 impl LiveRoutes {
     pub(crate) async fn prepare(
         paths: &platform::AppPaths, mode: &str, default: &str, rules: &[AppRouteRule],
-        domain_count: usize, warp_routing: Option<&crate::WarpRouting>, cfg: &mut Value,
+        domain_count: usize, cfg: &mut Value,
     ) -> ZhubResult<Self> {
         let dir = tempfile::Builder::new().prefix("routes-").tempdir_in(&paths.config_dir)?;
         let mut sources = Vec::new();
         // The template ends with the validated domain/IP rules, most specific
         // first. Insert live process sets before them and catch-all sets after.
-        let mut process_index = cfg["route"]["rules"].as_array().expect("route template")
-            .len().checked_sub(domain_count)
-            .ok_or_else(|| ZhubError::Config("Missing domain routes".into()))?;
-        let split = warp_routing.filter(|routing| !routing.services.is_empty());
-        if let Some(routing) = split {
-            routing.append_service_rules(cfg);
-        }
-        let service_split = split.is_some();
         let routes = cfg["route"]["rules"].as_array_mut().expect("route template");
+        let mut process_index = routes.len().checked_sub(domain_count)
+            .ok_or_else(|| ZhubError::Config("Missing domain routes".into()))?;
         let mut process_dns_rules = Vec::new();
         let mut default_dns_rules = Vec::new();
-        for set in sets(mode, default, rules, service_split)? {
+        for set in sets(mode, default, rules)? {
             let path = dir.path().join(&set.tag);
             platform::atomic_write_bytes(&path, &set.bytes, true)?;
             sources.push(json!({"type":"local", "tag":set.tag, "format":"source", "path":path}));
@@ -141,7 +129,7 @@ impl LiveRoutes {
             });
         #[cfg(not(test))]
         platform::check_singbox(paths, &serde_json::to_vec(cfg)?).await?;
-        Ok(Self { dir, mode: mode.into(), service_split, clash_api })
+        Ok(Self { dir, mode: mode.into(), clash_api })
     }
 
     pub(crate) async fn stage(
@@ -150,7 +138,7 @@ impl LiveRoutes {
         let mut cfg: Value = serde_json::from_slice(config)?;
         let staged = tempfile::Builder::new().prefix("check-").tempdir_in(&paths.config_dir)?;
         let mut changes = Vec::new();
-        for (i, set) in sets(&self.mode, default, rules, self.service_split)?.into_iter().enumerate() {
+        for (i, set) in sets(&self.mode, default, rules)?.into_iter().enumerate() {
             let path = self.dir.path().join(&set.tag);
             let old = std::fs::read(&path)?;
             if old == set.bytes { continue; }
@@ -440,7 +428,7 @@ mod tests {
             AppRouteRule { process: "browser.exe".into(), route: "zapret".into() },
         ];
         for mode in ["vpn", "zapret", "combined"] {
-            let active: Vec<_> = sets(mode, "direct", &rules, false).unwrap().into_iter()
+            let active: Vec<_> = sets(mode, "direct", &rules).unwrap().into_iter()
                 .filter(|s| {
                     let doc: Value = serde_json::from_slice(&s.bytes).unwrap();
                     !doc["rules"].as_array().unwrap().is_empty()

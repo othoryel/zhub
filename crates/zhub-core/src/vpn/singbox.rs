@@ -254,15 +254,6 @@ pub fn build_singbox_config(
     tun_inbound.insert("mtu".to_string(), json!(tun_mtu));
     tun_inbound.insert("auto_route".to_string(), json!(true));
     tun_inbound.insert("strict_route".to_string(), json!(true));
-    if profile.warp_routing.as_ref().is_some_and(|routing| routing.exclude_lan) {
-        // The default private-IP rule routes LAN directly inside sing-box.
-        // With this option the LAN stays outside the TUN interface altogether.
-        let mut lan = vec!["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"];
-        if include_ipv6_tun {
-            lan.extend(["fc00::/7", "fe80::/10"]);
-        }
-        tun_inbound.insert("route_exclude_address".to_string(), json!(lan));
-    }
     // sing-box 1.14+ defaults udp_mapping/udp_filtering to endpoint_independent;
     // omit deprecated endpoint_independent_nat (no-op since 1.11).
     tun_inbound.insert("udp_timeout".to_string(), json!("5m"));

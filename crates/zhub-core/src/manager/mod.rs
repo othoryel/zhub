@@ -1569,7 +1569,7 @@ impl AppManager {
                 }
             }
             live_routes = Some(crate::live_routes::LiveRoutes::prepare(
-                &self.paths, mode, &fallback, &rules, domains.len(), profile.warp_routing.as_ref(), &mut cfg,
+                &self.paths, mode, &fallback, &rules, domains.len(), &mut cfg,
             ).await?);
             (self.paths.config_dir.join("sing-box.json"), serde_json::to_vec_pretty(&cfg)?, scope)
         };

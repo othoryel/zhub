@@ -1,15 +1,5 @@
 use super::*;
 
-pub(super) fn combined_default_applies(state: &AppState, desired: &str) -> bool {
-    // A service-specific profile can override the default for individual domains.
-    state.mode == "combined"
-        && state.combined_default_route == desired
-        && !state.profiles.iter().any(|profile| {
-            Some(&profile.id) == state.active_profile.as_ref()
-                && profile.warp_routing.as_ref().is_some_and(|r| !r.services.is_empty())
-        })
-}
-
 impl AppManager {
     pub async fn run_check(
         &self,
@@ -309,13 +299,15 @@ impl AppManager {
             AutoFixDesiredRoute::Default => None,
             AutoFixDesiredRoute::Zapret
                 if state.mode == "zapret"
-                    || combined_default_applies(&state, "zapret") =>
+                    || (state.mode == "combined"
+                        && state.combined_default_route == "zapret") =>
             {
                 None
             }
             AutoFixDesiredRoute::Zapret => Some("zapret"),
             AutoFixDesiredRoute::Vpn
-                if combined_default_applies(&state, "vpn") =>
+                if state.mode == "combined"
+                    && state.combined_default_route == "vpn" =>
             {
                 None
             }
@@ -1331,7 +1323,8 @@ impl AppManager {
                 .filter(|rule| rule.source != "auto_fix")
                 .map(|rule| (rule.domain_suffix.clone(), rule.route.clone()))
                 .collect();
-            if combined_default_applies(&current, "vpn")
+            if current.mode == "combined"
+                && current.combined_default_route == "vpn"
             {
                 let profile = self.auto_fix_profile_id(&current, None);
                 let phase = self

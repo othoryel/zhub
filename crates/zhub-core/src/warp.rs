@@ -17,7 +17,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::error::{ZhubError, ZhubResult};
-use crate::types::{VpnProfileSecret, WarpRouting};
+use crate::types::VpnProfileSecret;
 use std::collections::HashMap;
 
 const WARP_REG_HOST: &str = "api.cloudflareclient.com";
@@ -1053,13 +1053,12 @@ fn parse_custom_warp_endpoint(raw: &str) -> ZhubResult<(String, u16)> {
     ))
 }
 
-// Shared with the UI. Only preset IDs cross IPC or get persisted as routing settings.
+// Shared with the UI.
 #[derive(Deserialize)]
 struct WarpPresets {
     relay_port: u16,
     relays: HashMap<String, RelayPreset>,
     dns: HashMap<String, DnsPreset>,
-    services: HashMap<String, ServicePreset>,
 }
 
 #[derive(Deserialize)]
@@ -1073,60 +1072,12 @@ struct DnsPreset {
     ip: String,
 }
 
-#[derive(Deserialize)]
-struct ServicePreset {
-    domains: Vec<String>,
-    #[serde(default)]
-    cidrs: Vec<String>,
-}
-
 fn presets() -> &'static WarpPresets {
     static PRESETS: std::sync::OnceLock<WarpPresets> = std::sync::OnceLock::new();
     PRESETS.get_or_init(|| {
         serde_json::from_str(include_str!("../../../assets/warp-presets.json"))
             .expect("valid bundled WARP presets")
     })
-}
-
-impl WarpRouting {
-    pub(crate) fn validate(&self) -> ZhubResult<()> {
-        let services = &presets().services;
-        if self.services.len() > services.len()
-            || self.services.iter().any(|key| !services.contains_key(key))
-        {
-            return Err(ZhubError::validation("routing.services", "Invalid WARP service selection"));
-        }
-        Ok(())
-    }
-
-    // Called after explicit domain rules and before the live default rule sets.
-    // WireGuard AllowedIPs must still cover the tunnel health check and VPN DNS.
-    pub(crate) fn append_service_rules(&self, cfg: &mut serde_json::Value) {
-        use serde_json::json;
-        let mut domains = std::collections::BTreeSet::new();
-        let mut cidrs = std::collections::BTreeSet::new();
-        for id in &self.services {
-            let service = &presets().services[id];
-            domains.extend(service.domains.iter());
-            cidrs.extend(service.cidrs.iter());
-        }
-        let routes = cfg["route"]["rules"].as_array_mut().expect("route template");
-        routes.push(json!({"domain_suffix": domains, "action":"route", "outbound":"vpn"}));
-        if !cidrs.is_empty() {
-            routes.push(json!({"ip_cidr": cidrs, "action":"route", "outbound":"vpn"}));
-        }
-        if cfg["dns"].get("rules").is_none() {
-            cfg["dns"]["rules"] = json!([]);
-        }
-        cfg["dns"]["rules"].as_array_mut().expect("DNS template")
-            .push(json!({"domain_suffix": domains, "server":"dns"}));
-        // A combined profile's "direct" outbound belongs to Zapret. Keep an
-        // explicitly selected bypass intact.
-        if cfg["route"]["final"] == "vpn" {
-            cfg["route"]["final"] = json!("direct");
-        }
-        cfg["dns"]["final"] = json!("bootstrap");
-    }
 }
 
 fn select_warp_server_endpoint(
@@ -1199,9 +1150,6 @@ pub async fn register_warp_profile_with_options(
     if !matches!(variant.as_str(), "awg1" | "awg2" | "awg3" | "wireguard") {
         return Err(ZhubError::validation("variant", "Unknown WARP variant"));
     }
-    if let Some(routing) = &opts.routing {
-        routing.validate()?;
-    }
     let dns = dns_preset_primary_ip(opts.dns.as_deref())
         .ok_or_else(|| ZhubError::validation("dns", "Unknown WARP DNS preset"))?;
     let (ep_host, ep_port, server_label) = select_warp_server_endpoint(
@@ -1255,7 +1203,6 @@ pub async fn register_warp_profile_with_options(
     }
 
     profile.dns_server = Some(dns.to_string());
-    profile.warp_routing = opts.routing.clone();
     if !matches!(opts.server.as_deref().map(str::trim), None | Some("" | "def" | "default" | "default2" | "random")) {
         profile.warp_routing.get_or_insert_with(Default::default).pin_endpoint = true;
     }

@@ -4094,26 +4094,6 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         assert_eq!(mgr.get_state().profiles.len(), 3);
     }
 
-    #[test]
-    fn warp_generator_autofix_keeps_explicit_rules_for_split_services() {
-        use super::autofix_scan::combined_default_applies;
-        let mut state = AppState::default();
-        state.mode = "combined".into();
-        state.combined_default_route = "vpn".into();
-        let mut profile = crate::warp::build_warp_amneziawg_singbox_profile(
-            "test-private".into(), "test-peer".into(), vec!["172.16.0.2/32".into()], None, "192.0.2.1:500",
-        ).to_summary(None);
-        profile.warp_routing = Some(crate::WarpRouting {
-            services: vec!["telegram".into()], exclude_lan: true, ..Default::default()
-        });
-        state.profiles.push(profile);
-        assert!(combined_default_applies(&state, "vpn"));
-        state.active_profile = Some(state.profiles[0].id.clone());
-        assert!(!combined_default_applies(&state, "vpn"));
-        state.profiles[0].warp_routing.as_mut().unwrap().services.clear();
-        assert!(combined_default_applies(&state, "vpn"));
-    }
-
     #[tokio::test]
     async fn warp_generator_pinned_cloudflare_address_survives_fallback() {
         let dir = tempfile::tempdir().unwrap();
@@ -4132,7 +4112,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
     }
 
     #[tokio::test]
-    async fn warp_generator_routes_selected_services_only_for_this_profile() {
+    async fn warp_generator_legacy_split_settings_do_not_override_zhub_rules() {
         use serde_json::{json, Value};
         let dir = tempfile::tempdir().unwrap();
         let mgr = AppManager::new(test_paths(dir.path()));
@@ -4156,24 +4136,18 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
             let start = mgr.prepare_vpn(Some(&id), mode).await.unwrap();
             let cfg: Value = serde_json::from_slice(&start.bytes).unwrap();
             let rules = cfg["route"]["rules"].as_array().unwrap();
-            let manual = rules.iter().position(|r| r["domain_suffix"][0] == "studio.youtube.com").unwrap();
-            let youtube = rules.iter().position(|r| r["domain_suffix"].as_array()
-                .is_some_and(|ds| ds.contains(&json!("youtube.com")))).expect("profile service route");
-            assert!(manual < youtube);
-            assert_eq!(rules[youtube]["outbound"], "vpn");
-            assert_eq!(cfg["route"]["final"], "direct");
-            assert_eq!(cfg["dns"]["final"], "bootstrap");
-            assert!(cfg["dns"]["rules"].as_array().unwrap().iter().any(|r| r["server"] == "dns"
-                && r["domain_suffix"].as_array().is_some_and(|ds| ds.contains(&json!("telegram.org")))));
-            assert!(rules.iter().any(|r| r["inbound"][0] == "hub-check" && r["outbound"] == "vpn"));
-            assert!(cfg["inbounds"][1]["route_exclude_address"].as_array().unwrap().contains(&json!("192.168.0.0/16")));
+            let direct = if mode == "combined" { "bypass" } else { "direct" };
+            assert!(rules.iter().any(|r| r["domain_suffix"][0] == "studio.youtube.com"
+                && r["outbound"] == direct), "{mode}");
+            assert!(!cfg.to_string().contains("telegram.org"));
+            assert!(!cfg["inbounds"][1]["route_exclude_address"].to_string().contains("192.168.0.0/16"));
             let sets = cfg["route"]["rule_set"].as_array().unwrap();
             let vpn_default = sets.iter().find(|s| s["tag"] == "apps-default-vpn").unwrap();
             let file = std::fs::read(vpn_default["path"].as_str().unwrap()).unwrap();
-            assert_eq!(serde_json::from_slice::<Value>(&file).unwrap()["rules"], json!([]));
+            assert_ne!(serde_json::from_slice::<Value>(&file).unwrap()["rules"], json!([]));
             let live = start.live_routes.as_ref().unwrap();
             let staged = live.stage(&mgr.paths, &start.bytes, "vpn", &[]).await.unwrap();
-            assert!(!staged.has_changes(), "saving the global VPN default widened the service routes");
+            assert!(!staged.has_changes(), "global VPN default already applies");
             if let Some(bin) = std::env::var_os("ZHUB_TEST_SING_BOX") {
                 let path = dir.path().join("warp-check.json");
                 std::fs::write(&path, &*start.bytes).unwrap();

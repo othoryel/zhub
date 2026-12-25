@@ -158,8 +158,6 @@ pub struct VpnProfileSummary {
     /// No part of the private configuration is serialized in this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_only: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warp_routing: Option<WarpRouting>,
 }
 
 /// Deterministic 16-hex-char identifier for a subscription URL (SHA-256 of normalized URL).
@@ -212,18 +210,15 @@ pub struct AwgJunkConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct WarpRouting {
+// Older profiles may also contain services and exclude_lan. Ignore both.
+#[serde(default)]
+pub struct WarpRelayOptions {
     pub(crate) pin_endpoint: bool,
-    pub services: Vec<String>,
-    pub exclude_lan: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct WarpGeneratorOptions {
-    #[serde(default)]
-    pub routing: Option<WarpRouting>,
     #[serde(default)]
     pub variant: Option<String>,
     #[serde(default)]
@@ -280,7 +275,7 @@ pub struct VpnProfileSecret {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_server: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warp_routing: Option<WarpRouting>,
+    pub warp_routing: Option<WarpRelayOptions>,
 }
 
 impl Zeroize for VpnProfileSecret {
@@ -393,7 +388,6 @@ impl VpnProfileSecret {
             source_group: self.source_group.clone(),
             subscription_id,
             source_host,
-            warp_routing: self.warp_routing.clone(),
             native_only: match self.kind.as_str() {
                 "amneziawg" => Some(
                     crate::vpn::validate_saved_native_profile(self).is_err()

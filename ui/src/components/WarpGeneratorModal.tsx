@@ -6,7 +6,6 @@ import {
   Globe,
   Info,
   Loader2,
-  Route,
   Server,
   Settings2,
   Shield,
@@ -15,7 +14,7 @@ import {
 } from 'lucide-react';
 import { openExternalUrl } from '../api';
 import type { ResolvedLang } from '../i18n';
-import type { WarpGeneratorOptions, WarpRelayId, WarpServiceId } from '../types';
+import type { WarpGeneratorOptions, WarpRelayId } from '../types';
 import presets from '../../../assets/warp-presets.json';
 import { CountryFlag } from './IpFlag';
 
@@ -37,7 +36,6 @@ type VariantId = NonNullable<WarpGeneratorOptions['variant']>;
 
 const RELAY_IDS = Object.keys(presets.relays) as WarpRelayId[];
 const DNS_IDS = Object.keys(presets.dns) as DnsId[];
-const SERVICE_IDS = Object.keys(presets.services) as WarpServiceId[];
 
 const EXTRA_SERVERS = {
   default: ['Стандартный', 'Standard', '162.159.192.1:2408'],
@@ -126,8 +124,6 @@ export function WarpGeneratorModal({
   const [server, setServer] = useState<ServerId>('default');
   const [customEndpoint, setCustomEndpoint] = useState('');
   const [dns, setDns] = useState<DnsId>('cf');
-  const [services, setServices] = useState<WarpServiceId[]>([]);
-  const [excludeLan, setExcludeLan] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [showTechDetails, setShowTechDetails] = useState(false);
   const [mtu, setMtu] = useState('1280');
@@ -165,7 +161,6 @@ export function WarpGeneratorModal({
         server,
         custom_endpoint: server === 'custom' ? customEndpoint.trim() : undefined,
         dns,
-        routing: services.length || excludeLan ? { services, exclude_lan: excludeLan } : undefined,
         mtu: Number.isFinite(parsedMtu) ? parsedMtu : 1280,
         ipv6,
         keepalive: keepaliveEnabled
@@ -356,8 +351,8 @@ export function WarpGeneratorModal({
                 </button>.
                 {selected.code && !selected.lte && (
                   <span className="text-[var(--text-secondary)]">
-                    {ru ? ' Выберите нужные сервисы ниже. У провайдера есть ограничения на объём трафика.'
-                      : ' Select services below. The operator limits traffic on these relays.'}
+                    {ru ? ' У провайдера есть ограничения на объём трафика.'
+                      : ' The operator limits traffic on these relays.'}
                   </span>
                 )}
               </p>
@@ -396,41 +391,6 @@ export function WarpGeneratorModal({
                 </button>
               ))}
             </div>
-          </div>
-
-          <div className="space-y-2">
-            <div className="flex items-center flex-wrap gap-1.5 text-[12.5px] font-medium text-[var(--text-secondary)]">
-              <Route className="w-3.5 h-3.5 text-[var(--accent)]" strokeWidth={1.6} />
-              <span>{ru ? 'Раздельное туннелирование' : 'Split tunneling'}</span>
-              {services.length > 0 && (
-                <button type="button" disabled={!!busyVariant} className="text-[11.5px] text-[var(--accent)] hover:underline"
-                  onClick={() => setServices([])}>
-                  {ru ? 'Сбросить' : 'Clear'} ({services.length})
-                </button>
-              )}
-              <label className="ml-auto flex items-center gap-1.5 text-[12px] cursor-pointer">
-                <input type="checkbox" checked={excludeLan} disabled={!!busyVariant}
-                  onChange={(e) => setExcludeLan(e.target.checked)} className="accent-[var(--accent)]" />
-                {ru ? 'Исключить LAN' : 'Exclude LAN'}
-              </label>
-            </div>
-            <div role="group" aria-label={ru ? 'Сервисы через WARP' : 'Services via WARP'}
-              className="grid grid-cols-3 sm:grid-cols-5 gap-1.5">
-              {SERVICE_IDS.map((id) => (
-                <button key={id} type="button" disabled={!!busyVariant} aria-pressed={services.includes(id)}
-                  onClick={() => setServices((ids) => ids.includes(id) ? ids.filter((v) => v !== id) : [...ids, id])}
-                  className={choiceStyle(services.includes(id)) + ' py-1.5 text-[11.5px] font-medium'}>
-                  {presets.services[id].name}
-                </button>
-              ))}
-            </div>
-            <p aria-live="polite" className="text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
-              {services.length
-                ? (ru ? 'Через WARP идут выбранные домены и сети Telegram, если он отмечен. Остальное идёт напрямую или через Zapret. Правила приложений и доменов имеют приоритет.'
-                  : 'WARP handles selected domains and, if selected, Telegram networks. Other traffic goes direct or via Zapret. App and domain rules take precedence.')
-                : (ru ? 'Без выбора действуют общие правила ZHub. Выберите сервисы, чтобы направить через WARP только их домены.'
-                  : 'With no selection, ZHub routing applies. Select services to route only their domains through WARP.')}
-            </p>
           </div>
 
           {/* Advanced collapsible */}
