@@ -26,6 +26,8 @@ import {
   drawSakuraEffect,
   drawStarsEffect,
   mixRgb,
+  resizeExtraEffectsState,
+  type ExtraEffectsState,
 } from './effects/extraEffects';
 
 export function EffectsCanvas() {
@@ -75,8 +77,11 @@ export function EffectsCanvas() {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
     };
 
+    let extraStateRef: ExtraEffectsState | null = null;
     const resizeCanvas = () => {
       if (paused || document.hidden) return;
+      const prevVw = vw;
+      const prevVh = vh;
       vw = window.innerWidth;
       vh = window.innerHeight;
       if (vw < 1 || vh < 1) {
@@ -89,6 +94,9 @@ export function EffectsCanvas() {
       canvas.style.width = `${vw}px`;
       canvas.style.height = `${vh}px`;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (extraStateRef && (vw !== prevVw || vh !== prevVh)) {
+        resizeExtraEffectsState(extraStateRef, effectMode, prevVw, prevVh, vw, vh);
+      }
     };
     if (paused) {
       shrinkCanvas();
@@ -238,8 +246,9 @@ export function EffectsCanvas() {
       surfacesNeedRectSync = true;
       scheduleSurfaceRefresh();
     });
+    const needsSurfaces = effectMode === 'snow' || effectMode === 'rain';
     const rootEl = document.getElementById('root');
-    if (rootEl) {
+    if (needsSurfaces && rootEl) {
       mutationObserver.observe(rootEl, {
         childList: true,
         subtree: true,
@@ -607,7 +616,7 @@ export function EffectsCanvas() {
         const dx = pointer.x - pointer.prevX;
         const dy = pointer.y - pointer.prevY;
         pointer.travelX += Math.hypot(dx, dy);
-        if (pointer.travelX >= 4 || activeBall || draggedSnowman) {
+        if (activeBall || draggedSnowman) {
           setSnowDragLock(true);
         }
 
@@ -632,6 +641,7 @@ export function EffectsCanvas() {
               angle: 0,
               grounded: initial.surfaceY !== null,
             };
+            setSnowDragLock(true);
             spawnSnowBurst(activeBall.x, activeBall.y, 6, 0.48);
           }
         }
@@ -744,7 +754,8 @@ export function EffectsCanvas() {
     window.addEventListener('pointerdown', onPointerDown, { passive: true });
     window.addEventListener('pointerup', onPointerUp, { passive: true });
     window.addEventListener('pointercancel', onPointerCancel, { passive: true });
-    window.addEventListener('pointerleave', onPointerLeave, { passive: true });
+    document.documentElement.addEventListener('pointerleave', onPointerLeave, { passive: true });
+    window.addEventListener('blur', onPointerLeave, { passive: true });
 
     const snowSprites = effectMode === 'snow' ? createSnowSprites(isLight) : null;
 
@@ -757,6 +768,7 @@ export function EffectsCanvas() {
     const motes: StarlightMote[] = [];
     const nodes: TelemetryNode[] = [];
     const extraState = createExtraEffectsState(effectMode, vw, vh);
+    extraStateRef = extraState;
 
     const spawnFlake = (randomY: boolean): SnowFlake => {
       const roll = Math.random();
@@ -1946,7 +1958,8 @@ export function EffectsCanvas() {
       window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerCancel);
-      window.removeEventListener('pointerleave', onPointerLeave);
+      document.documentElement.removeEventListener('pointerleave', onPointerLeave);
+      window.removeEventListener('blur', onPointerLeave);
       document.removeEventListener('selectstart', onSelectStart);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };

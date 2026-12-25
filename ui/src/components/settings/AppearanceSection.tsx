@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ImagePlus, RotateCcw, Sparkles, Trash2 } from 'lucide-react';
 import type { ResolvedLang } from '../../i18n';
 import {
@@ -22,7 +22,16 @@ export function AppearanceSection({ lang }: { lang: ResolvedLang }) {
     ? 'Не удалось сохранить фон в хранилище (превышен лимит). Фон применён только до перезапуска.'
     : 'Could not persist background (storage quota exceeded). Applied for this session only.';
 
+  const opIdRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      opIdRef.current += 1;
+    };
+  }, []);
+
   const patchAppearance = (patch: Partial<AppearanceSettings>) => {
+    opIdRef.current += 1;
     setBgError('');
     setAppearance(
       saveAppearance(patch, {
@@ -35,9 +44,11 @@ export function AppearanceSection({ lang }: { lang: ResolvedLang }) {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    const opId = ++opIdRef.current;
     setBgError('');
     try {
       const dataUrl = await processBackgroundImageFile(file, lang);
+      if (opId !== opIdRef.current) return;
       const next = saveAppearance(
         {
           customBgDataUrl: dataUrl,
@@ -49,6 +60,7 @@ export function AppearanceSection({ lang }: { lang: ResolvedLang }) {
       );
       setAppearance(next);
     } catch (err) {
+      if (opId !== opIdRef.current) return;
       setBgError(err instanceof Error ? err.message : String(err));
     }
   };
@@ -74,6 +86,7 @@ export function AppearanceSection({ lang }: { lang: ResolvedLang }) {
         <button
           type="button"
           onClick={() => {
+            opIdRef.current += 1;
             setBgError('');
             setAppearance(resetAppearance());
           }}

@@ -33,20 +33,6 @@ export function VpnComponents() {
         : 'Subscriptions, native AmneziaWG (1.0–3.x), WireGuard, Xray and app routing. Verified GitHub download.',
     },
     {
-      id: 'openvpn',
-      name: 'OpenVPN',
-      repo: 'OpenVPN/openvpn',
-      present: state?.capabilities.openvpn_found,
-      builtin: false,
-      note: linux
-        ? ru
-          ? 'Для файлов .ovpn. Фоновая установка через системный менеджер пакетов.'
-          : '.ovpn files. Background installation using the system package manager.'
-        : ru
-          ? 'Для файлов .ovpn. Фоновая установка через WinGet. Версия пакета может отличаться от релиза GitHub.'
-          : '.ovpn files. Background install via WinGet. Package version may differ from GitHub.',
-    },
-    {
       id: 'tg_proxy',
       name: 'Telegram WS Proxy',
       repo: 'Flowseal/tg-ws-proxy',

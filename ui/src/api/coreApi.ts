@@ -77,6 +77,7 @@ export const coreApi = {
   },
 
   async openTele2drive(): Promise<void> {
+    if (!isTauri()) throw new Error('Desktop app required');
     return invoke<void>('open_tele2drive');
   },
 
@@ -480,26 +481,16 @@ export const coreApi = {
     };
   },
 
-  async saveZapretConfig(payload: SaveZapretConfigRequest): Promise<ZapretConfigPayload> {
-    if (isTauri()) return invoke<ZapretConfigPayload>('save_zapret_config', { payload });
+  async saveZapretConfig(payload: SaveZapretConfigRequest): Promise<AppState> {
+    if (isTauri()) return invoke<AppState>('save_zapret_config', { payload });
     setMockZapretConfig(JSON.parse(JSON.stringify(payload.config)) as ZapretConfig);
     mockState.custom_domains = [...payload.custom_domains];
     setMockExcludeDomains([...payload.exclude_domains]);
-    const previews = buildMockPreviews(mockZapretConfig);
-    bumpAndEmit({
+    return bumpAndEmit({
       name: 'config',
       detail: payload.apply_now ? 'Saved and applied Zapret config' : 'Saved Zapret config',
       ok: true,
     });
-    return {
-      config: JSON.parse(JSON.stringify(mockZapretConfig)) as ZapretConfig,
-      custom_domains: [...mockState.custom_domains],
-      exclude_domains: [...mockExcludeDomains],
-      linux_preview: previews.linux,
-      winws_preview: previews.winws,
-      strategy_id: mockState.active_strategy,
-      raw_warning: '',
-    };
   },
 
   async saveCustomStrategy(name: string, config: ZapretConfig): Promise<AppState> {

@@ -27,6 +27,7 @@ export const MOCK_IS_LINUX =
 export const MOCK_DAEMON_OFF = MOCK_QUERY?.get('daemon') === 'off';
 
 export const PRESET_ACCENTS: Record<string, { dark: string; light: string }> = {
+  '#2dd4bf': { dark: '#2dd4bf', light: '#0d9488' },
   '#38bdf8': { dark: '#38bdf8', light: '#0284c7' },
   '#10b981': { dark: '#10b981', light: '#059669' },
   '#f59e0b': { dark: '#f59e0b', light: '#d97706' },
@@ -65,7 +66,7 @@ export function computeMockTheme(mode: string, accentSource: string, customAccen
   return {
     mode: resolvedMode,
     accent,
-    accent_hover: resolvedMode === 'dark' ? '#7dd3fc' : '#0369a1',
+    accent_hover: resolvedMode === 'dark' ? `color-mix(in srgb, ${accent} 82%, white)` : `color-mix(in srgb, ${accent} 84%, black)`,
     accent_soft: `rgba(${r}, ${g}, ${b}, ${resolvedMode === 'dark' ? 0.15 : 0.12})`,
     accent_fg: accentFg,
     contrast_ratio: resolvedMode === 'dark' ? 8.4 : 4.8,
@@ -78,10 +79,10 @@ export let mockListeners: EventHandlers[] = [];
 export let mockState: AppState = createInitialMockState();
 export let mockPhoneProxyRule = false;
 export let mockDiscordRpcConfig: DiscordRpcConfig = {
-  enabled: true,
+  enabled: false,
   client_id: '1585841920775692401',
-  show_strategy: true,
-  show_vpn: true,
+  show_strategy: false,
+  show_vpn: false,
   show_timer: true,
   large_image: 'zhub',
 };
@@ -233,7 +234,6 @@ export function createInitialMockState(): AppState {
       is_admin: MOCK_IS_LINUX ? !MOCK_DAEMON_OFF : true,
       daemon_connected: MOCK_IS_LINUX ? !MOCK_DAEMON_OFF : true,
       singbox_found: MOCK_QUERY?.get('singbox') !== 'off',
-      openvpn_found: MOCK_IS_LINUX,
       amneziawg_found: false,
       firewall_backend: MOCK_IS_LINUX ? 'nftables' : 'windivert',
     },

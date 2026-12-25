@@ -7,7 +7,6 @@ export interface Capabilities {
   is_admin: boolean;
   daemon_connected: boolean;
   singbox_found: boolean;
-  openvpn_found: boolean;
   amneziawg_found: boolean;
   firewall_backend?: string | null;
 }

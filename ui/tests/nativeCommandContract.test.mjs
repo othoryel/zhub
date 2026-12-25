@@ -88,3 +88,10 @@ test('native contract check handles required, optional, and snake_case arguments
   assert.equal(validate(spec, 'choose', []), 'missing argument: group_key');
   assert.equal(validate(spec, 'absent', []), 'unregistered command: absent');
 });
+test('save_zapret_config return type matches Rust AppState contract', () => {
+  const rustMatch = rust.match(/fn\s+save_zapret_config\b[\s\S]*?->\s*Result<([^,>]+)/);
+  assert.ok(rustMatch, 'could not locate save_zapret_config return type in Rust');
+  assert.equal(rustMatch[1].trim(), 'AppState');
+  const coreApi = read(join(ui, 'api/coreApi.ts'));
+  assert.match(coreApi, /invoke<AppState>\('save_zapret_config'/);
+});

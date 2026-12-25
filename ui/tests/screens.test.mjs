@@ -34,20 +34,22 @@ for (const lang of ['ru', 'en']) {
   test(`${lang} VPN component notices disappear after installation`, async () => {
     const state = structuredClone(sample);
     state.mode = 'off';
-    state.profiles = ['openvpn', 'amneziawg', 'openvpn', 'wireguard'].map((kind,id) =>
-      ({kind, id: String(id), name:'Lab ' + id, server:'example.org', port:443, ping:null}));
+    state.profiles = [
+      {kind: 'amneziawg', id: '0', name: 'Lab 0', server: 'example.org', port: 443, ping: null, native_only: true},
+      {kind: 'amneziawg', id: '1', name: 'Lab 1', server: 'example.org', port: 443, ping: null, native_only: false},
+      {kind: 'wireguard', id: '2', name: 'Lab 2', server: 'example.org', port: 443, ping: null},
+    ];
     const caps = state.capabilities;
-    Object.assign(caps, {openvpn_found:false, amneziawg_found:false, singbox_found:true});
+    Object.assign(caps, {amneziawg_found:false, singbox_found:true});
     const html = await render('Vpn',lang,state,{defaultExpanded:true});
     assert.equal(html.match(/role="status"/g)?.length, 1);
     assert.match(html, /status-warn/);
     const prefix = lang === 'ru' ? 'Требуется' : 'Requires';
-    assert.ok(html.includes(prefix + ' OpenVPN'));
-    assert.ok(!html.includes(prefix + ' AmneziaWG'));
-    Object.assign(caps, {openvpn_found:true, amneziawg_found:true});
+    assert.ok(html.includes(prefix + ' AmneziaWG'));
+    Object.assign(caps, {amneziawg_found:true});
     const ready = await render('Vpn',lang,state,{defaultExpanded:true});
     assert.ok(!ready.includes('role="status"'));
-    assert.ok(!ready.includes(prefix + ' OpenVPN'));
+    assert.ok(!ready.includes(prefix + ' AmneziaWG'));
   });
 }
 

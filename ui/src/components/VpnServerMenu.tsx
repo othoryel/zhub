@@ -16,10 +16,10 @@ async function measure(key: string, profiles: VpnProfileSummary[]) {
   useProgress.setState({ job: { key, done, total } });
   try {
     for (let i = 0; i < total; i += 4) {
-      await Promise.all(profiles.slice(i, i + 4).map(async p => {
-        await useZhubStore.getState().pingVpn(p.id);
-        useProgress.setState({ job: { key, done: ++done, total } });
-      }));
+      const chunk = profiles.slice(i, i + 4);
+      await useZhubStore.getState().pingVpn(chunk.map((p) => p.id));
+      done += chunk.length;
+      useProgress.setState({ job: { key, done, total } });
     }
   } finally {
     useProgress.setState({ job: null });

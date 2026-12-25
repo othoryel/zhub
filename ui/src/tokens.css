@@ -47,6 +47,7 @@
   --bg-canvas: var(--g-dark-900);
   --bg-sidebar: var(--g-dark-950);
   --bg-card: var(--g-dark-850);
+  --bg-surface: var(--bg-card);
   --bg-elevated: var(--g-dark-800);
   --card-opacity: 100%;
   --card-blur: 0px;
@@ -116,6 +117,7 @@
   --bg-canvas: var(--g-light-50);
   --bg-sidebar: var(--g-light-75);
   --bg-card: var(--g-light-0);
+  --bg-surface: var(--bg-card);
   --bg-elevated: var(--g-light-100);
   --bg-input: var(--g-light-100);
   --bg-hover: rgba(22, 22, 24, 0.045);

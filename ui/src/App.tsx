@@ -307,8 +307,11 @@ export function App() {
             />
           ) : activeBgPreset?.cssBackground ? (
             <div
-              className="absolute inset-0"
-              style={{ backgroundImage: activeBgPreset.cssBackground }}
+              className="absolute -inset-6 transition-[filter] duration-200"
+              style={{
+                backgroundImage: activeBgPreset.cssBackground,
+                filter: appearance.bgBlur > 0 ? `blur(${appearance.bgBlur}px)` : undefined,
+              }}
             />
           ) : null}
           <div

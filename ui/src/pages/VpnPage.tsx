@@ -39,8 +39,8 @@ import type { VpnProfileSummary } from '../types';
 
 type SortMode = 'source' | 'ping';
 
-export function chooseVpnAction(kind: string | undefined, mode: string, explicitVpnOnly: boolean): 'vpn' | 'combined' {
-  return !explicitVpnOnly && kind !== 'openvpn' && (mode === 'zapret' || mode === 'combined')
+export function chooseVpnAction(_kind: string | undefined, mode: string, explicitVpnOnly: boolean): 'vpn' | 'combined' {
+  return !explicitVpnOnly && (mode === 'zapret' || mode === 'combined')
     ? 'combined' : 'vpn';
 }
 
@@ -82,9 +82,6 @@ function formatProtocolBadge(kind: string): string {
     case 'awg':
     case 'amneziawg':
       return 'AWG';
-    case 'ovpn':
-    case 'openvpn':
-      return 'OVPN';
     case 'socks':
     case 'socks5':
       return 'SOCKS';
@@ -118,7 +115,7 @@ function vpnCopy(lang: ResolvedLang, isLinux: boolean) {
     case 'ru':
       return {
         importPlaceholder:
-          'Вставьте HTTPS-подписку, happ://add/…, v2raytun://…, hiddify://…, ссылки vless:// / hy2:// / tuic:// / ss:// / wg:// / vpn://, JSON, Clash YAML, .conf, .ovpn или Base64…',
+          'Вставьте HTTPS-подписку, happ://add/…, v2raytun://…, hiddify://…, ссылки vless:// / hy2:// / tuic:// / ss:// / wg:// / vpn://, JSON, Clash YAML, .conf или Base64…',
         importNamePlaceholder: 'Название группы / профиля (необязательно)',
         fromFile: 'Из файла',
         rejectedTitle: 'Отклонённые строки',
@@ -129,14 +126,12 @@ function vpnCopy(lang: ResolvedLang, isLinux: boolean) {
         downloadAwgTitle: isLinux
           ? 'Требуется awg-quick: установите amneziawg-tools и amneziawg-dkms (AUR на Arch Linux) или соберите из релизов'
           : undefined,
-        openvpnHintArch: 'Не найден: sudo pacman -S openvpn',
-        openvpnHintOther: 'Не найден: установите пакет openvpn',
         daemonWarnTitle: 'Для TUN и AmneziaWG нужен zhub-daemon.service',
         daemonWarnDesc:
-          'Без прав root или активной службы zhub-daemon.service невозможно создавать сетевой интерфейс TUN и подключать профили AmneziaWG / OpenVPN.',
+          'Без прав root или активной службы zhub-daemon.service невозможно создавать сетевой интерфейс TUN и подключать профили AmneziaWG.',
         daemonReconnect: 'Переподключить',
         formatsHint:
-          'Поддерживаются: HTTPS-подписки, happ://add/…, v2raytun://, hiddify://, clash://, sub://, vless, vmess, trojan, ss, hy2, hysteria, tuic, anytls, wg/awg (.conf), vpn://, socks5, http(s), ssh, OpenVPN (.ovpn), JSON, Clash YAML и Base64.',
+          'Поддерживаются: HTTPS-подписки, happ://add/…, v2raytun://, hiddify://, clash://, sub://, vless, vmess, trojan, ss, hy2, hysteria, tuic, anytls, wg/awg (.conf), vpn://, socks5, http(s), ssh, JSON, Clash YAML и Base64.',
         happNote:
           'Примечание: открытые ссылки happ://add/… импортируются напрямую; зашифрованные happ://crypt* защищены ключом приложения Happ и не могут быть расшифрованы внешним клиентом.',
         profilesCount: 'Профили',
@@ -163,7 +158,7 @@ function vpnCopy(lang: ResolvedLang, isLinux: boolean) {
     default:
       return {
         importPlaceholder:
-          'Paste HTTPS subscription, happ://add/…, v2raytun://…, hiddify://…, vless:// / hy2:// / tuic:// / ss:// / wg:// / vpn:// links, JSON, Clash YAML, .conf, .ovpn, or Base64…',
+          'Paste HTTPS subscription, happ://add/…, v2raytun://…, hiddify://…, vless:// / hy2:// / tuic:// / ss:// / wg:// / vpn:// links, JSON, Clash YAML, .conf, or Base64…',
         importNamePlaceholder: 'Group / profile name (optional)',
         fromFile: 'From file',
         rejectedTitle: 'Rejected lines',
@@ -174,14 +169,12 @@ function vpnCopy(lang: ResolvedLang, isLinux: boolean) {
         downloadAwgTitle: isLinux
           ? 'Requires awg-quick: install amneziawg-tools and amneziawg-dkms (AUR on Arch Linux) or grab a release'
           : undefined,
-        openvpnHintArch: 'Missing: sudo pacman -S openvpn',
-        openvpnHintOther: 'Missing: install openvpn via your package manager',
         daemonWarnTitle: 'TUN and AmneziaWG require zhub-daemon.service',
         daemonWarnDesc:
-          'Without root privileges or an active zhub-daemon.service, zhub cannot create TUN interfaces or connect AmneziaWG / OpenVPN tunnels.',
+          'Without root privileges or an active zhub-daemon.service, zhub cannot create TUN interfaces or connect AmneziaWG tunnels.',
         daemonReconnect: 'Reconnect',
         formatsHint:
-          'Supports HTTPS subscriptions, happ://add/…, v2raytun://, hiddify://, clash://, sub://, vless, vmess, trojan, ss, hy2, hysteria, tuic, anytls, wg/awg (.conf), vpn://, socks5, http(s), ssh, OpenVPN (.ovpn), JSON, Clash YAML, and Base64.',
+          'Supports HTTPS subscriptions, happ://add/…, v2raytun://, hiddify://, clash://, sub://, vless, vmess, trojan, ss, hy2, hysteria, tuic, anytls, wg/awg (.conf), vpn://, socks5, http(s), ssh, JSON, Clash YAML, and Base64.',
         happNote:
           'Note: plain happ://add/… links import directly; encrypted happ://crypt* links are locked to the Happ app and cannot be decrypted by external clients.',
         profilesCount: 'Profiles',
@@ -227,6 +220,7 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
   const showToast = useZhubStore((s) => s.showToast);
   const connectVpn = useZhubStore((s) => s.connectVpn);
   const connectCombined = useZhubStore((s) => s.connectCombined);
+  const switchDefaultRouteToVpn = useZhubStore((s) => s.switchDefaultRouteToVpn);
   const pingVpn = useZhubStore((s) => s.pingVpn);
   const deleteVpn = useZhubStore((s) => s.deleteVpn);
   const deleteVpnGroup = useZhubStore((s) => s.deleteVpnGroup);
@@ -244,6 +238,8 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
 
   const [sortMode, setSortMode] = useState<SortMode>('source');
   const [expandedGroups, setExpandedGroups] = useState<string[]>([]);
+  const [collapsedGroups, setCollapsedGroups] = useState<string[]>([]);
+  const [savingRoutes, setSavingRoutes] = useState(false);
 
   const [pingingIds, setPingingIds] = useState<Record<string, boolean>>({});
   const [pingingGroupKey, setPingingGroupKey] = useState<string | null>(null);
@@ -350,21 +346,37 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
   if (!state) return null;
 
   const expandedSet = new Set(expandedGroups);
-  const isGroupExpanded = (key: string) => (defaultExpanded ? true : expandedSet.has(key));
+  const collapsedSet = new Set(collapsedGroups);
+  const isGroupExpanded = (key: string) =>
+    defaultExpanded ? !collapsedSet.has(key) : expandedSet.has(key);
   const allCollapsed =
     groups.length > 0 && groups.every((group) => !isGroupExpanded(group.key));
 
   const toggleGroup = (groupKey: string) => {
-    setExpandedGroups((prev) =>
-      prev.includes(groupKey) ? prev.filter((k) => k !== groupKey) : [...prev, groupKey],
-    );
+    if (defaultExpanded) {
+      setCollapsedGroups((prev) =>
+        prev.includes(groupKey) ? prev.filter((k) => k !== groupKey) : [...prev, groupKey],
+      );
+    } else {
+      setExpandedGroups((prev) =>
+        prev.includes(groupKey) ? prev.filter((k) => k !== groupKey) : [...prev, groupKey],
+      );
+    }
   };
 
   const toggleCollapseAll = () => {
     if (allCollapsed) {
-      setExpandedGroups(groups.map((g) => g.key));
+      if (defaultExpanded) {
+        setCollapsedGroups([]);
+      } else {
+        setExpandedGroups(groups.map((g) => g.key));
+      }
     } else {
-      setExpandedGroups([]);
+      if (defaultExpanded) {
+        setCollapsedGroups(groups.map((g) => g.key));
+      } else {
+        setExpandedGroups([]);
+      }
     }
   };
 
@@ -541,8 +553,8 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
         title={t(lang, 'vpn.title')}
         subtitle={
           lang === 'ru'
-            ? 'Подписки, отдельные серверы и компоненты подключения (sing-box-lx, OpenVPN).'
-            : 'Subscriptions, individual servers, and VPN components (sing-box-lx, OpenVPN).'
+            ? 'Подписки, отдельные серверы и компоненты подключения (sing-box-lx, AmneziaWG).'
+            : 'Subscriptions, individual servers, and VPN components (sing-box-lx, AmneziaWG).'
         }
         actions={
           <div className="flex flex-wrap items-center gap-2">
@@ -593,50 +605,77 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
         }
       />
       {state.combined_default_route === 'direct' &&
-        (state.mode === 'vpn' || state.mode === 'combined') && (
-          <div className="surface-card p-3.5 border border-amber-500/30 bg-amber-500/[0.06] flex flex-wrap items-center justify-between gap-3">
-            <div className="text-[13px] leading-snug text-[var(--text-secondary)]">
-              <span className="font-medium text-amber-300">
-                {lang === 'ru' ? 'Маршрут по умолчанию — Напрямую:' : 'Default route is Direct:'}
-              </span>{' '}
-              {lang === 'ru'
-                ? 'браузер и остальные приложения сейчас идут мимо VPN (в VPN попадают только приложения из раздела «Маршрутизация»).'
-                : 'your browser and other apps bypass VPN unless explicitly routed in Routing.'}
-            </div>
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={!!state.busy}
-              onClick={async () => {
-                try {
-                  const nonDirectRules = state.combined_rules.filter((r) => r.route !== 'direct');
-                  const domainRules = state.domain_rules ?? [];
-                  if (domainRules.some((r) => r.route === 'direct')) {
-                    await api.saveDomainRules(domainRules.filter((r) => r.route !== 'direct'));
-                  }
-                  const next = await api.saveCombinedRules(nonDirectRules, 'vpn');
-                  applyState(next);
-                  if (next.combined_pending && next.active_profile) {
-                    if (next.mode === 'combined') {
-                      await connectCombined(next.active_profile);
-                    } else if (next.mode === 'vpn') {
-                      await connectVpn(next.active_profile);
+        (state.mode === 'vpn' || state.mode === 'combined') && (() => {
+          const isNonVpnException = (route: string) =>
+            state.mode === 'vpn' ? route === 'direct' : route !== 'vpn';
+          const nonVpnAppRules = state.combined_rules.filter((r) => isNonVpnException(r.route));
+          const nonVpnDomainRules = (state.domain_rules ?? []).filter((r) =>
+            isNonVpnException(r.route),
+          );
+          const directApps = nonVpnAppRules.filter((r) => r.route === 'direct').length;
+          const zapretApps = nonVpnAppRules.filter((r) => r.route === 'zapret').length;
+          const directDomains = nonVpnDomainRules.filter((r) => r.route === 'direct').length;
+          const zapretDomains = nonVpnDomainRules.filter((r) => r.route === 'zapret').length;
+          const totalExceptions = nonVpnAppRules.length + nonVpnDomainRules.length;
+          const buttonsDisabled = savingRoutes || !!state.busy;
+          return (
+            <div className="surface-card p-3.5 border border-amber-500/30 bg-amber-500/[0.06] flex flex-wrap items-center justify-between gap-3">
+              <div className="text-[13px] leading-snug text-[var(--text-secondary)]">
+                <span className="font-medium text-amber-300">
+                  {lang === 'ru' ? 'Маршрут по умолчанию — Напрямую:' : 'Default route is Direct:'}
+                </span>{' '}
+                {lang === 'ru'
+                  ? 'браузер и остальные приложения сейчас идут мимо VPN (в VPN попадают только приложения и домены из раздела «Маршрутизация»).'
+                  : 'your browser and other apps bypass VPN unless explicitly routed in Routing.'}
+                {totalExceptions > 0 && (
+                  <div className="text-[11.5px] text-[var(--text-tertiary)] mt-1">
+                    {lang === 'ru'
+                      ? `Активные исключения вне VPN: приложения (Direct: ${directApps}, Zapret: ${zapretApps}), домены (Direct: ${directDomains}, Zapret: ${zapretDomains}).`
+                      : `Active non-VPN exceptions: apps (Direct: ${directApps}, Zapret: ${zapretApps}), domains (Direct: ${directDomains}, Zapret: ${zapretDomains}).`}
+                  </div>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={buttonsDisabled}
+                  onClick={async () => {
+                    if (savingRoutes) return;
+                    setSavingRoutes(true);
+                    try {
+                      await switchDefaultRouteToVpn(false);
+                    } finally {
+                      setSavingRoutes(false);
                     }
-                  }
-                  showToast(
-                    lang === 'ru'
-                      ? 'Маршрут по умолчанию переключён на VPN'
-                      : 'Default route switched to VPN',
-                  );
-                } catch (e) {
-                  showToast(String(e), 'error');
-                }
-              }}
-            >
-              {lang === 'ru' ? 'Весь трафик через VPN' : 'Route all traffic via VPN'}
-            </Button>
-          </div>
-        )}
+                  }}
+                >
+                  {lang === 'ru' ? 'По умолчанию через VPN' : 'Default route via VPN'}
+                </Button>
+                {totalExceptions > 0 && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={buttonsDisabled}
+                    onClick={async () => {
+                      if (savingRoutes) return;
+                      setSavingRoutes(true);
+                      try {
+                        await switchDefaultRouteToVpn(true);
+                      } finally {
+                        setSavingRoutes(false);
+                      }
+                    }}
+                  >
+                    {lang === 'ru'
+                      ? `Весь трафик через VPN (сбросить ${totalExceptions} искл.)`
+                      : `All traffic via VPN (clear ${totalExceptions})`}
+                  </Button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
       <SubProxyModal
         open={subProxyOpen}
         lang={lang}

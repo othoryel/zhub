@@ -25,6 +25,7 @@ import { Select, type SelectOption } from './Select';
 import { StatusBadge } from './ui';
 import { formatRelativeTime, t, type ResolvedLang } from '../i18n';
 import { useZhubStore } from '../store';
+import { acceptsCombined } from '../utils/routing';
 import type { GameFilterMode, GameFixPreset, GameTestReport, IpsetMode, Twitch1080pMode, YoutubeWsMode } from '../types';
 
 const FACEIT_FAKE_CYCLE = [
@@ -416,7 +417,7 @@ export function GameFixesPanel() {
   const activeGeoServices = Array.isArray(gs.geo_services) ? gs.geo_services : [];
   const activeGameProfile = gs.game_profile || 'default';
   const hasSingboxProfile = state.profiles.some(
-    (p) => p.kind !== 'openvpn' && p.kind !== 'amneziawg',
+    (p) => acceptsCombined(p.kind, p.native_only),
   );
   const ru = lang === 'ru';
 
@@ -526,7 +527,7 @@ export function GameFixesPanel() {
       } else if (state.mode === 'vpn' && state.active_profile) {
         await connectVpn(state.active_profile);
       } else if (state.mode === 'zapret' && twitchMode === 'vpn') {
-        const compat = state.profiles.find((p) => p.kind !== 'openvpn' && p.kind !== 'amneziawg');
+        const compat = state.profiles.find((p) => acceptsCombined(p.kind, p.native_only));
         if (compat) {
           await connectCombined(state.combined_profile || compat.id);
         } else {

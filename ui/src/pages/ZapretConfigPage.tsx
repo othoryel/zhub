@@ -531,16 +531,18 @@ export function ZapretConfigPage({
     if (!config) return;
     setSaving(true);
     try {
-      const res = await api.saveZapretConfig({
+      const nextState = await api.saveZapretConfig({
         config,
         custom_domains: parseLines(customDomainsText),
         exclude_domains: parseLines(excludeDomainsText),
         apply_now: applyNow,
       });
-      setConfig(res.config);
-      setServerLinuxPreview(res.linux_preview);
-      setServerWinwsPreview(res.winws_preview);
-      setRawWarning(res.raw_warning || '');
+      useZhubStore.getState().applyState(nextState);
+      const fresh = await api.getZapretConfig(initialStrategyId || null);
+      setConfig(fresh.config);
+      setServerLinuxPreview(fresh.linux_preview);
+      setServerWinwsPreview(fresh.winws_preview);
+      setRawWarning(fresh.raw_warning || '');
       setDirty(false);
       showToast(t(lang, 'toast.saved'), 'ok');
     } catch (err) {

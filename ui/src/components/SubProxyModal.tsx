@@ -153,6 +153,9 @@ export function SubProxyModal({ open, lang, onClose, onImportUrl }: Props) {
     }
   };
 
+  const wasOpenRef = useRef(false);
+  const pollInFlightRef = useRef(false);
+
   useEffect(() => {
     if (!open) {
       stopPolling();
@@ -160,23 +163,40 @@ export function SubProxyModal({ open, lang, onClose, onImportUrl }: Props) {
       setCaptureQrUrl(null);
       setManualOpen(false);
       setSuccessMsg(null);
-      void api.subProxyStopCapture().catch(() => {});
+      if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        void api.subProxyStopCapture().catch(() => {});
+      }
       return;
     }
+    wasOpenRef.current = true;
     setError(null);
     setSuccessMsg(null);
     void loadStatus();
   }, [open]);
 
   useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  useEffect(() => {
     if (!open || !capture?.active) {
       stopPolling();
       return;
     }
+    let cancelled = false;
     pollTimerRef.current = window.setInterval(() => {
+      if (pollInFlightRef.current || cancelled) return;
+      pollInFlightRef.current = true;
       void (async () => {
         try {
           const next = await api.subProxyCaptureStatus();
+          if (cancelled) return;
           setCapture(next);
           if (next.captured) {
             stopPolling();
@@ -187,17 +207,23 @@ export function SubProxyModal({ open, lang, onClose, onImportUrl }: Props) {
                 : `Phone fingerprint captured (${next.captured.label}) and enabled!`,
             );
             const updated = await api.subProxyStatus();
-            setStatus(updated);
+            if (!cancelled) setStatus(updated);
           } else if (!next.active) {
             stopPolling();
             setCaptureQrUrl(null);
           }
         } catch {
           /* ignore transient poll error */
+        } finally {
+          pollInFlightRef.current = false;
         }
       })();
     }, 1100);
-    return () => stopPolling();
+    return () => {
+      cancelled = true;
+      pollInFlightRef.current = false;
+      stopPolling();
+    };
   }, [open, capture?.active, ru]);
 
   if (!open) return null;
@@ -446,8 +472,6 @@ export function SubProxyModal({ open, lang, onClose, onImportUrl }: Props) {
   const spoofActive = Boolean(status?.spoof_enabled && spoofId);
   const extraEntries = spoofId ? Object.entries(spoofId.extra_headers || {}) : [];
 
-  if (!open) return null;
-
   if (!disclaimerAccepted) {
     const handleAcceptDisclaimer = () => {
       try {
@@ -468,6 +492,7 @@ export function SubProxyModal({ open, lang, onClose, onImportUrl }: Props) {
         <div
           role="dialog"
           aria-modal="true"
+          aria-labelledby="sub-proxy-disclaimer-title"
           className="w-full max-w-[520px] rounded-[16px] border border-amber-500/40 bg-[var(--bg-surface)] shadow-2xl overflow-hidden"
         >
           <div className="px-5 py-4 border-b border-[var(--border-subtle)] bg-amber-500/10 flex items-center justify-between gap-3">
@@ -475,7 +500,7 @@ export function SubProxyModal({ open, lang, onClose, onImportUrl }: Props) {
               <div className="w-8 h-8 rounded-[9px] flex items-center justify-center bg-amber-500/20 text-amber-400 shrink-0">
                 <AlertTriangle className="w-4 h-4" strokeWidth={1.8} />
               </div>
-              <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
+              <h2 id="sub-proxy-disclaimer-title" className="text-[15px] font-semibold text-[var(--text-primary)]">
                 {ru ? 'VPN Спуфер — Предупреждение' : 'VPN Spoofer — Disclaimer'}
               </h2>
             </div>

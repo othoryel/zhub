@@ -96,7 +96,7 @@ export const vpnApi = {
     const rejected: string[] = [];
     let added = 0;
 
-    // Detect multi-line config files (WireGuard/AWG, OpenVPN, JSON, Clash YAML)
+    // Detect multi-line config files (WireGuard/AWG, JSON, Clash YAML)
     if (/^[ \t]*\[Interface\][ \t]*(?:#.*)?$/im.test(trimmed) && /^[ \t]*\[Peer\][ \t]*(?:#.*)?$/im.test(trimmed)) {
       const isAwg = /^[ \t]*(?:Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5])[ \t]*=/im.test(trimmed);
       const endpoint = trimmed.match(/^[ \t]*Endpoint[ \t]*=[ \t]*([^\s#@/?\\]+)[ \t]*(?:#.*)?$/im)?.[1];
@@ -113,20 +113,6 @@ export const vpnApi = {
         kind: isAwg ? 'amneziawg' : 'wireguard',
         server: peer.hostname.replace(/^\[|\]$/g, ''),
         port: Number(peer.port),
-        ping: null,
-        source_group: customGroup,
-        subscription_id: null,
-        source_host: null,
-      });
-      added += 1;
-    } else if (/^\s*client\b/m.test(trimmed) && /^\s*remote\s+/m.test(trimmed)) {
-      const remoteMatch = trimmed.match(/^\s*remote\s+(\S+)(?:\s+(\d+))?/m);
-      mockState.profiles.push({
-        id: `vpn-ovpn-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-        name: customGroup || 'OpenVPN Profile',
-        kind: 'openvpn',
-        server: remoteMatch?.[1] || 'ovpn.imported.net',
-        port: remoteMatch?.[2] ? parseInt(remoteMatch[2], 10) : 1194,
         ping: null,
         source_group: customGroup,
         subscription_id: null,

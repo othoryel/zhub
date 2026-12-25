@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { api } from '../../api';
 import { t, type ResolvedLang } from '../../i18n';
@@ -17,36 +17,42 @@ export function DiscordRpcSection({ lang, active }: DiscordRpcSectionProps) {
   const activeStrategy = useZhubStore((s) => s.state?.active_strategy);
   const activeProfile = useZhubStore((s) => s.state?.active_profile);
   const tgRunning = useZhubStore((s) => s.state?.tg_proxy.running);
+  const windowPaused = useZhubStore((s) => s.windowPaused);
   const showToast = useZhubStore((s) => s.showToast);
 
   const [rpcStatus, setRpcStatus] = useState<DiscordRpcStatus | null>(null);
   const [rpcSaving, setRpcSaving] = useState(false);
+  const reqIdRef = useRef(0);
+  const savingRef = useRef(false);
 
   useEffect(() => {
+    if (!active || windowPaused) return;
     let alive = true;
     const loadRpc = async () => {
+      if (savingRef.current || (typeof document !== 'undefined' && document.hidden)) return;
+      const reqId = ++reqIdRef.current;
       try {
         const st = await api.discordRpcStatus();
-        if (!alive) return;
+        if (!alive || reqId !== reqIdRef.current) return;
         setRpcStatus(st);
       } catch {
         // ignore if backend does not support discord_rpc yet
       }
     };
     void loadRpc();
-    if (!active) {
-      return () => {
-        alive = false;
-      };
-    }
     const timer = window.setInterval(() => {
       void loadRpc();
     }, 3500);
+    const onVisibility = () => {
+      if (!document.hidden) void loadRpc();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       alive = false;
       window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [active, mode, activeStrategy, activeProfile, tgRunning]);
+  }, [active, windowPaused, mode, activeStrategy, activeProfile, tgRunning]);
 
   const saveRpc = async (patch: Partial<DiscordRpcConfig>) => {
     if (!rpcStatus) return;
@@ -54,14 +60,27 @@ export function DiscordRpcSection({ lang, active }: DiscordRpcSectionProps) {
       ...rpcStatus.config,
       ...patch,
     };
+    const reqId = ++reqIdRef.current;
+    savingRef.current = true;
     setRpcSaving(true);
     try {
       const updated = await api.discordRpcUpdate(next);
-      setRpcStatus(updated);
+      if (reqId === reqIdRef.current) {
+        setRpcStatus(updated);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       showToast(t(lang, 'toast.errorPrefix', { msg }), 'error');
+      try {
+        const latest = await api.discordRpcStatus();
+        if (reqId === reqIdRef.current) {
+          setRpcStatus(latest);
+        }
+      } catch {
+        // ignore secondary status fetch error
+      }
     } finally {
+      savingRef.current = false;
       setRpcSaving(false);
     }
   };
@@ -89,7 +108,7 @@ export function DiscordRpcSection({ lang, active }: DiscordRpcSectionProps) {
 
         <span
           className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border shrink-0 ${
-            rpcStatus?.connected
+            rpcStatus?.connected && !rpcStatus.last_error
               ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/25'
               : rpcStatus?.config.enabled
                 ? 'bg-amber-500/10 text-amber-400 border-amber-500/25'
@@ -98,18 +117,20 @@ export function DiscordRpcSection({ lang, active }: DiscordRpcSectionProps) {
         >
           <span
             className={`w-1.5 h-1.5 rounded-full ${
-              rpcStatus?.connected
+              rpcStatus?.connected && !rpcStatus.last_error
                 ? 'bg-emerald-400'
                 : rpcStatus?.config.enabled
                   ? 'bg-amber-400 animate-pulse'
                   : 'bg-[var(--text-tertiary)]'
             }`}
           />
-          {rpcStatus?.connected
+          {rpcStatus?.connected && !rpcStatus.last_error
             ? ru ? 'Подключён' : 'Connected'
-            : rpcStatus?.config.enabled
-              ? ru ? 'Ожидание Discord' : 'Waiting for Discord'
-              : ru ? 'Выключен' : 'Off'}
+            : rpcStatus?.connected && rpcStatus.last_error
+              ? ru ? 'Ошибка публикации' : 'Publish error'
+              : rpcStatus?.config.enabled
+                ? ru ? 'Ожидание Discord' : 'Waiting for Discord'
+                : ru ? 'Выключен' : 'Off'}
         </span>
       </div>
 
@@ -135,7 +156,7 @@ export function DiscordRpcSection({ lang, active }: DiscordRpcSectionProps) {
         />
       </div>
 
-      {rpcStatus?.config.enabled && !rpcStatus.connected && rpcStatus.last_error && (
+      {rpcStatus?.last_error && (
         <div className="px-5 py-3 border-t border-[var(--border-subtle)]">
           <div className="px-3 py-2 rounded-[9px] border border-amber-500/25 bg-amber-500/10 text-[11.5px] text-amber-300 flex items-start gap-2">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
@@ -156,7 +177,7 @@ export function DiscordRpcSection({ lang, active }: DiscordRpcSectionProps) {
             </div>
           </div>
           <Switch
-            checked={rpcStatus?.config.show_strategy ?? true}
+            checked={rpcStatus?.config.show_strategy ?? false}
             disabled={controlsDisabled}
             onChange={(checked) => void saveRpc({ show_strategy: checked })}
             ariaLabel={ru ? 'Показывать стратегию Zapret' : 'Show Zapret strategy'}
@@ -169,11 +190,13 @@ export function DiscordRpcSection({ lang, active }: DiscordRpcSectionProps) {
               {ru ? 'Показывать профиль VPN' : 'Show VPN profile'}
             </div>
             <div className="text-[11px] text-[var(--text-tertiary)]">
-              {ru ? 'Имя активного VPN-профиля в статусе' : 'Active VPN profile name in status line'}
+              {ru
+                ? 'Имя активного VPN-профиля (может содержать адрес сервера)'
+                : 'Active VPN profile name (may contain server host)'}
             </div>
           </div>
           <Switch
-            checked={rpcStatus?.config.show_vpn ?? true}
+            checked={rpcStatus?.config.show_vpn ?? false}
             disabled={controlsDisabled}
             onChange={(checked) => void saveRpc({ show_vpn: checked })}
             ariaLabel={ru ? 'Показывать профиль VPN' : 'Show VPN profile'}

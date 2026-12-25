@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   ChevronDown,
@@ -120,6 +120,17 @@ export function WarpGeneratorModal({
   const [customSni, setCustomSni] = useState('');
   const [customI1, setCustomI1] = useState('');
   const [busyVariant, setBusyVariant] = useState<VariantId | 'masque' | null>(null);
+
+  const closeOnEscape = useRef(onClose);
+  closeOnEscape.current = onClose;
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busyVariant) closeOnEscape.current();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, busyVariant]);
 
   if (!open) return null;
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -534,15 +534,6 @@ export function ServicesPage() {
   const [checkingAll, setCheckingAll] = useState(false);
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [customSitesOpen, setCustomSitesOpen] = useState(false);
-  const [nowTick, setNowTick] = useState(() => Date.now());
-
-  const windowPaused = useZhubStore((s) => s.windowPaused);
-  useEffect(() => {
-    if (windowPaused) return;
-    setNowTick(Date.now());
-    const id = window.setInterval(() => setNowTick(Date.now()), 15_000);
-    return () => window.clearInterval(id);
-  }, [windowPaused]);
 
   const reveal = (host: string) => {
     setSearch('');
@@ -685,8 +676,6 @@ export function ServicesPage() {
       setCheckingId(null);
     }
   };
-
-  void nowTick;
 
   const pageTabs: TabItem<ServicesTabId>[] = [
     { id: 'catalog', label: ru ? 'Каталог' : 'Catalog', icon: Globe, count: counts.all },

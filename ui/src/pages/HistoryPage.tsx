@@ -247,8 +247,8 @@ export function HistoryPage({ embedded = false }: HistoryPageProps = {}) {
                     }}
                     aria-hidden="true"
                   />
-                  <span className="tag-mono shrink-0">{eventLabel}</span>
-                  <span className="text-[13.5px] text-[var(--text-primary)] break-words min-w-0">
+                  <span className="tag-mono shrink-0 select-text">{eventLabel}</span>
+                  <span className="text-[13.5px] text-[var(--text-primary)] break-words min-w-0 select-text">
                     {detailText}
                   </span>
                 </div>

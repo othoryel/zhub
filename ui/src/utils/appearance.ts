@@ -252,45 +252,60 @@ export async function processBackgroundImageFile(
       reader.readAsDataURL(blob);
     });
 
-  // Preserve animated GIFs directly if they fit comfortably in localStorage.
+  const decodeError = new Error(
+    ru
+      ? 'Файл повреждён или не является корректным изображением'
+      : 'File is corrupted or not a valid image',
+  );
+
+  const loadImage = (dataUrl: string) =>
+    new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          resolve(img);
+        } else {
+          reject(decodeError);
+        }
+      };
+      img.onerror = () => reject(decodeError);
+      img.src = dataUrl;
+    });
+
+  // Preserve animated GIFs directly after verifying they decode cleanly.
   if (file.type.toLowerCase() === 'image/gif') {
     if (file.size > 2.5 * 1024 * 1024) {
       throw new Error(
         ru ? 'GIF-фон должен быть меньше 2.5 МБ' : 'Animated GIF background must be under 2.5 MB',
       );
     }
-    return readAsDataUrl(file);
+    const rawGifUrl = await readAsDataUrl(file);
+    await loadImage(rawGifUrl);
+    return rawGifUrl;
   }
 
   const rawDataUrl = await readAsDataUrl(file);
+  const img = await loadImage(rawDataUrl);
   if (file.size <= 450 * 1024) {
     return rawDataUrl;
   }
 
   // Downscale large static images via canvas so they stay fast and fit localStorage.
-  return new Promise<string>((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      const maxDim = 1920;
-      let { width, height } = img;
-      if (width > maxDim || height > maxDim) {
-        const scale = maxDim / Math.max(width, height);
-        width = Math.max(1, Math.round(width * scale));
-        height = Math.max(1, Math.round(height * scale));
-      }
-      const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        resolve(rawDataUrl);
-        return;
-      }
-      ctx.drawImage(img, 0, 0, width, height);
-      const webp = canvas.toDataURL('image/webp', 0.84);
-      resolve(webp.startsWith('data:image/webp') ? webp : canvas.toDataURL('image/jpeg', 0.85));
-    };
-    img.onerror = () => resolve(rawDataUrl);
-    img.src = rawDataUrl;
-  });
+  const maxDim = 1920;
+  let { naturalWidth: width, naturalHeight: height } = img;
+  if (width > maxDim || height > maxDim) {
+    const scale = maxDim / Math.max(width, height);
+    width = Math.max(1, Math.round(width * scale));
+    height = Math.max(1, Math.round(height * scale));
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    return rawDataUrl;
+  }
+  ctx.drawImage(img, 0, 0, width, height);
+  const webp = canvas.toDataURL('image/webp', 0.84);
+  return webp.startsWith('data:image/webp') ? webp : canvas.toDataURL('image/jpeg', 0.85);
 }

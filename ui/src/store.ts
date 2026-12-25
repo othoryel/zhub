@@ -211,12 +211,13 @@ interface ZhubStore {
   installSingbox: () => Promise<void>;
   saveAppRules: (rules: AppRouteRule[], defaultRoute: string, combined?: boolean) => Promise<boolean>;
   saveDomainRules: (rules: DomainRouteRule[]) => Promise<boolean>;
+  switchDefaultRouteToVpn: (clearExceptions: boolean) => Promise<boolean>;
   saveWatchlist: (entries: WatchEntry[], removeDomains?: string[]) => Promise<boolean>;
   fixSiteNow: (watchId: string) => Promise<boolean>;
   rollbackSiteFix: (watchId: string) => Promise<boolean>;
   recoverNetwork: () => Promise<boolean>;
   connectCombined: (id: string) => Promise<boolean>;
-  connectVpn: (id: string) => Promise<void>;
+  connectVpn: (id: string) => Promise<boolean>;
   pingVpn: (id: string | string[]) => Promise<void>;
   deleteVpn: (id: string) => Promise<void>;
   deleteVpnGroup: (groupKey: string) => Promise<void>;
@@ -648,13 +649,20 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
     try {
       const next = await api.runTargetedScan(favoritesOnly, targetDomain);
       get().applyState(next);
-      if (next.scan.phase === 'aborted') {
+      if (next.scan.phase === 'aborted_control_down') {
         get().showToast(t(lang, 'scan.summaryAborted'), 'error');
       } else if (next.scan.best_strategy_name) {
         get().showToast(
-          t(lang, 'scan.selectedToast', { name: next.scan.best_strategy_name }),
+          t(lang, 'scan.selectedToast', {
+            name: next.scan.best_strategy_name,
+            ok: next.scan.best_ok,
+            total: next.scan.best_total,
+            ms: next.scan.best_avg_ms,
+          }),
           'ok',
         );
+      } else if (next.scan.phase !== 'cancelled') {
+        get().showToast(t(lang, 'scan.summaryNoBetter'), 'info');
       }
     } catch (err) {
       const msg = extractErrorMessage(err);
@@ -890,11 +898,7 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
       const next = await api.runCheck(services, failedOnly);
       get().applyState(next);
       const checkedIds =
-        services && services.length > 0
-          ? services
-          : next.monitored_services.length
-            ? next.monitored_services
-            : next.catalog.map((c) => c.id);
+        services && services.length > 0 ? services : next.monitored_services;
       const total = checkedIds.length;
       let ok = 0;
       for (const id of checkedIds) {
@@ -973,6 +977,18 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
       }
     } catch (err) {
       const msg = extractErrorMessage(err);
+      if (!strategyId) {
+        set((s) => ({
+          state: s.state
+            ? {
+                ...s.state,
+                busy: '',
+                scan: { ...s.state.scan, running: false },
+              }
+            : null,
+        }));
+      }
+      void api.getState().then(get().applyState).catch(() => {});
       get().showToast(t(get().lang, 'toast.errorPrefix', { msg }), 'error');
     }
   },
@@ -1070,6 +1086,7 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
       get().showToast(t(get().lang, combined && next.combined_pending ? 'combined.saved' : 'toast.rulesSaved'), 'ok');
       return true;
     } catch (err) {
+      try { get().applyState(await api.getState()); } catch { /* keep original error */ }
       get().showToast(t(get().lang, 'toast.errorPrefix', { msg: extractErrorMessage(err) }), 'error');
       return false;
     }
@@ -1082,7 +1099,88 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
       get().showToast(t(get().lang, next.combined_pending ? 'combined.saved' : 'toast.rulesSaved'), 'ok');
       return true;
     } catch (err) {
+      try { get().applyState(await api.getState()); } catch { /* keep original error */ }
       get().showToast(t(get().lang, 'toast.errorPrefix', { msg: extractErrorMessage(err) }), 'error');
+      return false;
+    }
+  },
+
+  async switchDefaultRouteToVpn(clearExceptions: boolean) {
+    const current = get().state;
+    const lang = get().lang;
+    if (!current) return false;
+    const isNonVpnException = (route: string) =>
+      current.mode === 'vpn' ? route === 'direct' : route !== 'vpn';
+    const prevAppRules = current.combined_rules;
+    const prevDefault = current.combined_default_route;
+    const prevDomainRules = current.domain_rules ?? [];
+    const nonVpnAppRules = prevAppRules.filter((r) => isNonVpnException(r.route));
+    const nonVpnDomainRules = prevDomainRules.filter((r) => isNonVpnException(r.route));
+    const totalExceptions = nonVpnAppRules.length + nonVpnDomainRules.length;
+
+    try {
+      let next: AppState;
+      if (!clearExceptions) {
+        next = await api.saveCombinedRules(prevAppRules, 'vpn');
+      } else {
+        const keptApps = prevAppRules.filter((r) => !isNonVpnException(r.route));
+        const keptDomains = prevDomainRules.filter((r) => !isNonVpnException(r.route));
+        next = await api.saveCombinedRules(keptApps, 'vpn');
+        if (nonVpnDomainRules.length > 0) {
+          try {
+            next = await api.saveDomainRules(keptDomains);
+          } catch (domErr) {
+            let rollbackFailed = false;
+            try {
+              await api.saveCombinedRules(prevAppRules, prevDefault);
+            } catch {
+              rollbackFailed = true;
+            }
+            try {
+              await api.saveDomainRules(prevDomainRules);
+            } catch {
+              rollbackFailed = true;
+            }
+            try {
+              get().applyState(await api.getState());
+            } catch { /* keep original error */ }
+            const baseMsg = extractErrorMessage(domErr);
+            const fullMsg = rollbackFailed
+              ? (lang === 'ru'
+                ? `${baseMsg} (откат правил завершился с ошибкой — проверьте раздел «Маршрутизация»)`
+                : `${baseMsg} (rule rollback also failed — check Routing)`)
+              : baseMsg;
+            get().showToast(fullMsg, 'error');
+            return false;
+          }
+        }
+      }
+
+      get().applyState(next);
+      let reconnected = true;
+      if (next.combined_pending && next.active_profile) {
+        if (next.mode === 'combined') {
+          reconnected = await get().connectCombined(next.active_profile);
+        } else if (next.mode === 'vpn') {
+          reconnected = await get().connectVpn(next.active_profile);
+        }
+      }
+      if (reconnected) {
+        get().showToast(
+          clearExceptions
+            ? (lang === 'ru'
+              ? `Весь трафик направлен через VPN (сброшено исключений: ${totalExceptions})`
+              : `All traffic routed via VPN (${totalExceptions} exceptions cleared)`)
+            : (lang === 'ru'
+              ? 'Маршрут по умолчанию переключён на VPN (исключения сохранены)'
+              : 'Default route switched to VPN (exceptions preserved)'),
+          'ok',
+        );
+      }
+      return reconnected;
+    } catch (err) {
+      try { get().applyState(await api.getState()); } catch { /* keep original error */ }
+      get().showToast(extractErrorMessage(err), 'error');
       return false;
     }
   },
@@ -1131,14 +1229,16 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
 
   async connectVpn(id: string) {
     const request = ++networkRequest;
-    if (needsInstall(get(), 'vpn', id)) return;
+    if (needsInstall(get(), 'vpn', id)) return false;
     try {
       const next = await api.connectVpn(id);
-      if (!confirmNetworkReply(request, next, 'vpn', id)) return;
+      if (!confirmNetworkReply(request, next, 'vpn', id)) return false;
       const current = get().state!;
       get().showToast(isGeneratedWarp(current.active_profile) ? warpStatus(get().lang, current.masque_status).active : t(get().lang, 'toast.vpnConnected'), 'ok');
+      return true;
     } catch (err) {
       reportNetworkError(err, request);
+      return false;
     }
   },
 

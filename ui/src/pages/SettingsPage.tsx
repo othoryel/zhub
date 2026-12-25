@@ -61,15 +61,16 @@ const PRESET_SWATCHES = [
 ];
 
 function SeverityIcon({ severity, ok }: { severity: string; ok: boolean }) {
-  if (severity === 'error' || (!ok && severity !== 'warn' && severity !== 'info')) {
+  const sev = (severity || '').toLowerCase();
+  if (sev === 'error' || (!ok && sev !== 'warn' && sev !== 'warning' && sev !== 'info')) {
     return <XCircle className="w-4 h-4 shrink-0 text-[var(--status-err)]" strokeWidth={1.6} />;
   }
-  if (severity === 'warn') {
+  if (sev === 'warn' || sev === 'warning') {
     return (
       <AlertTriangle className="w-4 h-4 shrink-0 text-[var(--status-warn)]" strokeWidth={1.6} />
     );
   }
-  if (severity === 'info') {
+  if (sev === 'info') {
     return <Info className="w-4 h-4 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.6} />;
   }
   return <CheckCircle2 className="w-4 h-4 shrink-0 text-[var(--status-ok)]" strokeWidth={1.6} />;
@@ -108,7 +109,7 @@ function DiagnosticList({
             className={`tag-mono shrink-0 ${
               item.ok
                 ? '!text-[var(--status-ok)]'
-                : item.severity === 'warn'
+                : item.severity === 'warn' || item.severity === 'warning'
                   ? '!text-[var(--status-warn)]'
                   : item.severity === 'info'
                     ? '!text-[var(--text-secondary)]'
@@ -208,7 +209,7 @@ export function SettingsPage() {
   const zhubActionLabel = canInstallZHub ? (ru ? 'Обновить ZHub' : 'Update ZHub') : (ru ? 'Открыть выпуск' : 'Open release');
 
   const isLinux = state.platform === 'linux';
-  const daemonCmd = 'sudo systemctl enable --now zhub-daemon.socket';
+  const daemonCmd = 'sudo systemctl enable --now zhub-daemon.socket zhub-daemon.service';
   const daemonOk = state.capabilities.daemon_connected || state.capabilities.is_admin;
 
   const handleReconnectDaemon = async () => {

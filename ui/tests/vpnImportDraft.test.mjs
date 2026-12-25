@@ -10,7 +10,7 @@ test('replacing a file replaces its inferred name; a typed name remains explicit
   assert.equal(a.name, 'First');
   assert.equal(select(a, 2, 'Профиль B.vpn').name, 'Профиль B');
   const named = reduce(a, { type: 'name', value: 'My group' });
-  assert.equal(select(named, 3, 'C.ovpn').name, 'My group');
+  assert.equal(select(named, 3, 'C.conf').name, 'My group');
   assert.equal(select(reduce(named, { type: 'name', value: '' }), 4, '.config').name, '.config');
 });
 

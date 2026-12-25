@@ -167,17 +167,25 @@ export function AppsPage() {
 
   const isLinux = state?.platform === 'linux';
   const manualInputRef = useRef<HTMLInputElement | null>(null);
+  const loadReqIdRef = useRef(0);
   const processKey = useCallback((raw: string) => normalizeKey(raw, isLinux, true), [isLinux]);
   const loadApps = useCallback(async () => {
+    const reqId = ++loadReqIdRef.current;
     setLoadingApps(true);
     try {
       const list = await api.listInstalledApps();
-      setApps(list);
+      if (reqId === loadReqIdRef.current) {
+        setApps(list);
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      showToast(t(lang, 'toast.errorPrefix', { msg }), 'error');
+      if (reqId === loadReqIdRef.current) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(t(lang, 'toast.errorPrefix', { msg }), 'error');
+      }
     } finally {
-      setLoadingApps(false);
+      if (reqId === loadReqIdRef.current) {
+        setLoadingApps(false);
+      }
     }
   }, [lang, showToast]);
 
@@ -384,7 +392,7 @@ export function AppsPage() {
   const directWarning =
     state.active_profile &&
     state.profiles.some(
-      (p) => p.id === state.active_profile && p.kind === 'openvpn',
+      (p) => p.id === state.active_profile && p.native_only === true,
     );
   const rows = [
     ...manualOnlyRules.map((rule) => ({
@@ -538,8 +546,8 @@ export function AppsPage() {
       {directWarning ? (
         <p className="text-[13px] text-[var(--status-warn)]">
           {ru
-            ? 'Для OpenVPN действуют маршруты профиля. Выберите профиль sing-box или AmneziaWG для правил приложений и доменов.'
-            : 'OpenVPN uses profile routes. Select a sing-box or AmneziaWG profile for app and domain routing.'}
+            ? 'Для нативного профиля действуют маршруты самого профиля. Выберите профиль sing-box или совместимый AmneziaWG для правил приложений и доменов.'
+            : 'Native-only profiles use their own routes. Select a sing-box or compatible AmneziaWG profile for app and domain routing.'}
         </p>
       ) : (
         state.combined_pending && (

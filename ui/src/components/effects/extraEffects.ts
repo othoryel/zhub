@@ -279,6 +279,71 @@ export function createExtraEffectsState(
   return state;
 }
 
+export function resizeExtraEffectsState(
+  state: ExtraEffectsState,
+  mode: string,
+  prevVw: number,
+  prevVh: number,
+  nextVw: number,
+  nextVh: number,
+): void {
+  if (nextVw < 1 || nextVh < 1) return;
+
+  if (mode === 'matrix') {
+    const cols = Math.max(22, Math.min(64, Math.floor(nextVw / 24)));
+    const colStep = nextVw / cols;
+    const streams = state.matrixStreams;
+    const keep = Math.min(streams.length, cols);
+    for (let i = 0; i < keep; i += 1) {
+      streams[i].x = i * colStep + colStep * 0.5;
+    }
+    if (cols < streams.length) {
+      streams.length = cols;
+    } else {
+      for (let i = keep; i < cols; i += 1) {
+        const len = 8 + Math.floor(Math.random() * 14);
+        const chars: string[] = [];
+        for (let k = 0; k < len; k += 1) chars.push(randomMatrixGlyph());
+        streams.push({
+          x: i * colStep + colStep * 0.5,
+          y: Math.random() * (nextVh + 260) - 260,
+          speed: 75 + Math.random() * 145,
+          len,
+          fontSize: Math.random() < 0.3 ? 11 : 13,
+          chars,
+          changeTimer: Math.random() * 0.14,
+          alpha: 0.35 + Math.random() * 0.45,
+        });
+      }
+    }
+  } else if (mode === 'stars') {
+    const stars = state.stars;
+    const scaleX = prevVw > 0 ? nextVw / prevVw : 0;
+    const scaleY = prevVh > 0 ? nextVh / prevVh : 0;
+    for (let i = 0; i < stars.length; i += 1) {
+      stars[i].x = scaleX > 0 ? stars[i].x * scaleX : Math.random() * nextVw;
+      stars[i].y = scaleY > 0 ? stars[i].y * scaleY : Math.random() * nextVh;
+    }
+    const targetCount = Math.min(130, Math.max(68, Math.floor((nextVw * nextVh) / 11000)));
+    if (targetCount < stars.length) {
+      stars.length = targetCount;
+    } else {
+      for (let i = stars.length; i < targetCount; i += 1) {
+        const depth = Math.random();
+        stars.push({
+          x: Math.random() * nextVw,
+          y: Math.random() * nextVh,
+          r: 0.65 + depth * 1.45,
+          depth,
+          phase: Math.random() * Math.PI * 2,
+          twinkleSpeed: 0.9 + Math.random() * 2.4,
+          tinted: Math.random() < 0.25,
+        });
+      }
+    }
+  }
+}
+
 export function drawMatrixEffect(
   state: ExtraEffectsState,
   { ctx, vh, dt, isLight, accRgb, pointer }: ExtraEffectContext,

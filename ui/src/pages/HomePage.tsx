@@ -129,9 +129,7 @@ export function HomePage() {
     }
 
     const catalogById = new Map(state.catalog.map((c) => [c.id, c]));
-    const monitoredIds = state.monitored_services.length
-      ? state.monitored_services.filter((id) => catalogById.has(id))
-      : state.catalog.map((c) => c.id);
+    const monitoredIds = state.monitored_services.filter((id) => catalogById.has(id));
 
     let ok = 0;
     let msSum = 0;
@@ -374,26 +372,33 @@ export function HomePage() {
           ? 'Включите Zapret или VPN справа'
           : 'Enable Zapret or VPN on the right';
 
-  const usesVpn =
-    state.combined_default_route === 'vpn' || state.combined_rules.some((r) => r.route === 'vpn');
+  const routesToVpn = (route: string) => route === 'vpn' || (!combined && route === 'zapret');
+  const vpnAppCount = state.combined_rules.filter((r) => routesToVpn(r.route)).length;
+  const vpnDomainCount = state.domain_rules.filter((r) => routesToVpn(r.route)).length;
+  const usesVpn = routesToVpn(state.combined_default_route) || vpnAppCount > 0 || vpnDomainCount > 0;
   const defaultDirect = state.combined_default_route === 'direct';
   const saveAppRules = useZhubStore((s) => s.saveAppRules);
+  const switchDefaultRouteToVpn = useZhubStore((s) => s.switchDefaultRouteToVpn);
   const usesZapret =
     state.combined_default_route === 'zapret' ||
     state.combined_rules.some((r) => r.route === 'zapret');
   const routeNote = state.combined_pending
     ? t(lang, 'combined.unsaved')
-    : combined && !usesVpn
+    : vpn && !usesVpn
       ? ru
-        ? 'Не выбраны приложения для VPN'
-        : 'No apps assigned to VPN'
-      : combined && !usesZapret
+        ? 'Нет приложений и доменов для VPN'
+        : 'No apps or domains assigned to VPN'
+      : vpn && defaultDirect
         ? ru
-          ? 'Не выбраны приложения для Zapret'
-          : 'No apps assigned to Zapret'
-        : ru
-          ? 'Маршрутизация'
-          : 'App routing';
+          ? 'По умолчанию: Напрямую'
+          : 'Default route: Direct'
+        : combined && !usesZapret
+          ? ru
+            ? 'Не выбраны приложения для Zapret'
+            : 'No apps assigned to Zapret'
+          : ru
+            ? 'Маршрутизация'
+            : 'App routing';
 
   void nowTick;
   const countdownText = state.auto_check
@@ -639,8 +644,8 @@ export function HomePage() {
                 )}
                 {defaultDirect && !selectedAcceptsCombined && (
                   <div className="surface-card p-2 space-y-1">
-                    <p className="text-[var(--status-warn)] font-medium">{ru ? 'Маршрут по умолчанию: Напрямую' : 'Default route: Direct'}</p>
-                    <p>{ru ? 'Этот нативный VPN-профиль не поддерживает режим «по умолчанию напрямую» и отправляет весь трафик через VPN. Переключение маршрута не затронет сохранённые исключения приложений и доменов.' : 'Native VPN cannot apply a Direct default route. Changing it does not change any saved app/domain exceptions or make a native-only profile combined-compatible.'}</p>
+                    <p className="text-[var(--status-warn)] font-medium">{ru ? 'Маршрут по умолчанию: Напрямую (несовместим с нативным VPN)' : 'Default route: Direct (incompatible with native VPN)'}</p>
+                    <p>{ru ? 'Этот нативный VPN-профиль не поддерживает режим «по умолчанию напрямую» и отклоняет запуск. Переключение маршрута не затронет сохранённые исключения приложений и доменов.' : 'Native VPN cannot start with a Direct default route. Changing it does not alter saved app/domain exceptions or make a native-only profile combined-compatible.'}</p>
                     {state.mode === 'off' && (
                       <Button size="sm" variant="secondary" disabled={isBusy}
                         onClick={async () => {
@@ -656,6 +661,32 @@ export function HomePage() {
                     )}
                   </div>
                 )}
+                {defaultDirect && selectedAcceptsCombined && (
+                  <div className="surface-card p-2 space-y-1.5">
+                    <p className="text-[var(--status-warn)] font-medium">
+                      {ru ? 'Маршрут по умолчанию: Напрямую' : 'Default route: Direct'}
+                    </p>
+                    <p>
+                      {vpnAppCount === 0 && vpnDomainCount === 0
+                        ? ru
+                          ? 'Обычный трафик сейчас идёт напрямую в обход VPN, потому что для VPN не назначено ни одного приложения и домена.'
+                          : 'Regular traffic is currently routed directly bypassing VPN because no apps or domains are assigned to VPN.'
+                        : ru
+                          ? `Обычный трафик идёт напрямую. Через VPN сейчас: ${vpnAppCount} прил. и ${vpnDomainCount} домен.`
+                          : `Regular traffic goes Direct. Currently routed via VPN: ${vpnAppCount} app(s) and ${vpnDomainCount} domain(s).`}
+                    </p>
+                    <Button size="sm" variant="secondary" disabled={isBusy}
+                      onClick={async () => {
+                        const current = useZhubStore.getState().state;
+                        if (isBusy || !current || current.busy || current.combined_default_route !== 'direct') return;
+                        setSwitchingMode(true);
+                        try { await switchDefaultRouteToVpn(false); }
+                        finally { setSwitchingMode(false); }
+                      }}>
+                      {ru ? 'Направить трафик по умолчанию через VPN' : 'Route default traffic through VPN'}
+                    </Button>
+                  </div>
+                )}
               </div>
             )}
 
@@ -668,7 +699,7 @@ export function HomePage() {
                 <SlidersHorizontal size={14} className="shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.6} aria-hidden="true" />
                 <span
                   className={`truncate ${
-                    state.combined_pending || (combined && (!usesVpn || !usesZapret))
+                    state.combined_pending || (vpn && (!usesVpn || defaultDirect)) || (combined && !usesZapret)
                       ? 'text-[var(--status-warn)] font-medium'
                       : ''
                   }`}
@@ -965,7 +996,7 @@ export function HomePage() {
             <Button
               variant="secondary"
               size="sm"
-              disabled={checkingNow || state.scan.running}
+              disabled={checkingNow || state.scan.running || serviceMatrix.total === 0}
               onClick={handleCheckNow}
             >
               <RefreshCw
@@ -979,6 +1010,18 @@ export function HomePage() {
         }
       >
         <div className="divide-y divide-[var(--border-subtle)]">
+          {serviceMatrix.rows.length === 0 ? (
+            <div className="px-4 py-6 flex flex-col items-center justify-center gap-2 text-center text-[13px] text-[var(--text-tertiary)]">
+              <p>
+                {ru
+                  ? 'Не выбрано ни одного сервиса для мониторинга.'
+                  : 'No services selected for monitoring.'}
+              </p>
+              <Button variant="secondary" size="sm" onClick={() => setPage('services')}>
+                {allServicesLabel(lang)}
+              </Button>
+            </div>
+          ) : null}
           {serviceMatrix.rows.map((row) => {
             const p = row.primary;
             const redirect = isRedirectProbe(p);

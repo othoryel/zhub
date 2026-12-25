@@ -4,14 +4,13 @@ export type HomeMode = 'zapret' | 'vpn' | 'combined';
 
 export function acceptsCombined(kind: string, nativeOnly?: boolean | null): boolean {
   const format = kind.toLowerCase();
-  if (format === 'openvpn' || nativeOnly === true) return false;
+  if (nativeOnly === true) return false;
   // Old/unknown summaries must not advertise imported AWG as compatible.
   return format !== 'amneziawg' || nativeOnly === false;
 }
 
 export function missingComponent(kind: string, caps: AppState['capabilities'], nativeOnly?: boolean | null): string | null {
   switch (kind.trim().toLowerCase()) {
-    case 'openvpn': return caps.openvpn_found ? null : 'OpenVPN';
     case 'amneziawg':
       if (nativeOnly === true) return caps.amneziawg_found ? null : 'AmneziaWG';
       return (caps.singbox_found || caps.amneziawg_found) ? null : 'sing-box';

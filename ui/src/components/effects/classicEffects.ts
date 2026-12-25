@@ -404,8 +404,14 @@ export function drawTelemetryEffect({
   for (const n of nodes) {
     n.x += n.vx * dt;
     n.y += n.vy * dt;
-    if (n.x < 0 || n.x > vw) n.vx *= -1;
-    if (n.y < 0 || n.y > vh) n.vy *= -1;
+    if (n.x < 0 || n.x > vw) {
+      n.x = Math.max(0, Math.min(vw, n.x));
+      n.vx *= -1;
+    }
+    if (n.y < 0 || n.y > vh) {
+      n.y = Math.max(0, Math.min(vh, n.y));
+      n.vy *= -1;
+    }
   }
 
   ctx.lineWidth = 0.85;

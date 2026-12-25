@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { missingSingbox, acceptsCombined, processKey, splitRules, validProcess, acceptState, normalizeDomainRule, validDomain } from '../src/utils/routing.ts';
 
 test('combined mode requires a built-in sing-box profile', () => {
-  assert.equal(acceptsCombined('openvpn'), false);
   for (const kind of ['vless', 'trojan', 'wireguard']) assert.equal(acceptsCombined(kind), true);
   assert.equal(acceptsCombined('amneziawg', false), true);
   assert.equal(acceptsCombined('amneziawg', true), false);
@@ -61,10 +60,9 @@ test('revision order is scoped to the current manager, only trusted events chang
 test('a missing sing-box blocks only the modes that need it', () => {
   const state = {
     capabilities: { singbox_found: false },
-    profiles: ['openvpn', 'amneziawg', 'wireguard'].map(kind => ({ id: kind, kind })),
+    profiles: ['amneziawg', 'wireguard'].map(kind => ({ id: kind, kind })),
     combined_rules: [], combined_default_route: 'zapret',
   };
-  assert.equal(missingSingbox(state, 'vpn', 'openvpn'), false);
   for (const id of ['amneziawg', 'wireguard']) assert.equal(missingSingbox(state, 'vpn', id), true);
   assert.equal(missingSingbox(state, 'combined'), true);
   assert.equal(missingSingbox(state, 'zapret'), false);
