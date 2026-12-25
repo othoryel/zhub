@@ -154,7 +154,6 @@ mod platform_impl {
             // Three bounded MASQUE attempts plus local VPN startup.
             "connect_vpn" | "connect_combined" | "set_mode" => Duration::from_secs(75),
             "run_failover"
-            | "apply_strategy"
             | "install_official_zapret"
             | "install_singbox"
             | "update_flowseal_ipset"
@@ -548,6 +547,13 @@ mod platform_impl {
                                                 true,
                                             );
                                             crate::refresh_tray(&app_handle, Some(&state));
+                                            if let Some(rpc) = app_handle.try_state::<Arc<crate::discord_rpc::DiscordRpcManager>>() {
+                                                if rpc.should_poll_sync(&state) {
+                                                    let rpc = rpc.inner().clone();
+                                                    let rpc_state = (*state).clone();
+                                                    tokio::task::spawn_blocking(move || rpc.sync_state(&rpc_state));
+                                                }
+                                            }
                                             if app_handle.webview_windows().is_empty() {
                                                 continue;
                                             }

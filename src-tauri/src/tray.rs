@@ -174,8 +174,8 @@ pub(crate) fn spawn_tray_state_poller(
 ) {
     tauri::async_runtime::spawn(async move {
         let mut last_foreign_scan: Option<Instant> = None;
-        let mut last_rpc_key: Option<(String, String, Option<String>, bool, bool, String)> = None;
-        let mut last_rpc_attempt: Option<Instant> = None;
+        #[cfg(unix)]
+        let mut last_daemon_keepalive: Option<Instant> = None;
         loop {
             #[cfg(any(target_os = "linux", windows))]
             if last_foreign_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
@@ -194,18 +194,26 @@ pub(crate) fn spawn_tray_state_poller(
             let live_state: Option<AppState>;
             #[cfg(unix)]
             if daemon.is_connected() {
-                match daemon.call::<AppState>("get_state", serde_json::json!({})).await {
-                    Ok(mut state) => {
-                        daemon_client::overlay_local_gui_state(&mut state, &manager, true);
-                        refresh_tray(&app, Some(&state));
-                        live_state = Some(state);
+                // daemon_client push subscription already refreshes the tray on every
+                // StateChanged event; poll get_state only as a 15s keepalive for Discord RPC.
+                if last_daemon_keepalive.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
+                    last_daemon_keepalive = Some(Instant::now());
+                    match daemon.call::<AppState>("get_state", serde_json::json!({})).await {
+                        Ok(mut state) => {
+                            daemon_client::overlay_local_gui_state(&mut state, &manager, true);
+                            refresh_tray(&app, Some(&state));
+                            live_state = Some(state);
+                        }
+                        Err(_) => {
+                            refresh_tray(&app, None);
+                            live_state = None;
+                        }
                     }
-                    Err(_) => {
-                        refresh_tray(&app, None);
-                        live_state = None;
-                    }
+                } else {
+                    live_state = None;
                 }
             } else {
+                last_daemon_keepalive = None;
                 let state = manager.get_state();
                 refresh_tray(&app, Some(&state));
                 live_state = Some(state);
@@ -221,25 +229,8 @@ pub(crate) fn spawn_tray_state_poller(
                 live_state,
                 app.try_state::<Arc<DiscordRpcManager>>().map(|s| s.inner().clone()),
             ) {
-                if rpc.is_active_or_connected() {
-                    let rpc_key = (
-                        state.mode.clone(),
-                        state.active_strategy.clone(),
-                        state.active_profile.clone(),
-                        state.zapret_active,
-                        state.tg_proxy.running,
-                        state.ui_prefs.language.clone(),
-                    );
-                    let state_changed = last_rpc_key.as_ref() != Some(&rpc_key);
-                    let needs_retry = !rpc.is_connected()
-                        && last_rpc_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
-                    if state_changed || needs_retry {
-                        last_rpc_key = Some(rpc_key);
-                        last_rpc_attempt = Some(Instant::now());
-                        tokio::task::spawn_blocking(move || rpc.sync_state(&state));
-                    }
-                } else {
-                    last_rpc_key = None;
+                if rpc.should_poll_sync(&state) {
+                    tokio::task::spawn_blocking(move || rpc.sync_state(&state));
                 }
             }
             tokio::time::sleep(Duration::from_secs(1)).await;

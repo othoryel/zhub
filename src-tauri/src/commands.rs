@@ -33,7 +33,7 @@ pub(crate) async fn discord_rpc_update(
     let state = mgr.get_state();
     tokio::task::spawn_blocking(move || rpc.update_config(config, Some(&state)))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -183,8 +183,7 @@ pub(crate) async fn install_vpn_component(mgr: State<'_, Arc<AppManager>>, daemo
         }
         if !zhub_core::components::install(&id).await? { return Ok(None); }
         let state = refresh_vpn_components(mgr, daemon).await?;
-        if (id == "openvpn" && !state.capabilities.openvpn_found) ||
-            (id == "amneziawg" && !state.capabilities.amneziawg_found) {
+        if id == "amneziawg" && !state.capabilities.amneziawg_found {
             return Err(format!("{id} executable missing after installation"));
         }
         Ok(Some(state))
@@ -658,7 +657,7 @@ pub(crate) async fn diagnose_installation(
             severity: if autostart_ok {
                 "info".to_string()
             } else {
-                "warning".to_string()
+                "warn".to_string()
             },
             targets: Vec::new(),
         });
@@ -1664,7 +1663,7 @@ pub(crate) async fn pick_vpn_import_file(window: tauri::WebviewWindow) -> Result
                 };
                 let _com = ComGuard(hr >= 0);
 
-                let filter: Vec<u16> = "All files (*.*)\0*.*\0VPN configs (*.conf;*.ovpn;*.vpn;*.txt;*.json;*.yaml;*.yml)\0*.conf;*.ovpn;*.vpn;*.txt;*.json;*.yaml;*.yml\0\0"
+                let filter: Vec<u16> = "All files (*.*)\0*.*\0VPN configs (*.conf;*.vpn;*.txt;*.json;*.yaml;*.yml)\0*.conf;*.vpn;*.txt;*.json;*.yaml;*.yml\0\0"
                     .encode_utf16()
                     .collect();
                 let mut file_buf = vec![0u16; 32768];

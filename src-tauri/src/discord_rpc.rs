@@ -16,13 +16,13 @@ const OP_CLOSE: u32 = 2;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub struct DiscordRpcConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_client_id")]
     pub client_id: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub show_strategy: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub show_vpn: bool,
     #[serde(default = "default_true")]
     pub show_timer: bool,
@@ -45,10 +45,10 @@ fn default_large_image() -> String {
 impl Default for DiscordRpcConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             client_id: default_client_id(),
-            show_strategy: true,
-            show_vpn: true,
+            show_strategy: false,
+            show_vpn: false,
             show_timer: true,
             large_image: default_large_image(),
         }
@@ -78,8 +78,11 @@ struct RpcMeta {
     config_path: PathBuf,
     connected: bool,
     last_error: Option<String>,
+    persistence_error: Option<String>,
     last_details: String,
     last_state_line: String,
+    confirmed_payload_key: String,
+    last_sync_at: Option<Instant>,
 }
 
 /// Exclusive IPC transport state, held only by background sync/disconnect calls.
@@ -88,6 +91,7 @@ struct RpcIo {
     connected_client_id: String,
     last_attempt: Option<Instant>,
     last_payload_key: String,
+    last_activity_sent: Option<Instant>,
     session_start: u64,
     nonce: u64,
 }
@@ -103,8 +107,10 @@ impl Drop for InFlightGuard<'_> {
 pub struct DiscordRpcManager {
     meta: Mutex<RpcMeta>,
     io: Mutex<RpcIo>,
+    desired_state: Mutex<Option<AppState>>,
     sync_in_flight: AtomicBool,
     pending_sync: AtomicBool,
+    force_sync: AtomicBool,
 }
 
 impl DiscordRpcManager {
@@ -128,30 +134,55 @@ impl DiscordRpcManager {
                 config_path,
                 connected: false,
                 last_error: None,
+                persistence_error: None,
                 last_details: String::new(),
                 last_state_line: String::new(),
+                confirmed_payload_key: String::new(),
+                last_sync_at: None,
             }),
             io: Mutex::new(RpcIo {
                 socket: None,
                 connected_client_id: String::new(),
                 last_attempt: None,
                 last_payload_key: String::new(),
+                last_activity_sent: None,
                 session_start: now,
                 nonce: 1,
             }),
+            desired_state: Mutex::new(None),
             sync_in_flight: AtomicBool::new(false),
             pending_sync: AtomicBool::new(false),
+            force_sync: AtomicBool::new(false),
         }
     }
 
-    pub fn is_active_or_connected(&self) -> bool {
+    pub fn should_poll_sync(&self, app_state: &AppState) -> bool {
         let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-        meta.config.enabled || meta.connected || self.pending_sync.load(Ordering::Acquire)
-    }
-
-    pub fn is_connected(&self) -> bool {
-        let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-        meta.connected
+        if !meta.config.enabled
+            && !meta.connected
+            && !self.pending_sync.load(Ordering::Acquire)
+            && !self.force_sync.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if self.pending_sync.load(Ordering::Acquire) || self.force_sync.load(Ordering::Acquire) {
+            return true;
+        }
+        if !meta.config.enabled && meta.connected {
+            return true;
+        }
+        if !meta.connected || meta.last_error.is_some() {
+            return meta
+                .last_sync_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+        }
+        let key = build_payload_key(&meta.config, app_state);
+        if meta.confirmed_payload_key != key {
+            return true;
+        }
+        // Periodic keepalive detects Discord restarts even when ZHub mode stays unchanged.
+        meta.last_sync_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
     }
 
     pub fn status(&self, app_state: Option<&AppState>) -> DiscordRpcStatus {
@@ -164,7 +195,7 @@ impl DiscordRpcManager {
         DiscordRpcStatus {
             config: meta.config.clone(),
             connected: meta.connected,
-            last_error: meta.last_error.clone(),
+            last_error: meta.last_error.clone().or_else(|| meta.persistence_error.clone()),
             details: meta.last_details.clone(),
             state_line: meta.last_state_line.clone(),
         }
@@ -174,7 +205,7 @@ impl DiscordRpcManager {
         &self,
         mut next: DiscordRpcConfig,
         app_state: Option<&AppState>,
-    ) -> DiscordRpcStatus {
+    ) -> Result<DiscordRpcStatus, String> {
         next.client_id = next.client_id.trim().to_string();
         if next.client_id.is_empty() {
             next.client_id = default_client_id();
@@ -184,6 +215,7 @@ impl DiscordRpcManager {
             next.large_image = default_large_image();
         }
 
+        let en = app_state.is_some_and(|st| st.ui_prefs.language == "en");
         let (client_changed, config_path) = {
             let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
             let changed = meta.config.client_id != next.client_id;
@@ -193,6 +225,8 @@ impl DiscordRpcManager {
                 meta.last_details = details;
                 meta.last_state_line = state_line;
             }
+            meta.confirmed_payload_key.clear();
+            meta.last_sync_at = None;
             if !next.enabled {
                 meta.connected = false;
                 meta.last_error = None;
@@ -202,50 +236,97 @@ impl DiscordRpcManager {
             (changed, meta.config_path.clone())
         };
 
-        if let Ok(json) = serde_json::to_string_pretty(&next) {
-            let _ = zhub_core::platform::atomic_write_bytes(&config_path, json.as_bytes(), false);
+        if let Some(st) = app_state {
+            *self.desired_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(st.clone());
         }
 
-        // If an IPC call is already stuck in the background, avoid blocking UI config updates
-        // and mark pending_sync so the active worker applies the new config immediately after.
+        // Apply the stop/change immediately in memory/IPC even if disk persistence fails.
         if let Ok(mut io) = self.io.try_lock() {
             self.pending_sync.store(false, Ordering::Release);
+            self.force_sync.store(false, Ordering::Release);
             if !next.enabled || client_changed {
                 io.close_socket();
                 let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
                 meta.connected = false;
+                meta.confirmed_payload_key.clear();
             }
             io.last_attempt = None;
             io.last_payload_key.clear();
+            io.last_activity_sent = None;
             if let Some(st) = app_state {
                 self.sync_with_io(&mut io, st, true);
             }
         } else {
+            self.force_sync.store(true, Ordering::Release);
             self.pending_sync.store(true, Ordering::Release);
         }
 
-        self.status(app_state)
+        let save_res = serde_json::to_string_pretty(&next)
+            .map_err(|e| e.to_string())
+            .and_then(|json| {
+                zhub_core::platform::atomic_write_bytes(&config_path, json.as_bytes(), false)
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(err) = save_res {
+            let msg = if !next.enabled {
+                if en {
+                    format!(
+                        "Discord RPC stopped for this session, but failed to save settings ({err}). It may re-enable after restart."
+                    )
+                } else {
+                    format!(
+                        "Публикация в Discord остановлена до перезапуска, но не удалось сохранить настройки ({err})."
+                    )
+                }
+            } else if en {
+                format!("Failed to save Discord RPC settings ({err})")
+            } else {
+                format!("Не удалось сохранить настройки Discord RPC ({err})")
+            };
+            let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            meta.persistence_error = Some(msg.clone());
+            return Err(msg);
+        }
+
+        {
+            let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            meta.persistence_error = None;
+        }
+
+        Ok(self.status(app_state))
     }
 
     pub fn sync_state(&self, app_state: &AppState) {
+        *self.desired_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(app_state.clone());
+
         if self
             .sync_in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
+            self.pending_sync.store(true, Ordering::Release);
             return;
         }
         let _guard = InFlightGuard(&self.sync_in_flight);
         let Ok(mut io) = self.io.try_lock() else {
+            self.pending_sync.store(true, Ordering::Release);
             return;
         };
-        let mut force = self.pending_sync.swap(false, Ordering::AcqRel);
         loop {
-            self.sync_with_io(&mut io, app_state, force);
-            if !self.pending_sync.swap(false, Ordering::AcqRel) {
+            let force = self.force_sync.swap(false, Ordering::AcqRel);
+            self.pending_sync.store(false, Ordering::Release);
+            let target = self
+                .desired_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| app_state.clone());
+            self.sync_with_io(&mut io, &target, force);
+            if !self.pending_sync.load(Ordering::Acquire)
+                && !self.force_sync.load(Ordering::Acquire)
+            {
                 break;
             }
-            force = true;
         }
     }
 
@@ -288,6 +369,7 @@ impl DiscordRpcManager {
             }
             let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
             meta.connected = false;
+            meta.last_sync_at = Some(Instant::now());
             meta.last_error = Some(if en {
                 "Enter a valid Discord Application ID (17-22 digits)".to_string()
             } else {
@@ -321,6 +403,7 @@ impl DiscordRpcManager {
                 Err(err) => {
                     let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
                     meta.connected = false;
+                    meta.last_sync_at = Some(Instant::now());
                     meta.last_error = Some(if en {
                         format!("Discord not detected ({err})")
                     } else {
@@ -337,16 +420,13 @@ impl DiscordRpcManager {
             "Лучший менеджер Zapret и VPN"
         };
 
-        let payload_key = format!(
-            "{}|{}|{}|{}|{}|{}",
-            details,
-            state_line,
-            config.show_timer,
-            config.large_image,
-            large_text,
-            app_state.version
-        );
-        if !force && io.last_payload_key == payload_key {
+        let payload_key = build_payload_key(&config, app_state);
+        if !force
+            && io.last_payload_key == payload_key
+            && io
+                .last_activity_sent
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(15))
+        {
             return;
         }
 
@@ -402,13 +482,19 @@ impl DiscordRpcManager {
                             io.connected_client_id.clear();
                         }
                         io.last_payload_key.clear();
+                        io.last_activity_sent = None;
                         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
                         meta.connected = io.socket.is_some();
+                        meta.confirmed_payload_key.clear();
+                        meta.last_sync_at = Some(Instant::now());
                         meta.last_error = Some(msg);
                     } else {
-                        io.last_payload_key = payload_key;
+                        io.last_payload_key = payload_key.clone();
+                        io.last_activity_sent = Some(Instant::now());
                         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
                         meta.connected = true;
+                        meta.confirmed_payload_key = payload_key;
+                        meta.last_sync_at = Some(Instant::now());
                         meta.last_error = None;
                     }
                 }
@@ -416,8 +502,11 @@ impl DiscordRpcManager {
                     io.socket = None;
                     io.connected_client_id.clear();
                     io.last_payload_key.clear();
+                    io.last_activity_sent = None;
                     let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
                     meta.connected = false;
+                    meta.confirmed_payload_key.clear();
+                    meta.last_sync_at = Some(Instant::now());
                     meta.last_error = Some(if en {
                         format!("Lost connection to Discord ({err})")
                     } else {
@@ -446,7 +535,22 @@ impl RpcIo {
         }
         self.connected_client_id.clear();
         self.last_payload_key.clear();
+        self.last_activity_sent = None;
     }
+}
+
+fn build_payload_key(cfg: &DiscordRpcConfig, st: &AppState) -> String {
+    let en = st.ui_prefs.language == "en";
+    let large_text = if en {
+        "Best Zapret & VPN Manager"
+    } else {
+        "Лучший менеджер Zapret и VPN"
+    };
+    let (details, state_line) = format_presence(cfg, st);
+    format!(
+        "{}|{}|{}|{}|{}|{}",
+        details, state_line, cfg.show_timer, cfg.large_image, large_text, st.version
+    )
 }
 
 fn format_presence(cfg: &DiscordRpcConfig, st: &AppState) -> (String, String) {
@@ -480,7 +584,7 @@ fn format_presence(cfg: &DiscordRpcConfig, st: &AppState) -> (String, String) {
                 parts.push(prof);
             }
         }
-        if st.tg_proxy.running {
+        if st.tg_proxy.running && (cfg.show_strategy || cfg.show_vpn) {
             parts.push("TG Proxy");
         }
         if parts.is_empty() {
@@ -514,7 +618,7 @@ fn format_presence(cfg: &DiscordRpcConfig, st: &AppState) -> (String, String) {
                     truncate_rpc(build_state(true, false)),
                 )
             } else {
-                let state = if st.tg_proxy.running {
+                let state = if st.tg_proxy.running && (cfg.show_strategy || cfg.show_vpn) {
                     if en {
                         "Telegram Proxy active".to_string()
                     } else {
@@ -692,4 +796,104 @@ fn connect_and_handshake(client_id: &str) -> Result<IpcSocket, String> {
         return Err(msg.to_string());
     }
     Ok(sock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "zhub-discord-rpc-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_state() -> AppState {
+        let mut st = AppState {
+            mode: "vpn".to_string(),
+            active_profile: Some("p1".to_string()),
+            ..Default::default()
+        };
+        st.profiles.push(zhub_core::types::VpnProfileSummary {
+            id: "p1".to_string(),
+            name: "203.0.113.10".to_string(),
+            kind: "vless".to_string(),
+            server: "203.0.113.10".to_string(),
+            port: Some(443),
+            ping: None,
+            source_group: None,
+            source_host: None,
+            subscription_id: None,
+            native_only: Some(false),
+        });
+        st.tg_proxy.running = true;
+        st
+    }
+
+    #[test]
+    fn defaults_are_opt_in_and_hide_profile_and_tg_proxy() {
+        let dir = unique_temp_dir("defaults");
+        let mgr = DiscordRpcManager::new(dir.clone());
+        let st = sample_state();
+        let status = mgr.status(Some(&st));
+        assert!(!status.config.enabled);
+        assert!(!status.config.show_vpn);
+        assert!(!status.config.show_strategy);
+        assert!(!mgr.should_poll_sync(&st));
+        assert!(!status.state_line.contains("203.0.113.10"));
+        assert!(!status.state_line.contains("TG Proxy"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_config_stays_disabled() {
+        let dir = unique_temp_dir("corrupt");
+        std::fs::write(dir.join("discord_rpc.json"), "{broken json").unwrap();
+        let mgr = DiscordRpcManager::new(dir.clone());
+        assert!(!mgr.status(None).config.enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_config_reports_disk_save_failure_while_stopping_in_memory() {
+        let dir = unique_temp_dir("save-fail");
+        // Make discord_rpc.json a directory so atomic_write_bytes fails.
+        std::fs::create_dir(dir.join("discord_rpc.json")).unwrap();
+        let mgr = DiscordRpcManager::new(dir.clone());
+        let cfg = DiscordRpcConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let res = mgr.update_config(cfg, None);
+        assert!(res.is_err());
+        let st = mgr.status(None);
+        assert!(!st.config.enabled);
+        assert!(st.last_error.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_sync_sets_backoff_and_respects_poll_interval() {
+        let dir = unique_temp_dir("backoff");
+        let mgr = DiscordRpcManager::new(dir.clone());
+        let st = sample_state();
+        let cfg = DiscordRpcConfig {
+            enabled: true,
+            client_id: "invalid".to_string(),
+            ..Default::default()
+        };
+        let _ = mgr.update_config(cfg, Some(&st));
+        assert!(
+            !mgr.should_poll_sync(&st),
+            "invalid client id must back off for 5s instead of polling every second"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
