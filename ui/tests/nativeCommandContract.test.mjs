@@ -8,7 +8,11 @@ import ts from 'typescript';
 // Unlike the preview backend, Tauri dispatches command and argument names literally.
 // Inspect real static invoke call sites without loading the app or starting a service.
 const ui = fileURLToPath(new URL('../src/', import.meta.url));
-const rust = readFileSync(new URL('../../src-tauri/src/lib.rs', import.meta.url), 'utf8');
+const rustDir = fileURLToPath(new URL('../../src-tauri/src/', import.meta.url));
+const rust = readdirSync(rustDir)
+  .filter(name => name.endsWith('.rs'))
+  .map(name => readFileSync(join(rustDir, name), 'utf8'))
+  .join('\n');
 const read = (file) => readFileSync(file, 'utf8');
 function* sourceFiles(dir) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {

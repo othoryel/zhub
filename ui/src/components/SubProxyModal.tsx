@@ -550,10 +550,10 @@ export function SubProxyModal({ open, lang, onClose, onImportUrl }: Props) {
       <div
         role="dialog"
         aria-modal="true"
-        className="w-full max-w-[680px] max-h-[90vh] overflow-y-auto rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl"
+        className="w-full max-w-[680px] max-h-[90vh] flex flex-col overflow-hidden rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl"
       >
         {/* Header */}
-        <div className="sticky top-0 z-10 px-5 pt-4 pb-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur space-y-3">
+        <div className="shrink-0 px-5 pt-4 pb-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur space-y-3">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="w-8 h-8 rounded-[9px] flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
@@ -649,7 +649,7 @@ export function SubProxyModal({ open, lang, onClose, onImportUrl }: Props) {
           </div>
         </div>
 
-        <div className="p-5 space-y-4">
+        <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-5 py-4 space-y-3.5">
           {error && (
             <div className="p-3 rounded-[10px] border border-[var(--status-err)]/40 bg-[var(--status-err-soft)] text-[12.5px] text-[var(--status-err)]">
               {error}

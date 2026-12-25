@@ -498,9 +498,19 @@ export function HomePage() {
       <ZapretBanner />
 
       {/* Block 1: Hero Power Control Deck */}
-      <SectionCard>
-        {/* Block 1: Hero Power Control Deck */}
-        <div className="grid grid-cols-1 md:grid-cols-[240px_1fr] items-center gap-8 max-w-[820px] mx-auto px-6 py-7">
+      <SectionCard className="relative overflow-hidden">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -top-24 -left-24 w-72 h-72 rounded-full blur-3xl transition-opacity duration-500"
+          style={{
+            opacity: running ? 0.14 : 0.04,
+            background:
+              state.mode === 'zapret'
+                ? 'radial-gradient(circle, var(--status-ok) 0%, transparent 70%)'
+                : 'radial-gradient(circle, var(--accent) 0%, transparent 70%)',
+          }}
+        />
+        <div className="relative grid grid-cols-1 md:grid-cols-[240px_1fr] items-center gap-8 max-w-[820px] mx-auto px-6 py-7">
           <PowerDial
             active={running}
             busy={isBusy}
@@ -521,16 +531,30 @@ export function HomePage() {
           />
 
           <div className="min-w-0 space-y-2.5">
-            <div className="rounded-[var(--card-radius)] border border-[var(--border-subtle)] bg-[var(--bg-input)] divide-y divide-[var(--border-subtle)]">
-              <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)] min-w-0">
-                  <Zap
-                    size={16}
-                    className={zap ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'}
-                    strokeWidth={1.6}
-                    aria-hidden="true"
-                  />
-                  <span>{engineLabel}</span>
+            <div className="rounded-[var(--card-radius)] border border-[var(--border-subtle)] bg-[var(--bg-input)] divide-y divide-[var(--border-subtle)] overflow-hidden">
+              <div
+                className={`px-3.5 py-3 flex items-center justify-between gap-3 transition-colors ${
+                  zap ? 'bg-[var(--accent-soft)]/25' : ''
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span
+                    className={`w-7 h-7 rounded-[8px] flex items-center justify-center shrink-0 transition-colors ${
+                      zap
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'bg-[var(--bg-elevated)] text-[var(--text-muted)]'
+                    }`}
+                  >
+                    <Zap size={15} strokeWidth={1.7} aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] font-medium text-[var(--text-primary)] leading-tight">
+                      {engineLabel}
+                    </div>
+                    <div className="text-[11.5px] text-[var(--text-tertiary)] truncate mt-0.5">
+                      {activeStrategyObj?.name ?? state.active_strategy ?? (ru ? 'Обход DPI' : 'DPI bypass')}
+                    </div>
+                  </div>
                 </div>
                 <Switch
                   checked={zap}
@@ -540,16 +564,30 @@ export function HomePage() {
                 />
               </div>
 
-              <div className="px-3.5 py-2.5 space-y-2.5">
+              <div
+                className={`px-3.5 py-3 space-y-2.5 transition-colors ${
+                  vpn ? 'bg-[var(--accent-soft)]/25' : ''
+                }`}
+              >
                 <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)] min-w-0">
-                    <Shield
-                      size={16}
-                      className={vpn ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'}
-                      strokeWidth={1.6}
-                      aria-hidden="true"
-                    />
-                    <span>VPN</span>
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      className={`w-7 h-7 rounded-[8px] flex items-center justify-center shrink-0 transition-colors ${
+                        vpn
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                          : 'bg-[var(--bg-elevated)] text-[var(--text-muted)]'
+                      }`}
+                    >
+                      <Shield size={15} strokeWidth={1.7} aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-[13.5px] font-medium text-[var(--text-primary)] leading-tight">
+                        VPN
+                      </div>
+                      <div className="text-[11.5px] text-[var(--text-tertiary)] truncate mt-0.5">
+                        {chosenVpnProfile?.name ?? (ru ? 'Туннель для выбранных приложений' : 'Tunnel for routed apps')}
+                      </div>
+                    </div>
                   </div>
                   <Switch
                     checked={vpn}
@@ -599,10 +637,10 @@ export function HomePage() {
                 {combined && selectedAcceptsCombined && !state.capabilities.singbox_found && (
                   <p className="text-[var(--status-warn)]">{ru ? 'Для совместного режима нужен компонент sing-box.' : 'Combined mode requires the sing-box component.'}</p>
                 )}
-                {defaultDirect && (
+                {defaultDirect && !selectedAcceptsCombined && (
                   <div className="surface-card p-2 space-y-1">
                     <p className="text-[var(--status-warn)] font-medium">{ru ? 'Маршрут по умолчанию: Напрямую' : 'Default route: Direct'}</p>
-                    <p>{ru ? 'Нативный VPN не применяет маршрут по умолчанию «Напрямую». Его изменение не меняет сохранённые исключения приложений и доменов и не делает нативный профиль совместимым с совместным режимом.' : 'Native VPN cannot apply a Direct default route. Changing it does not change any saved app/domain exceptions or make a native-only profile combined-compatible.'}</p>
+                    <p>{ru ? 'Этот нативный VPN-профиль не поддерживает режим «по умолчанию напрямую» и отправляет весь трафик через VPN. Переключение маршрута не затронет сохранённые исключения приложений и доменов.' : 'Native VPN cannot apply a Direct default route. Changing it does not change any saved app/domain exceptions or make a native-only profile combined-compatible.'}</p>
                     {state.mode === 'off' && (
                       <Button size="sm" variant="secondary" disabled={isBusy}
                         onClick={async () => {
@@ -624,7 +662,7 @@ export function HomePage() {
             <button
               type="button"
               onClick={() => setPage('apps')}
-              className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-[var(--control-radius)] text-[13px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)]"
+              className="w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-[var(--control-radius)] border border-[var(--border-subtle)] bg-[var(--bg-input)]/70 text-[13px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] transition-colors focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)]"
             >
               <span className="inline-flex items-center gap-2 min-w-0">
                 <SlidersHorizontal size={14} className="shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.6} aria-hidden="true" />
@@ -890,10 +928,23 @@ export function HomePage() {
         icon={<Globe className="w-4 h-4" strokeWidth={1.6} aria-hidden="true" />}
         title={t(lang, 'nav.services')}
         badge={
-          <span className="font-mono text-[12px] tabular-nums text-[var(--text-secondary)]">
-            {serviceMatrix.ok}/{serviceMatrix.total}
-            {serviceMatrix.avgMs > 0 ? ` · ${serviceMatrix.avgMs} ${t(lang, 'common.ms')}` : ''}
-          </span>
+          <StatusBadge
+            tone={
+              serviceMatrix.total === 0
+                ? 'muted'
+                : serviceMatrix.ok === serviceMatrix.total
+                  ? 'ok'
+                  : serviceMatrix.ok > 0
+                    ? 'warn'
+                    : 'err'
+            }
+            dot
+            label={
+              serviceMatrix.avgMs > 0
+                ? `${serviceMatrix.ok}/${serviceMatrix.total} · ${serviceMatrix.avgMs} ${t(lang, 'common.ms')}`
+                : `${serviceMatrix.ok}/${serviceMatrix.total}`
+            }
+          />
         }
         actions={
           <>

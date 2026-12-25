@@ -27,7 +27,7 @@ pub const ZAPRET2_REPO_API: &str = "https://api.github.com/repos/bol-van/zapret2
 pub const SINGBOX_REPO_API: &str = "https://api.github.com/repos/Leadaxe/sing-box-lx/releases/latest";
 const SINGBOX_DOWNLOAD_PREFIX: &str = "https://github.com/Leadaxe/sing-box-lx/releases/download/";
 
-const USER_AGENT: &str = "zhub/1.1";
+const USER_AGENT: &str = concat!("zhub/", env!("CARGO_PKG_VERSION"));
 const GITHUB_ACCEPT: &str = "application/vnd.github+json";
 const API_TIMEOUT_SECS: u64 = 12;
 const DOWNLOAD_TIMEOUT_SECS: u64 = 180;
@@ -602,11 +602,11 @@ fn find_release_archive_asset<'a>(rel: &'a GithubRelease, prefix: &str) -> Optio
     find_release_archive_asset_for_platform(rel, prefix, cfg!(not(target_os = "windows")))
 }
 
-fn find_zapret_archive_asset<'a>(rel: &'a GithubRelease) -> Option<&'a GithubAsset> {
+fn find_zapret_archive_asset(rel: &GithubRelease) -> Option<&GithubAsset> {
     find_release_archive_asset(rel, "zapret")
 }
 
-fn find_zapret2_archive_asset<'a>(rel: &'a GithubRelease) -> Option<&'a GithubAsset> {
+fn find_zapret2_archive_asset(rel: &GithubRelease) -> Option<&GithubAsset> {
     find_release_archive_asset(rel, "zapret2")
 }
 
@@ -1778,7 +1778,7 @@ pub(super) fn parse_github_asset_sha256_digest(digest: Option<&str>) -> Option<S
     }
 }
 
-fn find_singbox_checksum_asset<'a>(rel: &'a GithubRelease) -> Option<&'a GithubAsset> {
+fn find_singbox_checksum_asset(rel: &GithubRelease) -> Option<&GithubAsset> {
     rel.assets.iter().find(|a| {
         let n = a.name.to_ascii_lowercase();
         (n.contains("checksums") || n.contains("sha256")) && n.ends_with(".txt")
@@ -2350,9 +2350,9 @@ fn normalize_strategy_for_compare(raw: &str) -> String {
             skipping_discord_stream = true;
             continue;
         }
-        if line.contains("--wf-udp-out=") && line.contains("50000-65535") {
-            line = line.replace("50000-65535", "50000-50100");
-        } else if line.contains("--filter-udp=19294-19344,50000-65535") {
+        if (line.contains("--wf-udp-out=") && line.contains("50000-65535"))
+            || line.contains("--filter-udp=19294-19344,50000-65535")
+        {
             line = line.replace("50000-65535", "50000-50100");
         }
         let is_blank = line.trim().is_empty();

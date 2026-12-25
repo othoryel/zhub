@@ -21,11 +21,11 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[zhub] Building native release binaries..." -ForegroundColor Cyan
-    $expected = 'zhub','zhub-daemon','tg-ws-proxy'
+    $expected = 'zhub','tg-ws-proxy'
     $artifacts = @{}
     # Cargo knows the actual directory, including CARGO_TARGET_DIR and .cargo/config.
     # Never silently ship stale binaries left over under the default target path.
-    & cargo build --release --locked -p zhub-tauri -p zhub-daemon --features zhub-tauri/custom-protocol --message-format=json-render-diagnostics | ForEach-Object {
+    & cargo build --release --locked -p zhub-tauri -p zhub-daemon --bin zhub --bin tg-ws-proxy --features zhub-tauri/custom-protocol --message-format=json-render-diagnostics | ForEach-Object {
         $message = $_ | ConvertFrom-Json
         if ($message.reason -eq 'compiler-artifact' -and
             $message.target.kind -contains 'bin' -and
@@ -43,7 +43,7 @@ try {
 
     $dist = Join-Path $Root 'dist'
     [void][IO.Directory]::CreateDirectory($dist)
-    # Stage only our three outputs. Do not disturb any other files in dist.
+    # Stage only our two outputs. Do not disturb any other files in dist.
     $stage = Join-Path $dist ('.zhub-dev-' + [guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($stage)
     $published = [Collections.Generic.List[string]]::new()

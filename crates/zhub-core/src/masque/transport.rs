@@ -1,7 +1,7 @@
 //! Pure-Rust MASQUE `CONNECT-IP` transports over HTTP/3 (QUIC via `quinn`)
 //! and HTTP/2 (TCP/TLS via `h2` + `tokio-rustls`, optionally with DPI ClientHello split).
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +21,9 @@ use crate::warp::SplitHelloStream;
 
 pub(crate) const CONNECT_SNI: &str = "consumer-masque.cloudflareclient.com";
 const CONNECT_AUTHORITY: &str = "cloudflareaccess.com";
+const MAX_H3_RESP_BUF: usize = 64 * 1024;
+const MAX_H2_CAPSULE_LEN: usize = 65_535;
+const MAX_H2_RECV_BUF: usize = 256 * 1024;
 
 pub(crate) struct MasqueTransport {
     pub tx: mpsc::Sender<Vec<u8>>,
@@ -136,46 +139,76 @@ pub(crate) fn build_h3_connect_headers() -> Vec<u8> {
     out
 }
 
-/// Decode HTTP status code from a minimal QPACK header block (handles `:status 200`
-/// indexed static entry 25 -> byte `0xD9`, plus common static/literal entries).
+/// Decode an RFC 9204 / RFC 7541 prefix-encoded integer.
+fn decode_qpack_int(block: &[u8], i: &mut usize, prefix_bits: u8) -> Option<usize> {
+    let first = *block.get(*i)?;
+    *i += 1;
+    let mask = ((1u16 << prefix_bits) - 1) as u8;
+    let mut val = (first & mask) as usize;
+    if val < mask as usize {
+        return Some(val);
+    }
+    let mut shift = 0u32;
+    loop {
+        let b = *block.get(*i)?;
+        *i += 1;
+        let add = ((b & 0x7F) as usize).checked_shl(shift)?;
+        val = val.checked_add(add)?;
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+        shift = shift.checked_add(7)?;
+        if shift > 28 {
+            return None;
+        }
+    }
+}
+
+/// Decode HTTP status code from a minimal QPACK header block (RFC 9204 Appendix A
+/// static table entries + literal `:status`).
 pub(crate) fn decode_h3_status(block: &[u8]) -> Option<u16> {
-    if block.len() < 3 {
+    if block.len() < 3 || block[0] != 0 || block[1] != 0 {
         return None;
     }
-    let mut i = 2; // Skip Required Insert Count + Delta Base
+    let mut i = 2; // Required Insert Count = 0, Delta Base = 0
     while i < block.len() {
         let b = block[i];
         if (b & 0x80) != 0 {
-            // Indexed field line: 1 T=1 Index(6+)
-            let idx = (b & 0x3F) as usize;
-            i += 1;
-            match idx {
-                25 => return Some(200),
-                24 => return Some(103),
-                26 => return Some(204),
-                27 => return Some(206),
-                28 => return Some(304),
-                29 => return Some(400),
-                30 => return Some(404),
-                31 => return Some(500),
-                _ => {}
+            // Indexed field line: 1 T Index(6+)
+            let is_static = (b & 0x40) != 0;
+            let idx = decode_qpack_int(block, &mut i, 6)?;
+            if is_static {
+                match idx {
+                    24 => return Some(103),
+                    25 => return Some(200),
+                    26 => return Some(304),
+                    27 => return Some(404),
+                    28 => return Some(503),
+                    63 => return Some(100),
+                    64 => return Some(204),
+                    65 => return Some(206),
+                    66 => return Some(302),
+                    67 => return Some(400),
+                    68 => return Some(403),
+                    69 => return Some(421),
+                    70 => return Some(425),
+                    71 => return Some(500),
+                    _ => {}
+                }
             }
         } else if (b & 0xC0) == 0x40 {
-            // Literal with name reference (static)
-            let name_idx = (b & 0x0F) as usize;
-            i += 1;
-            if i >= block.len() {
+            // Literal with name reference: 0 1 N T NameIndex(4+)
+            let is_static = (b & 0x10) != 0;
+            let name_idx = decode_qpack_int(block, &mut i, 4)?;
+            let huff = (*block.get(i)? & 0x80) != 0;
+            let vlen = decode_qpack_int(block, &mut i, 7)?;
+            let end = i.checked_add(vlen)?;
+            if end > block.len() {
                 break;
             }
-            let huff = (block[i] & 0x80) != 0;
-            let vlen = (block[i] & 0x7F) as usize;
-            i += 1;
-            if i + vlen > block.len() {
-                break;
-            }
-            let val = &block[i..i + vlen];
-            i += vlen;
-            if !huff && matches!(name_idx, 24..=31 | 63) {
+            let val = &block[i..end];
+            i = end;
+            if is_static && !huff && matches!(name_idx, 24..=28 | 63..=71) {
                 if let Ok(s) = std::str::from_utf8(val) {
                     if let Ok(code) = s.parse::<u16>() {
                         return Some(code);
@@ -185,24 +218,21 @@ pub(crate) fn decode_h3_status(block: &[u8]) -> Option<u16> {
         } else if (b & 0xE0) == 0x20 {
             // Literal with literal name
             let huff_n = (b & 0x08) != 0;
-            let nlen = (b & 0x07) as usize;
-            i += 1;
-            if i + nlen > block.len() {
+            let nlen = decode_qpack_int(block, &mut i, 3)?;
+            let nend = i.checked_add(nlen)?;
+            if nend > block.len() {
                 break;
             }
-            let name = &block[i..i + nlen];
-            i += nlen;
-            if i >= block.len() {
+            let name = &block[i..nend];
+            i = nend;
+            let huff_v = (*block.get(i)? & 0x80) != 0;
+            let vlen = decode_qpack_int(block, &mut i, 7)?;
+            let vend = i.checked_add(vlen)?;
+            if vend > block.len() {
                 break;
             }
-            let huff_v = (block[i] & 0x80) != 0;
-            let vlen = (block[i] & 0x7F) as usize;
-            i += 1;
-            if i + vlen > block.len() {
-                break;
-            }
-            let val = &block[i..i + vlen];
-            i += vlen;
+            let val = &block[i..vend];
+            i = vend;
             if !huff_n && !huff_v && name == b":status" {
                 if let Ok(s) = std::str::from_utf8(val) {
                     if let Ok(code) = s.parse::<u16>() {
@@ -269,7 +299,12 @@ pub(crate) async fn connect_h3(
     tls_cfg: ClientConfig,
     sni: &str,
 ) -> Result<MasqueTransport, String> {
-    let udp = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+    let bind_addr = if endpoint.is_ipv4() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    };
+    let udp = UdpSocket::bind(bind_addr)
         .await
         .map_err(|e| format!("h3 udp bind: {e}"))?;
     #[cfg(windows)]
@@ -352,11 +387,20 @@ pub(crate) async fn connect_h3(
                 .await
                 .map_err(|e| format!("h3 response read: {e}"))?
                 .ok_or_else(|| "h3 response eof".to_string())?;
+            if resp_buf.len().saturating_add(n) > MAX_H3_RESP_BUF {
+                return Err("h3 response too large".to_string());
+            }
             resp_buf.extend_from_slice(&tmp[..n]);
             if let Some((ftype, flen_off)) = decode_varint(&resp_buf) {
                 if let Some((flen, hlen_off)) = decode_varint(&resp_buf[flen_off..]) {
+                    if flen > MAX_H3_RESP_BUF as u64 {
+                        return Err("h3 response frame too large".to_string());
+                    }
                     let start = flen_off + hlen_off;
-                    let end = start + (flen as usize);
+                    let end = usize::try_from(flen)
+                        .ok()
+                        .and_then(|l| start.checked_add(l))
+                        .ok_or_else(|| "h3 response frame overflow".to_string())?;
                     if resp_buf.len() >= end {
                         if ftype == 0x01 {
                             return decode_h3_status(&resp_buf[start..end])
@@ -395,28 +439,23 @@ pub(crate) async fn connect_h3(
 
     let recv_task = tokio::spawn(async move {
         let _keep = req_recv;
-        loop {
-            match conn.read_datagram().await {
-                Ok(dg) => {
-                    let slice = dg.as_ref();
-                    let Some((got_qsid, off1)) = decode_varint(slice) else {
-                        continue;
-                    };
-                    if got_qsid != qsid {
-                        continue;
-                    }
-                    let Some((ctx_id, off2)) = decode_varint(&slice[off1..]) else {
-                        continue;
-                    };
-                    if ctx_id != 0 {
-                        continue;
-                    }
-                    let payload = &slice[off1 + off2..];
-                    if !payload.is_empty() && in_tx.try_send(payload.to_vec()).is_err() {
-                        // Drop on backpressure rather than stalling the QUIC reader.
-                    }
-                }
-                Err(_) => break,
+        while let Ok(dg) = conn.read_datagram().await {
+            let slice = dg.as_ref();
+            let Some((got_qsid, off1)) = decode_varint(slice) else {
+                continue;
+            };
+            if got_qsid != qsid {
+                continue;
+            }
+            let Some((ctx_id, off2)) = decode_varint(&slice[off1..]) else {
+                continue;
+            };
+            if ctx_id != 0 {
+                continue;
+            }
+            let payload = &slice[off1 + off2..];
+            if !payload.is_empty() && in_tx.try_send(payload.to_vec()).is_err() {
+                // Drop on backpressure rather than stalling the QUIC reader.
             }
         }
     });
@@ -426,6 +465,36 @@ pub(crate) async fn connect_h3(
         rx: in_rx,
         tasks: vec![send_task, recv_task],
     })
+}
+
+async fn handshake_h2<S>(
+    connector: &TlsConnector,
+    sni: ServerName<'static>,
+    stream: S,
+    label: &str,
+) -> Result<(h2::client::SendRequest<Bytes>, Option<h2::PingPong>, JoinHandle<()>), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let tls = tokio::time::timeout(Duration::from_secs(6), connector.connect(sni, stream))
+        .await
+        .map_err(|_| format!("{label} tls handshake timed out"))?
+        .map_err(|e| format!("{label} tls handshake: {e}"))?;
+    let (client, mut connection) = tokio::time::timeout(
+        Duration::from_secs(5),
+        h2::client::Builder::new()
+            .initial_window_size(4 * 1024 * 1024)
+            .initial_connection_window_size(8 * 1024 * 1024)
+            .handshake(tls),
+    )
+    .await
+    .map_err(|_| format!("{label} handshake timed out"))?
+    .map_err(|e| format!("{label} handshake: {e}"))?;
+    let pp = connection.ping_pong();
+    let task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok((client, pp, task))
 }
 
 pub(crate) async fn connect_h2(
@@ -454,67 +523,45 @@ pub(crate) async fn connect_h2(
     let sni = ServerName::try_from(sni.to_owned()).map_err(|_| "invalid h2 sni".to_string())?;
 
     let (mut h2_client, ping_pong, conn_task) = if split_hello {
-        let tls = tokio::time::timeout(
-            Duration::from_secs(6),
-            connector.connect(sni, SplitHelloStream::new(tcp)),
-        )
-        .await
-        .map_err(|_| "h2-split tls handshake timed out".to_string())?
-        .map_err(|e| format!("h2-split tls handshake: {e}"))?;
-        let (client, mut connection) = tokio::time::timeout(
-            Duration::from_secs(5),
-            h2::client::Builder::new()
-                .initial_window_size(4 * 1024 * 1024)
-                .initial_connection_window_size(8 * 1024 * 1024)
-                .handshake(tls),
-        )
-        .await
-        .map_err(|_| "h2-split handshake timed out".to_string())?
-        .map_err(|e| format!("h2-split handshake: {e}"))?;
-        let pp = connection.ping_pong();
-        let task = tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        (client, pp, task)
+        handshake_h2(&connector, sni, SplitHelloStream::new(tcp), "h2-split").await?
     } else {
-        let tls = tokio::time::timeout(Duration::from_secs(6), connector.connect(sni, tcp))
-            .await
-            .map_err(|_| "h2 tls handshake timed out".to_string())?
-            .map_err(|e| format!("h2 tls handshake: {e}"))?;
-        let (client, mut connection) = tokio::time::timeout(
-            Duration::from_secs(5),
-            h2::client::Builder::new()
-                .initial_window_size(4 * 1024 * 1024)
-                .initial_connection_window_size(8 * 1024 * 1024)
-                .handshake(tls),
-        )
-        .await
-        .map_err(|_| "h2 handshake timed out".to_string())?
-        .map_err(|e| format!("h2 handshake: {e}"))?;
-        let pp = connection.ping_pong();
-        let task = tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        (client, pp, task)
+        handshake_h2(&connector, sni, tcp, "h2").await?
     };
 
-    let req = http::Request::builder()
+    let req = match http::Request::builder()
         .method(Method::CONNECT)
         .uri("https://cloudflareaccess.com:443/")
         .header("cf-connect-proto", "cf-connect-ip")
         .header("pq-enabled", "false")
         .header("user-agent", "")
         .body(())
-        .map_err(|e| format!("h2 request build: {e}"))?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            conn_task.abort();
+            return Err(format!("h2 request build: {e}"));
+        }
+    };
 
-    let (resp_fut, mut send_stream) = h2_client
-        .send_request(req, false)
-        .map_err(|e| format!("h2 send_request: {e}"))?;
+    let (resp_fut, mut send_stream) = match h2_client.send_request(req, false) {
+        Ok(pair) => pair,
+        Err(e) => {
+            conn_task.abort();
+            return Err(format!("h2 send_request: {e}"));
+        }
+    };
 
-    let resp = tokio::time::timeout(Duration::from_secs(6), resp_fut)
-        .await
-        .map_err(|_| "h2 connect response timed out".to_string())?
-        .map_err(|e| format!("h2 connect response: {e}"))?;
+    let resp = match tokio::time::timeout(Duration::from_secs(6), resp_fut).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            conn_task.abort();
+            return Err(format!("h2 connect response: {e}"));
+        }
+        Err(_) => {
+            conn_task.abort();
+            return Err("h2 connect response timed out".to_string());
+        }
+    };
 
     if !resp.status().is_success() {
         conn_task.abort();
@@ -555,21 +602,29 @@ pub(crate) async fn connect_h2(
             let Ok(chunk) = chunk_res else { break };
             let len = chunk.len();
             let _ = recv_body.flow_control().release_capacity(len);
+            if recv_buf.len().saturating_add(len) > MAX_H2_RECV_BUF {
+                break;
+            }
             recv_buf.put(chunk);
 
-            loop {
-                let Some((ctype, off1)) = decode_varint(&recv_buf) else {
-                    break;
-                };
+            while let Some((ctype, off1)) = decode_varint(&recv_buf) {
                 let Some((plen, off2)) = decode_varint(&recv_buf[off1..]) else {
                     break;
                 };
+                let Ok(plen_usize) = usize::try_from(plen) else {
+                    return;
+                };
+                if plen_usize > MAX_H2_CAPSULE_LEN {
+                    return;
+                }
                 let hdr_len = off1 + off2;
-                let total = hdr_len.saturating_add(plen as usize);
+                let Some(total) = hdr_len.checked_add(plen_usize) else {
+                    return;
+                };
                 if recv_buf.len() < total {
                     break;
                 }
-                if ctype == 0 && plen > 0 {
+                if ctype == 0 && plen_usize > 0 {
                     let pkt = recv_buf[hdr_len..total].to_vec();
                     let _ = in_tx.try_send(pkt);
                 }
@@ -627,8 +682,12 @@ mod tests {
         let s = build_h3_settings_stream();
         assert_eq!(s[0], 0x00);
         assert_eq!(s[1], 0x04);
-        assert_eq!(decode_h3_status(&[0x00, 0x00, 0xD9]), Some(200));
-        assert_eq!(decode_h3_status(&[0x00, 0x00, 0xDE]), Some(404));
+        assert_eq!(decode_h3_status(&[0x00, 0x00, 0xD9]), Some(200)); // static idx 25
+        assert_eq!(decode_h3_status(&[0x00, 0x00, 0xDB]), Some(404)); // static idx 27
+        assert_eq!(decode_h3_status(&[0x00, 0x00, 0xDC]), Some(503)); // static idx 28
+        assert_eq!(decode_h3_status(&[0x00, 0x00, 0xFF, 0x05]), Some(403)); // static idx 68 (63+5)
+        assert_eq!(decode_h3_status(&[0x00, 0x00, 0xFF, 0x08]), Some(500)); // static idx 71 (63+8)
+        assert_eq!(decode_h3_status(&[0x01, 0x00, 0xD9]), None); // non-zero RIC rejected
     }
 
     #[test]
@@ -639,5 +698,21 @@ mod tests {
             "blocked"
         );
         assert_eq!(classify_error("h2-split tls handshake: invalid peer certificate"), "tls");
+    }
+
+    #[test]
+    fn qpack_int_and_multibyte_h3_status_decode() {
+        // RFC 7541 / RFC 9204 example: 1337 encoded with 5-bit prefix => [0x1F, 0x9A, 0x0A].
+        let mut idx = 0;
+        assert_eq!(decode_qpack_int(&[0x1F, 0x9A, 0x0A], &mut idx, 5), Some(1337));
+        assert_eq!(idx, 3);
+
+        // Truncated continuation byte must fail safely instead of panicking or looping.
+        let mut trunc = 0;
+        assert_eq!(decode_qpack_int(&[0x1F, 0x9A], &mut trunc, 5), None);
+
+        // Literal :status with static name index 24 (0x50 | 0x0F, 0x09 => 15 + 9 = 24), value "403".
+        let block = [0x00, 0x00, 0x5F, 0x09, 0x03, b'4', b'0', b'3'];
+        assert_eq!(decode_h3_status(&block), Some(403));
     }
 }

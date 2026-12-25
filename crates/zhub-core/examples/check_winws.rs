@@ -153,9 +153,11 @@ fn main() {
     }
     for ports in ["disabled", "tcp", "udp", "all"] {
         for mode in ["none", "loaded", "any"] {
-            let mut settings = GameSettings::default();
-            settings.ipset_mode = mode.to_owned();
-            settings.game_filter_mode = ports.to_owned();
+            let settings = GameSettings {
+                ipset_mode: mode.to_owned(),
+                game_filter_mode: ports.to_owned(),
+                ..Default::default()
+            };
             game_fixes::apply_game_settings_to_disk(&paths, &settings, &[], &[]).unwrap();
             let mut total = 0;
             let mut native = 0;

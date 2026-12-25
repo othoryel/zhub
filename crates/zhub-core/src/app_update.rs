@@ -177,12 +177,43 @@ pub async fn download(tag: &str) -> Result<Package, String> {
     })
 }
 
+#[cfg(windows)]
+fn cleanup_stale_windows_installers() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(3600));
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !(name_str.starts_with("ZHub-update-") && name_str.ends_with(".exe")) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if let (Some(limit), Ok(modified)) = (cutoff, meta.modified()) {
+            if modified < limit {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 impl Package {
     pub fn install(&self) -> Result<(), String> {
         require_native(local_install_method())?;
         check(&self.bytes, &self.digest)?;
+        #[cfg(windows)]
+        cleanup_stale_windows_installers();
         let mut file = tempfile::Builder::new()
-            .prefix("ZHub-")
+            .prefix("ZHub-update-")
             .suffix(if cfg!(windows) { ".exe" } else { ".tar.gz" })
             .tempfile()
             .map_err(|e| e.to_string())?;

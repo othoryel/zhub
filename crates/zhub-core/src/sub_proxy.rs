@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -8,9 +8,10 @@ use base64::Engine as _;
 use rand::RngCore;
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex as AsyncMutex, RwLock, watch};
+use tokio::sync::{Mutex as AsyncMutex, RwLock, Semaphore, watch};
 use url::Url;
 use uuid::Uuid;
 
@@ -25,6 +26,9 @@ const MAX_REDIRECTS: usize = 5;
 const UPSTREAM_TIMEOUT_SECS: u64 = 15;
 const RESPONSE_CACHE_TTL_SECS: u64 = 15;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
+const MAX_CACHE_ENTRIES: usize = 64;
+const MAX_CONCURRENT_CONNS: usize = 64;
 const FORWARDED_HEADERS: &[&str] = &[
     "content-type",
     "subscription-userinfo",
@@ -796,6 +800,7 @@ async fn run_accept_loop(
     cache: ResponseCache,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     loop {
         tokio::select! {
             changed = shutdown_rx.changed() => {
@@ -805,11 +810,16 @@ async fn run_accept_loop(
             }
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((stream, _peer)) => {
+                    Ok((stream, peer)) => {
+                        let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let cfg = Arc::clone(&config);
                         let cache_arc = Arc::clone(&cache);
                         tokio::spawn(async move {
-                            let _ = handle_connection(stream, cfg, cache_arc).await;
+                            let _permit = permit;
+                            let _ = handle_connection(stream, peer, cfg, cache_arc).await;
                         });
                     }
                     Err(e) => {
@@ -837,17 +847,111 @@ fn html_escape(input: &str) -> String {
     out
 }
 
+fn validate_request_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 {
+        return None;
+    }
+    let parsed = Url::parse(&format!("http://{trimmed}/")).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    Some(match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
+}
+
+async fn read_bounded_http_line(
+    reader: &mut BufReader<tokio::net::tcp::ReadHalf<'_>>,
+    max_bytes: usize,
+    timeout: Duration,
+) -> std::io::Result<Option<String>> {
+    let mut buf: Vec<u8> = Vec::new();
+    let fut = async {
+        loop {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                break;
+            }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                let take = pos + 1;
+                if buf.len() + take > max_bytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "HTTP line exceeds limit",
+                    ));
+                }
+                buf.extend_from_slice(&available[..take]);
+                reader.consume(take);
+                break;
+            }
+            let take = available.len();
+            if buf.len() + take > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "HTTP line exceeds limit",
+                ));
+            }
+            buf.extend_from_slice(available);
+            reader.consume(take);
+        }
+        if buf.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+        }
+    };
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "HTTP line read timed out",
+        )),
+    }
+}
+
 fn build_browser_sub_helper_html(name: &str, sub_url: &str) -> String {
     let safe_name = html_escape(name);
     let safe_url = html_escape(sub_url);
-    let js_url = serde_json::to_string(sub_url).unwrap_or_else(|_| "\"\"".to_string());
+    let js_url = serde_json::to_string(sub_url)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026");
     format!(
         "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{safe_name} — ZHub</title><style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0e0f12;color:#f4f4f5;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}}main{{width:100%;max-width:420px;background:#17181d;border:1px solid #2b2d36;border-radius:16px;padding:22px;box-sizing:border-box}}h1{{font-size:18px;margin:0 0 6px}}p{{font-size:13.5px;color:#a8aab8;margin:0 0 16px;line-height:1.5}}.btns{{display:flex;flex-direction:column;gap:10px;margin-bottom:14px}}a,button{{display:block;width:100%;text-align:center;text-decoration:none;font-size:14px;font-weight:600;padding:11px 14px;border-radius:10px;box-sizing:border-box;cursor:pointer;border:1px solid #2e313d;background:#22242c;color:#f4f4f5}}a.primary{{background:#38bdf8;border-color:#38bdf8;color:#08121a}}code{{display:block;font-size:11.5px;word-break:break-all;background:#101116;border:1px solid #262832;border-radius:8px;padding:10px;color:#cbd5e1;margin-bottom:12px}}.hint{{font-size:12px;color:#8b8e9e;margin-top:10px}}</style></head><body><main><h1>{safe_name}</h1><p>Выберите VPN-клиент, чтобы добавить подписку с автообновлением по домашнему Wi-Fi:</p><div class=\"btns\"><a class=\"primary\" href=\"happ://add/{safe_url}\">Открыть в Happ</a><a href=\"v2raytun://import/{safe_url}\">Открыть в V2RayTun</a><a href=\"hiddify://import/{safe_url}\">Открыть в Hiddify</a><button type=\"button\" id=\"copyBtn\">Скопировать ссылку</button></div><code>{safe_url}</code><p class=\"hint\">После добавления VPN работает везде (включая мобильный интернет). Список серверов обновляется автоматически, когда телефон снова в домашнем Wi-Fi при включённом ПК.</p></main><script>const u={js_url};document.getElementById('copyBtn').addEventListener('click',async function(){{try{{await navigator.clipboard.writeText(u);this.textContent='Скопировано!';}}catch(_){{const ta=document.createElement('textarea');ta.value=u;document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();this.textContent='Скопировано!';}}}});</script></body></html>"
     )
 }
 
+fn is_allowed_lan_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_allowed_lan_peer(IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            v6.is_loopback()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn ct_str_eq(a: &str, b: &str) -> bool {
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
+    peer: SocketAddr,
     config: Arc<RwLock<SubProxyConfig>>,
     cache: ResponseCache,
 ) -> std::io::Result<()> {
@@ -856,32 +960,26 @@ async fn handle_connection(
         .map(|a| a.port())
         .unwrap_or(DEFAULT_SUB_PROXY_PORT);
     let (read_half, mut write_half) = stream.split();
+    if !is_allowed_lan_peer(peer.ip()) {
+        return write_plain_response(&mut write_half, 403, "Forbidden", "Forbidden").await;
+    }
     let mut reader = BufReader::new(read_half);
 
-    let mut request_line = String::new();
-    let read_res = tokio::time::timeout(
-        Duration::from_secs(5),
-        reader.read_line(&mut request_line),
-    )
-    .await;
-    match read_res {
-        Ok(Ok(n)) if n > 0 => {}
+    let request_line = match read_bounded_http_line(&mut reader, MAX_HTTP_LINE_BYTES, Duration::from_secs(5)).await {
+        Ok(Some(line)) => line,
         _ => return Ok(()),
-    }
+    };
 
     // Parse key incoming headers (bounded) for browser helper detection.
     let mut req_ua = String::new();
     let mut req_hwid = String::new();
     let mut req_accept = String::new();
     let mut req_host = String::new();
-    let mut header_line = String::new();
     for _ in 0..64 {
-        header_line.clear();
-        match tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut header_line)).await
-        {
-            Ok(Ok(0)) | Err(_) => break,
-            Ok(Ok(_)) if header_line == "\r\n" || header_line == "\n" => break,
-            Ok(Ok(_)) => {
+        match read_bounded_http_line(&mut reader, MAX_HTTP_LINE_BYTES, Duration::from_secs(2)).await {
+            Ok(None) => break,
+            Ok(Some(header_line)) if header_line == "\r\n" || header_line == "\n" => break,
+            Ok(Some(header_line)) => {
                 if let Some((k, v)) = header_line.split_once(':') {
                     let key = k.trim().to_ascii_lowercase();
                     let val = sanitize_header_val(v);
@@ -896,7 +994,7 @@ async fn handle_connection(
                     }
                 }
             }
-            Ok(Err(_)) => return Ok(()),
+            Err(_) => return Ok(()),
         }
     }
 
@@ -915,7 +1013,7 @@ async fn handle_connection(
 
     let entry = {
         let cfg = config.read().await;
-        cfg.entries.iter().find(|e| e.id == token).cloned()
+        cfg.entries.iter().find(|e| ct_str_eq(&e.id, token)).cloned()
     };
 
     let Some(entry) = entry else {
@@ -929,11 +1027,8 @@ async fn handle_connection(
         && accept_html
         && is_likely_browser_without_hwid(&req_hwid, &req_ua)
     {
-        let host = if req_host.is_empty() {
-            format!("127.0.0.1:{local_port}")
-        } else {
-            req_host
-        };
+        let host = validate_request_host(&req_host)
+            .unwrap_or_else(|| format!("127.0.0.1:{local_port}"));
         let sub_url = format!("http://{host}/sub/{token}");
         let html = build_browser_sub_helper_html(&entry.name, &sub_url);
         let resp = format!(
@@ -961,6 +1056,17 @@ async fn handle_connection(
             Ok((status_code, reason, headers, body)) => {
                 if (200..300).contains(&status_code) {
                     let mut guard = cache.write().await;
+                    let ttl = Duration::from_secs(RESPONSE_CACHE_TTL_SECS);
+                    guard.retain(|_, v| v.fetched_at.elapsed() < ttl);
+                    if guard.len() >= MAX_CACHE_ENTRIES && !guard.contains_key(token) {
+                        if let Some(oldest_key) = guard
+                            .iter()
+                            .min_by_key(|(_, v)| v.fetched_at)
+                            .map(|(k, _)| k.clone())
+                        {
+                            guard.remove(&oldest_key);
+                        }
+                    }
                     guard.insert(
                         token.to_string(),
                         CachedUpstreamResponse {
@@ -1130,7 +1236,7 @@ fn is_likely_browser_without_hwid(hwid: &str, user_agent: &str) -> bool {
             || ua_lower.contains("edg/"))
 }
 
-fn save_config_sync(path: &PathBuf, cfg: &SubProxyConfig) -> ZhubResult<()> {
+fn save_config_sync(path: &Path, cfg: &SubProxyConfig) -> ZhubResult<()> {
     let json = serde_json::to_string_pretty(cfg)?;
     crate::platform::atomic_write_bytes(path, json.as_bytes(), true)?;
     Ok(())
@@ -1148,6 +1254,7 @@ async fn run_capture_loop(
     let deadline = tokio::time::sleep(Duration::from_secs(CAPTURE_SESSION_TTL_SECS));
     tokio::pin!(deadline);
 
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     loop {
         tokio::select! {
             _ = &mut deadline => {
@@ -1165,12 +1272,17 @@ async fn run_capture_loop(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer)) => {
+                        let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let tok = token.clone();
                         let cfg = Arc::clone(&config);
                         let cfg_path = config_path.clone();
                         let rt = Arc::clone(&runtime);
                         let tx = shutdown_tx.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let _ = handle_capture_connection(stream, peer, &tok, cfg, cfg_path, rt, tx).await;
                         });
                     }
@@ -1194,27 +1306,27 @@ async fn handle_capture_connection(
     shutdown_tx: watch::Sender<bool>,
 ) -> std::io::Result<()> {
     let (read_half, mut write_half) = stream.split();
+    if !is_allowed_lan_peer(peer.ip()) {
+        return write_plain_response(&mut write_half, 403, "Forbidden", "Forbidden").await;
+    }
     let mut reader = BufReader::new(read_half);
 
-    let mut request_line = String::new();
-    match tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut request_line)).await {
-        Ok(Ok(n)) if n > 0 => {}
+    let request_line = match read_bounded_http_line(&mut reader, MAX_HTTP_LINE_BYTES, Duration::from_secs(5)).await {
+        Ok(Some(line)) => line,
         _ => return Ok(()),
-    }
+    };
 
     let mut headers: Vec<(String, String)> = Vec::new();
-    let mut header_line = String::new();
     for _ in 0..64 {
-        header_line.clear();
-        match tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut header_line)).await {
-            Ok(Ok(0)) | Err(_) => break,
-            Ok(Ok(_)) if header_line == "\r\n" || header_line == "\n" => break,
-            Ok(Ok(_)) => {
+        match read_bounded_http_line(&mut reader, MAX_HTTP_LINE_BYTES, Duration::from_secs(2)).await {
+            Ok(None) => break,
+            Ok(Some(header_line)) if header_line == "\r\n" || header_line == "\n" => break,
+            Ok(Some(header_line)) => {
                 if let Some((k, v)) = header_line.split_once(':') {
                     headers.push((k.trim().to_ascii_lowercase(), sanitize_header_val(v)));
                 }
             }
-            Ok(Err(_)) => return Ok(()),
+            Err(_) => return Ok(()),
         }
     }
 
@@ -1227,7 +1339,7 @@ async fn handle_capture_connection(
 
     let path = raw_path.split('?').next().unwrap_or("").trim_end_matches('/');
     let expected_path = format!("/capture/{expected_token}");
-    if path != expected_path {
+    if !ct_str_eq(path, &expected_path) {
         return write_plain_response(&mut write_half, 404, "Not Found", "Not Found").await;
     }
 
@@ -1306,12 +1418,14 @@ async fn handle_capture_connection(
     };
     id.label = build_identity_label(&id);
 
-    {
+    let cfg_snapshot = {
         let mut cfg = config.write().await;
         cfg.spoof_identity = Some(id.clone());
         cfg.spoof_enabled = true;
-        let _ = save_config_sync(&config_path, &cfg);
-    }
+        cfg.clone()
+    };
+    let save_path = config_path.clone();
+    let _ = tokio::task::spawn_blocking(move || save_config_sync(&save_path, &cfg_snapshot)).await;
     {
         let mut rt = runtime.write().await;
         rt.captured = Some(id);
@@ -1406,6 +1520,64 @@ async fn validate_upstream_resolved_ips(url: &Url) -> Result<(), String> {
     Ok(())
 }
 
+struct SafeUpstreamResolver;
+
+impl reqwest::dns::Resolve for SafeUpstreamResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
+                .collect();
+            if addrs.is_empty() {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "upstream host resolved to no addresses",
+                ));
+                return Err(err);
+            }
+            for addr in &addrs {
+                if is_disallowed_upstream_ip(addr.ip()) {
+                    let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "upstream or redirect host resolved to a private or loopback IP",
+                    ));
+                    return Err(err);
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn shared_upstream_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::init_crypto_provider();
+            let redirect_policy = Policy::custom(|attempt| {
+                if attempt.previous().len() >= MAX_REDIRECTS {
+                    return attempt.error("too many redirects");
+                }
+                if let Err(msg) = validate_upstream_url_host(attempt.url()) {
+                    return attempt.error(msg);
+                }
+                attempt.follow()
+            });
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(UPSTREAM_TIMEOUT_SECS))
+                .redirect(redirect_policy)
+                .dns_resolver(Arc::new(SafeUpstreamResolver))
+                .build()
+                .map_err(|e| format!("HTTP client error: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 async fn fetch_upstream(
     entry: &SubProxyEntry,
 ) -> Result<(u16, String, Vec<(String, String)>, Vec<u8>), String> {
@@ -1413,31 +1585,7 @@ async fn fetch_upstream(
     let parsed = Url::parse(&entry.source_url).map_err(|e| format!("invalid upstream URL: {e}"))?;
     validate_upstream_resolved_ips(&parsed).await?;
 
-    let redirect_policy = Policy::custom(|attempt| {
-        if attempt.previous().len() >= MAX_REDIRECTS {
-            return attempt.error("too many redirects");
-        }
-        if let Err(msg) = validate_upstream_url_host(attempt.url()) {
-            return attempt.error(msg);
-        }
-        if let Some(host) = attempt.url().host_str() {
-            let port = attempt.url().port_or_known_default().unwrap_or(443);
-            if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) {
-                for addr in addrs {
-                    if is_disallowed_upstream_ip(addr.ip()) {
-                        return attempt.error("redirect to private or loopback IP rejected");
-                    }
-                }
-            }
-        }
-        attempt.follow()
-    });
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(UPSTREAM_TIMEOUT_SECS))
-        .redirect(redirect_policy)
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = shared_upstream_client()?;
 
     let mut req = client
         .get(parsed)
@@ -1465,7 +1613,7 @@ async fn fetch_upstream(
         req = req.header(k.as_str(), v.as_str());
     }
 
-    let resp = req
+    let mut resp = req
         .send()
         .await
         .map_err(|e| format!("upstream fetch failed: {e}"))?;
@@ -1495,15 +1643,19 @@ async fn fetch_upstream(
     if resp.content_length().is_some_and(|n| n > MAX_BODY_BYTES as u64) {
         return Err("upstream subscription exceeds 4 MiB limit".to_string());
     }
-    let bytes = resp
-        .bytes()
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("failed to read upstream body: {e}"))?;
-    if bytes.len() > MAX_BODY_BYTES {
-        return Err("upstream subscription exceeds 4 MiB limit".to_string());
+        .map_err(|e| format!("failed to read upstream body: {e}"))?
+    {
+        if body.len() + chunk.len() > MAX_BODY_BYTES {
+            return Err("upstream subscription exceeds 4 MiB limit".to_string());
+        }
+        body.extend_from_slice(&chunk);
     }
 
-    Ok((status_code, reason, forwarded, bytes.to_vec()))
+    Ok((status_code, reason, forwarded, body))
 }
 
 async fn write_plain_response(
@@ -1782,5 +1934,65 @@ mod tests {
         assert!(!mgr.cache.read().await.contains_key(&id));
 
         let _ = mgr.delete_proxy(id).await.unwrap();
+    }
+
+    #[test]
+    fn validate_request_host_accepts_valid_and_rejects_injection() {
+        assert_eq!(validate_request_host("192.168.1.50:18080").as_deref(), Some("192.168.1.50:18080"));
+        assert_eq!(validate_request_host("example.com").as_deref(), Some("example.com"));
+        assert_eq!(validate_request_host("[::1]:8080").as_deref(), Some("[::1]:8080"));
+
+        for bad in [
+            "",
+            "   ",
+            "user@evil.com",
+            "user:pass@evil.com",
+            "evil.com/sub",
+            "evil.com?x=1",
+            "evil.com#frag",
+            "evil.com\r\nX-Injected: 1",
+            &"a".repeat(260),
+        ] {
+            assert_eq!(validate_request_host(bad), None, "expected rejected host: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn browser_helper_html_escapes_script_breakout() {
+        let payload = "http://127.0.0.1:18080/sub/id</script><img src=x onerror=alert(1)>&a=1";
+        let html = build_browser_sub_helper_html("Test <Name>", payload);
+        assert!(html.contains("Test &lt;Name&gt;"));
+        assert!(html.contains("\\u003c/script\\u003e"));
+        assert!(html.contains("\\u0026a=1"));
+        // Only the real closing </script> tag at the end of the page should exist.
+        assert_eq!(html.matches("</script>").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_http_line_enforces_max_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"GET /ok HTTP/1.1\r\n").await.unwrap();
+            let oversized = format!("X-Big: {}\r\n", "A".repeat(256));
+            s.write_all(oversized.as_bytes()).await.unwrap();
+        });
+
+        let (mut server, _) = listener.accept().await.unwrap();
+        let (read_half, _) = server.split();
+        let mut reader = BufReader::new(read_half);
+
+        let first = read_bounded_http_line(&mut reader, 64, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(first.as_deref(), Some("GET /ok HTTP/1.1\r\n"));
+
+        let err = read_bounded_http_line(&mut reader, 64, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = client.await;
     }
 }

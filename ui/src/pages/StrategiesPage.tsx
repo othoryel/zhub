@@ -490,8 +490,12 @@ export function StrategiesPage({ embedded = false, onOpenConfig }: StrategiesPag
       <div className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           {embedded ? (
-            <div className="flex flex-wrap items-center gap-2">
-              {state.mode === 'vpn' ? null : !state.scan.running ? (
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              {state.mode === 'vpn' ? (
+                <p className="text-[12.5px] text-[var(--text-tertiary)] leading-snug">
+                  {t(lang, 'combined.strategyHint')}
+                </p>
+              ) : !state.scan.running ? (
                 <>
                   <Button
                     variant="primary"
@@ -618,11 +622,7 @@ export function StrategiesPage({ embedded = false, onOpenConfig }: StrategiesPag
             ) : null}
           </div>
         </div>
-        {embedded && state.mode === 'vpn' ? (
-          <p className="text-[12.5px] text-[var(--text-tertiary)] leading-snug">
-            {t(lang, 'combined.strategyHint')}
-          </p>
-        ) : !embedded ? (
+        {!embedded ? (
           <p className="text-[12.5px] text-[var(--text-tertiary)] leading-snug">
             {t(lang, state.mode === 'combined' ? 'combined.scanHint' : state.mode === 'vpn' ? 'combined.strategyHint' : 'strategies.beginnerHint')}
           </p>

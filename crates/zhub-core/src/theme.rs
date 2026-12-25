@@ -802,7 +802,7 @@ fn parse_json_theme(
 fn parse_pywal_colors_txt(text: &str) -> (Option<String>, Option<&'static str>) {
     let lines: Vec<String> = text
         .lines()
-        .filter_map(|line| normalize_hex(line))
+        .filter_map(normalize_hex)
         .collect();
     let accent = [4usize, 12, 6, 1]
         .into_iter()

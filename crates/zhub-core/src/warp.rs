@@ -485,7 +485,7 @@ pub(crate) fn compute_tls_record_split_plan(
     if buf_len < 22 || first != 0x16 || second != 0x03 {
         return None;
     }
-    if rec_len < 16 || rec_len > 65535 || buf_len - 5 < rec_len || buf_len > usize::MAX - 5 {
+    if !(16..=65535).contains(&rec_len) || buf_len - 5 < rec_len || buf_len > usize::MAX - 5 {
         return None;
     }
     let upper = rec_len - 4;
@@ -714,7 +714,9 @@ fn cf_api_tls_connector() -> &'static TlsConnector {
         crate::init_crypto_provider();
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = ClientConfig::builder()
+        let tls_cfg = ClientConfig::builder_with_provider(crate::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("rustls default protocol versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
         TlsConnector::from(Arc::new(tls_cfg))
@@ -1070,7 +1072,7 @@ fn select_warp_server_endpoint(
             Ok((host, port, Some(label)))
         }
         Some("default") | Some("def") | None | Some("") => {
-            let (h, p) = parse_pair("162.159.195.1:500");
+            let (h, p) = parse_pair("162.159.192.1:2408");
             Ok((h, p, None))
         }
         Some("default2") => {

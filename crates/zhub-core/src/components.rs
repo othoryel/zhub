@@ -16,11 +16,12 @@ const OVPN: &str = "https://api.github.com/repos/OpenVPN/openvpn/releases/latest
 const TG_PROXY: &str = "https://api.github.com/repos/Flowseal/tg-ws-proxy/releases/latest";
 
 fn version(s: &str) -> Option<String> {
-    regex::Regex::new(r"\b[vV]?(\d+\.\d+(?:\.\d+){0,2}(?:-lx\.\d+)?)\b")
-        .ok()?
-        .captures(s)?
-        .get(1)
-        .map(|v| v.as_str().into())
+    static VERSION_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = VERSION_RE.get_or_init(|| {
+        regex::Regex::new(r"\b[vV]?(\d+\.\d+(?:\.\d+){0,2}(?:-lx\.\d+)?)\b")
+            .expect("valid version regex")
+    });
+    re.captures(s)?.get(1).map(|v| v.as_str().into())
 }
 
 async fn installed_version(id: &str, path: Option<PathBuf>) -> Option<String> {
@@ -233,10 +234,11 @@ pub async fn install(id: &str) -> Result<(), String> {
             result
         }
         "openvpn" => {
-            let exe = std::env::var_os("LOCALAPPDATA")
+            let local_winget = std::env::var_os("LOCALAPPDATA")
                 .map(PathBuf::from)
-                .ok_or("Missing LOCALAPPDATA")?
-                .join(r"Microsoft\WindowsApps\winget.exe");
+                .map(|p| p.join(r"Microsoft\WindowsApps\winget.exe"))
+                .filter(|p| p.is_file());
+            let exe = local_winget.unwrap_or_else(|| PathBuf::from("winget.exe"));
             Command::new(exe)
                 .args(openvpn_options(fresh))
                 .creation_flags(0x08000000)

@@ -688,19 +688,16 @@ pub struct BootReport {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum SiteFailure {
     Healthy,
     Degraded,
     Broken,
     NetworkDown,
+    #[default]
     Inconclusive,
 }
 
-impl Default for SiteFailure {
-    fn default() -> Self {
-        Self::Inconclusive
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1568,7 +1565,7 @@ pub struct StrategySyncOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", content = "payload", rename_all = "snake_case")]
 pub enum AppEvent {
-    StateChanged(AppState),
+    StateChanged(Box<AppState>),
     ScanProgress(ScanProgress),
     DownloadProgress(DownloadProgress),
 }

@@ -53,13 +53,17 @@ export function VpnServerMenu({ profiles, selected, choose }: {
     const active = rows.some(p => p.id === selected);
     return (
       <section key={key} className="border-b last:border-0 border-[var(--border-subtle)]">
-        <div className="sticky top-0 z-10 flex items-center gap-1 py-1 bg-[var(--bg-elevated)]">
+        <div
+          className={`sticky top-0 z-10 flex items-center gap-1.5 px-2 py-1.5 bg-[color-mix(in_srgb,var(--bg-elevated)_94%,transparent)] backdrop-blur-md ${
+            open ? 'border-b border-[var(--border-subtle)]' : ''
+          }`}
+        >
           <button type="button" aria-expanded={open}
             onClick={e => {
               setExpanded(open ? null : key);
               const section = e.currentTarget.closest('section'); requestAnimationFrame(() => section?.scrollIntoView({ block: 'start' }));
             }}
-            className="min-w-0 flex-1 flex items-center justify-between gap-2 p-2 text-[13px] font-semibold rounded-md hover:bg-[var(--bg-hover)]">
+            className="min-w-0 flex-1 flex items-center justify-between gap-2 px-2 py-1.5 text-[13px] font-semibold rounded-md hover:bg-[var(--bg-hover)]">
             <span className="min-w-0 flex items-center gap-1.5">
               <span className="truncate">{title}</span>
               <span className="text-[11px] text-[var(--text-tertiary)]">{rows.length}</span>
@@ -71,7 +75,7 @@ export function VpnServerMenu({ profiles, selected, choose }: {
             />
           </button>
           <button type="button" aria-label={ping + ' · ' + title} disabled={!!job}
-            className="btn-secondary shrink-0 text-xs" onClick={e => {
+            className="btn-secondary !min-h-[30px] !px-2.5 shrink-0 text-xs" onClick={e => {
               setExpanded(key);
               const section = e.currentTarget.closest('section'); requestAnimationFrame(() => section?.scrollIntoView({ block: 'start' }));
               void measure(key, rows);
@@ -80,24 +84,28 @@ export function VpnServerMenu({ profiles, selected, choose }: {
             {running ? job.done + '/' + job.total : ping}
           </button>
         </div>
-        {open && rows.map(p => (
-          <button key={p.id} type="button" aria-pressed={p.id === selected}
-            onClick={() => choose(p.id)}
-            className="w-full flex items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-[var(--bg-hover)] aria-pressed:bg-[var(--accent-soft)]">
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-[13px] font-medium">{p.name}</span>
-              <span className="block truncate text-[12px] text-[var(--text-tertiary)]">{p.kind}{p.native_only === true ? (ru ? ' · только нативный VPN' : ' · Native VPN only') : ''}{p.server && <> · {p.server}<IpFlag ip={p.server}/></>}</span>
-            </span>
-            {p.ping && (
-              <Tooltip content={p.ping.error || ''}>
-                <span className={'text-xs tabular-nums shrink-0 ' + (p.ping.ok ? 'text-[var(--status-ok)]' : 'text-[var(--status-err)]')}>
-                  {p.ping.ok && p.ping.ms != null ? (p.ping.method ?? 'ICMP') + ' ' + p.ping.ms + unit : ru ? 'Нет ответа' : 'No reply'}
+        {open && (
+          <div className="p-1.5 space-y-0.5">
+            {rows.map(p => (
+              <button key={p.id} type="button" aria-pressed={p.id === selected}
+                onClick={() => choose(p.id)}
+                className="w-full flex items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-[var(--bg-hover)] aria-pressed:bg-[var(--accent-soft)]">
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[13px] font-medium">{p.name}</span>
+                  <span className="block truncate text-[12px] text-[var(--text-tertiary)]">{p.kind}{p.native_only === true ? (ru ? ' · только нативный VPN' : ' · Native VPN only') : ''}{p.server && <> · {p.server}<IpFlag ip={p.server}/></>}</span>
                 </span>
-              </Tooltip>
-            )}
-            {p.id === selected && <Check size={14} className="text-[var(--accent)] shrink-0" />}
-          </button>
-        ))}
+                {p.ping && (
+                  <Tooltip content={p.ping.error || ''}>
+                    <span className={'text-xs tabular-nums shrink-0 ' + (p.ping.ok ? 'text-[var(--status-ok)]' : 'text-[var(--status-err)]')}>
+                      {p.ping.ok && p.ping.ms != null ? (p.ping.method ?? 'ICMP') + ' ' + p.ping.ms + unit : ru ? 'Нет ответа' : 'No reply'}
+                    </span>
+                  </Tooltip>
+                )}
+                {p.id === selected && <Check size={14} className="text-[var(--accent)] shrink-0" />}
+              </button>
+            ))}
+          </div>
+        )}
       </section>
     );
   })}</>;

@@ -221,11 +221,9 @@ pub fn score_results(
         }
     }
 
-    let avg_ms = if ms_count > 0 {
-        (ms_sum / ms_count).min(u32::MAX as u64) as u32
-    } else {
-        0
-    };
+    let avg_ms = ms_sum
+        .checked_div(ms_count)
+        .map_or(0, |v| v.min(u32::MAX as u64) as u32);
 
     if healthy_services == 0 && degraded_services == 0 {
         return StrategyRating {
@@ -243,11 +241,9 @@ pub fn score_results(
     // 3. Tertiary (max 6_499 < 6_500): Lower avg_ms breaks ties (1ms resolution up to 6_499ms)
     let healthy_scaled = ((healthy_services as u64 * 500) / total as u64) as u32;
     let pass_component = healthy_scaled * 7_000_000;
-    let weighted_component = if weighted_max > 0 {
-        ((weighted_points * 1_000) / weighted_max) as u32 * 6_500
-    } else {
-        0
-    };
+    let weighted_component = (weighted_points * 1_000)
+        .checked_div(weighted_max)
+        .map_or(0, |v| v as u32 * 6_500);
     let latency_component = 6_499u32.saturating_sub(avg_ms.min(6_499));
 
     let score = pass_component + weighted_component + latency_component;
@@ -917,8 +913,8 @@ where
     // wait settle delay after re-apply, then run ONE full uncached verification probe
     // (including full YouTube CDN + Discord UDP STUN)
     if let Some(ref winner) = best_strategy {
-        if last_applied.as_deref() != Some(winner.as_str()) {
-            if applier.apply_strategy(winner).await.is_ok() {
+        if last_applied.as_deref() != Some(winner.as_str())
+            && applier.apply_strategy(winner).await.is_ok() {
                 last_applied = Some(winner.clone());
                 if !cfg!(test) {
                     tokio::select! {
@@ -941,7 +937,6 @@ where
                     }
                 }
             }
-        }
         if last_applied.as_deref() == Some(winner.as_str()) && !cancel.is_cancelled() {
             on_progress(make_progress(
                 true,

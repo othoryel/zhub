@@ -18,7 +18,9 @@ use subtle::ConstantTimeEq;
 
 use crate::{ZhubError, ZhubResult};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(
+    Clone, Debug, Default, Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop,
+)]
 pub(crate) struct MasqueCredentials {
     #[serde(default)]
     pub private_key: String,
@@ -103,11 +105,10 @@ pub(crate) fn seal(cfg: &MasqueCredentials) -> ZhubResult<MasqueCredentials> {
     {
         let plain = zeroize::Zeroizing::new(serde_json::to_vec(cfg)?);
         let protected = dpapi_protect(&plain, true)?;
-        Ok(MasqueCredentials {
-            private_key: format!("dpapi:{}", BASE64.encode(protected)),
-            endpoint_v4: cfg.endpoint_v4.clone(),
-            ..Default::default()
-        })
+        let mut sealed = MasqueCredentials::default();
+        sealed.private_key = format!("dpapi:{}", BASE64.encode(protected));
+        sealed.endpoint_v4 = cfg.endpoint_v4.clone();
+        Ok(sealed)
     }
     #[cfg(not(windows))]
     {
@@ -198,7 +199,7 @@ fn generate_client_cert(
     let key_pair = rcgen::KeyPair::from_pem(&pkcs8_pem)
         .map_err(|e| ZhubError::Crypto(format!("rcgen keypair failed: {e}")))?;
     let mut params = rcgen::CertificateParams::default();
-    params.serial_number = Some(0u64.into());
+    params.serial_number = Some(1u64.into());
     let cert = params
         .self_signed(&key_pair)
         .map_err(|e| ZhubError::Crypto(format!("self-signed cert failed: {e}")))?;
@@ -246,7 +247,7 @@ impl ServerCertVerifier for PinnedSpkiVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &crate::crypto_provider().signature_verification_algorithms,
         )
     }
 
@@ -260,12 +261,12 @@ impl ServerCertVerifier for PinnedSpkiVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &crate::crypto_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crate::crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -280,7 +281,9 @@ pub(crate) fn build_tls_config(
     let expected_spki = parse_spki_der(&creds.endpoint_pub_key)?;
     let expected_key = verify_spki_is_p256(&expected_spki)?;
     let (cert_der, key_der) = generate_client_cert(&secret)?;
-    let mut cfg = ClientConfig::builder()
+    let mut cfg = ClientConfig::builder_with_provider(crate::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ZhubError::Crypto(format!("TLS protocol versions failed: {e}")))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedSpkiVerifier {
             expected_spki,
@@ -300,18 +303,32 @@ mod tests {
     #[test]
     fn p256_keypair_cert_and_tls_config_build_cleanly() {
         let (priv_b64, spki) = generate_p256_keypair().unwrap();
-        let creds = MasqueCredentials {
-            private_key: priv_b64,
-            endpoint_v4: "162.159.198.2".into(),
-            endpoint_pub_key: BASE64.encode(&spki),
-            ipv4: "172.16.0.2".into(),
-            ..Default::default()
-        };
+        let mut creds = MasqueCredentials::default();
+        creds.private_key = priv_b64;
+        creds.endpoint_v4 = "162.159.198.2".into();
+        creds.endpoint_pub_key = BASE64.encode(&spki);
+        creds.ipv4 = "172.16.0.2".into();
         let tls = build_tls_config(&creds, b"h3").unwrap();
         assert_eq!(tls.alpn_protocols, vec![b"h3".to_vec()]);
         let sealed = seal(&creds).unwrap();
         let unsealed = unseal(&sealed).unwrap();
         assert_eq!(unsealed.endpoint_v4, creds.endpoint_v4);
         assert_eq!(unsealed.ipv4, creds.ipv4);
+    }
+
+    #[test]
+    fn masque_credentials_zeroize_clears_secrets() {
+        use zeroize::Zeroize;
+        let mut creds = MasqueCredentials::default();
+        creds.private_key = "secret-private-key".into();
+        creds.access_token = "secret-access-token".into();
+        creds.license = "secret-license".into();
+        creds.id = "secret-id".into();
+
+        creds.zeroize();
+        assert!(creds.private_key.is_empty());
+        assert!(creds.access_token.is_empty());
+        assert!(creds.license.is_empty());
+        assert!(creds.id.is_empty());
     }
 }

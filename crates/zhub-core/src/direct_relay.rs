@@ -9,14 +9,17 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
+    sync::Semaphore,
 };
 use windows_sys::Win32::{NetworkManagement::IpHelper::*, Networking::WinSock::*};
 
 const FIRST: u16 = 36000;
 const LAST: u16 = 39999;
+const MAX_UDP_SESSIONS: usize = 256;
 pub const FILTER: &str = " and (not tcp or (outbound and (tcp.SrcPort < 36000 or tcp.SrcPort > 39999)) or (inbound and (tcp.DstPort < 36000 or tcp.DstPort > 39999))) and (not udp or (outbound and (udp.SrcPort < 36000 or udp.SrcPort > 39999)) or (inbound and (udp.DstPort < 36000 or udp.DstPort > 39999)))";
 
 #[derive(Debug)]
@@ -38,6 +41,7 @@ pub async fn start() -> io::Result<(Arc<Relay>, Value)> {
     }
     let handle = tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
+        let udp_sem = Arc::new(Semaphore::new(MAX_UDP_SESSIONS));
         loop {
             tokio::select! {
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => (),
@@ -47,7 +51,8 @@ pub async fn start() -> io::Result<(Arc<Relay>, Value)> {
                         continue;
                     };
                     let password = secret.clone();
-                    tasks.spawn(async move { let _ = serve(socket,password).await; });
+                    let udp_sem = Arc::clone(&udp_sem);
+                    tasks.spawn(async move { let _ = serve(socket, password, udp_sem).await; });
                 }
                 else => break,
             }
@@ -242,15 +247,18 @@ async fn udp_socket(ip: IpAddr) -> io::Result<UdpSocket> {
     Err(io::ErrorKind::AddrNotAvailable.into())
 }
 
-async fn serve(mut client: TcpStream, password: String) -> io::Result<()> {
+async fn serve(mut client: TcpStream, password: String, udp_sem: Arc<Semaphore>) -> io::Result<()> {
     let (cmd, addr) = tokio::time::timeout(Duration::from_secs(8), async {
         if client.read_u8().await? != 5 || !field(&mut client).await?.contains(&2) {
             return Err(invalid());
         }
         client.write_all(&[5, 2]).await?;
-        if client.read_u8().await? != 1
-            || field(&mut client).await? != b"local"
-            || field(&mut client).await? != password.as_bytes()
+        let ver = client.read_u8().await?;
+        let user = field(&mut client).await?;
+        let pass = field(&mut client).await?;
+        if ver != 1
+            || !bool::from(user.as_slice().ct_eq(b"local"))
+            || !bool::from(pass.as_slice().ct_eq(password.as_bytes()))
         {
             return Err(invalid());
         }
@@ -300,6 +308,10 @@ async fn serve(mut client: TcpStream, password: String) -> io::Result<()> {
             tokio::io::copy_bidirectional(&mut client, &mut remote).await?;
         }
         3 => {
+            let Ok(_permit) = udp_sem.try_acquire_owned() else {
+                let _ = client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            };
             let local = UdpSocket::bind("127.0.0.1:0").await?;
             disable_udp_connreset(&local);
             let [hi, lo] = local.local_addr()?.port().to_be_bytes();
@@ -318,12 +330,10 @@ async fn serve(mut client: TcpStream, password: String) -> io::Result<()> {
 
 async fn udp(local: UdpSocket) -> io::Result<()> {
     let mut buf = vec![0u8; 65535];
-    let mut response_v4 = vec![0u8; 65535];
-    let mut response_v6 = vec![0u8; 65535];
     let mut peers = std::collections::HashSet::new();
     let mut source = None;
-    let mut remote_v4: Option<UdpSocket> = None;
-    let mut remote_v6: Option<UdpSocket> = None;
+    let mut remote_v4: Option<(UdpSocket, Vec<u8>)> = None;
+    let mut remote_v6: Option<(UdpSocket, Vec<u8>)> = None;
     loop {
         tokio::select! {
             _=tokio::time::sleep(Duration::from_secs(120))=>return Ok(()),
@@ -341,16 +351,21 @@ async fn udp(local: UdpSocket) -> io::Result<()> {
                 let slot = if addr.is_ipv4() { &mut remote_v4 } else { &mut remote_v6 };
                 if slot.is_none() {
                     match udp_socket(addr.ip()).await {
-                        Ok(s) => *slot = Some(s),
+                        Ok(s) => *slot = Some((s, vec![0u8; 65535])),
                         Err(_) => continue,
                     }
                 }
                 if peers.len()<256 || peers.contains(&addr) {
                     peers.insert(addr);
-                    let _ = slot.as_ref().unwrap().send_to(&buf[3+len..n],addr).await;
+                    if let Some((s, _)) = slot.as_ref() {
+                        let _ = s.send_to(&buf[3+len..n],addr).await;
+                    }
                 }
             }
-            packet=async {remote_v4.as_ref().unwrap().recv_from(&mut response_v4).await}, if remote_v4.is_some()=>{
+            packet=async {
+                let (s, resp) = remote_v4.as_mut().unwrap();
+                s.recv_from(resp).await
+            }, if remote_v4.is_some()=>{
                 let (n,from)=match packet {
                     Ok(v) => v,
                     Err(_) => continue,
@@ -362,10 +377,16 @@ async fn udp(local: UdpSocket) -> io::Result<()> {
                 } else {
                     continue;
                 }
-                out.extend(from.port().to_be_bytes());out.extend(&response_v4[..n]);
-                let _ = local.send_to(&out,source.unwrap()).await;
+                out.extend(from.port().to_be_bytes());
+                out.extend(&remote_v4.as_ref().unwrap().1[..n]);
+                if let Some(src) = source {
+                    let _ = local.send_to(&out,src).await;
+                }
             }
-            packet=async {remote_v6.as_ref().unwrap().recv_from(&mut response_v6).await}, if remote_v6.is_some()=>{
+            packet=async {
+                let (s, resp) = remote_v6.as_mut().unwrap();
+                s.recv_from(resp).await
+            }, if remote_v6.is_some()=>{
                 let (n,from)=match packet {
                     Ok(v) => v,
                     Err(_) => continue,
@@ -377,8 +398,11 @@ async fn udp(local: UdpSocket) -> io::Result<()> {
                 } else {
                     continue;
                 }
-                out.extend(from.port().to_be_bytes());out.extend(&response_v6[..n]);
-                let _ = local.send_to(&out,source.unwrap()).await;
+                out.extend(from.port().to_be_bytes());
+                out.extend(&remote_v6.as_ref().unwrap().1[..n]);
+                if let Some(src) = source {
+                    let _ = local.send_to(&out,src).await;
+                }
             }
         }
     }

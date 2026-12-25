@@ -32,7 +32,7 @@ try {
     $bin = Join-Path $scratch 'frozen-cargo'
     [void](New-Item $bin -ItemType Directory)
     $source = [IO.Compression.ZipFile]::OpenRead($sourceZip)
-    $inputs = @('zhub.exe','zhub-daemon.exe','tg-ws-proxy.exe')
+    $inputs = @('zhub.exe','tg-ws-proxy.exe')
     try {
         foreach ($name in $inputs) {
             $entry = $source.GetEntry($name)
@@ -61,11 +61,11 @@ try {
     foreach ($run in 'a','b') {
         $dir = Join-Path $scratch $run
         [void](New-Item $dir -ItemType Directory)
-        $zip = Join-Path $dir 'ZHub-1.3.1-Portable-x64.zip'
+        $zip = Join-Path $dir 'ZHub-1.3.2-Portable-x64.zip'
         $hash = (& "$PSScriptRoot/Build-WindowsPortable.ps1" -ReleaseDir $bin -OutputPath $zip -Makensis $Makensis).Hash
         $check = [IO.Compression.ZipFile]::OpenRead($zip)
         try {
-            if ($check.Entries.Count -ne 8) { throw 'Unexpected entry count' }
+            if ($check.Entries.Count -ne 7) { throw 'Unexpected entry count' }
             foreach ($e in $check.Entries) {
                 if ($e.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') -ne '2025-01-01 00:00:00') {
                     throw "Archive member has nondeterministic time: $($e.FullName)"
@@ -74,7 +74,7 @@ try {
         } finally { $check.Dispose() }
         $seen["$run-zip"] = $hash
         if ($WebView2Bootstrapper) {
-            $setup = Join-Path $dir 'ZHub-1.3.1-Setup-x64.exe'
+            $setup = Join-Path $dir 'ZHub-1.3.2-Setup-x64.exe'
             & "$PSScriptRoot/Build-WindowsSetup.ps1" -PortableZip $zip -ExpectedPortableSHA256 $hash -OutputPath $setup -Makensis $Makensis -WebView2Bootstrapper $WebView2Bootstrapper -ExpectedWebView2SHA256 $ExpectedWebView2SHA256 | Out-Null
             $seen["$run-setup"] = (Get-FileHash -LiteralPath $setup).Hash
         } elseif ($run -eq 'a') {
@@ -90,10 +90,10 @@ try {
     $defaultZip = Join-Path $scratch 'default-time.zip'
     & "$PSScriptRoot/Build-WindowsPortable.ps1" -ReleaseDir $bin -OutputPath $defaultZip -Makensis $Makensis | Out-Null
     $defaultArchive = [IO.Compression.ZipFile]::OpenRead($defaultZip)
-    $normalized = [IO.Compression.ZipFile]::OpenRead((Join-Path $scratch 'a/ZHub-1.3.1-Portable-x64.zip'))
+    $normalized = [IO.Compression.ZipFile]::OpenRead((Join-Path $scratch 'a/ZHub-1.3.2-Portable-x64.zip'))
     try {
         $items = @($normalized.Entries | Sort-Object FullName)
-        if ($items.Count -ne 8 -or $defaultArchive.Entries.Count -ne $items.Count) { throw 'Unexpected payload count.' }
+        if ($items.Count -ne 7 -or $defaultArchive.Entries.Count -ne $items.Count) { throw 'Unexpected payload count.' }
         $manifest = foreach ($entry in $items) {
             $other = $defaultArchive.GetEntry($entry.FullName)
             if (!$other -or $other.Length -ne $entry.Length) { throw "Payload mismatch: $($entry.FullName)" }
@@ -112,7 +112,7 @@ try {
             throw "Input bytes or timestamp changed: $f"
         }
     }
-    "PASS normalized vs default payload: 8/8, manifest $manifestHash"
+    "PASS normalized vs default payload: 7/7, manifest $manifestHash"
     "PASS portable A/B: $($seen['a-zip'])"
     if ($WebView2Bootstrapper) { "PASS offline Setup A/B: $($seen['a-setup'])" }
 } finally {

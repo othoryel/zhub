@@ -388,21 +388,56 @@ fn apply_managed_hosts_bytes(current: &[u8], ip: IpAddr, domains: &[&str]) -> Ve
     out
 }
 
+fn map_hosts_io_err(path: &std::path::Path, err: std::io::Error) -> ZhubError {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        ZhubError::Platform(format!(
+            "Administrator/root privileges required to update {}",
+            path.display()
+        ))
+    } else {
+        ZhubError::Io(err)
+    }
+}
+
 fn write_hosts_bytes_checked(next: &[u8], current: &[u8]) -> ZhubResult<bool> {
     if next == current {
         return Ok(false);
     }
     let path = system_hosts_path();
-    fs::write(&path, next).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::PermissionDenied {
-            ZhubError::Platform(format!(
-                "Administrator/root privileges required to update {}",
-                path.display()
-            ))
-        } else {
-            ZhubError::Io(err)
+    if let Some(parent) = path.parent() {
+        let orig_perms = fs::metadata(&path).ok().map(|m| m.permissions());
+        let tmp_name = format!(
+            ".hosts.zhub.{}.{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let tmp_path = parent.join(tmp_name);
+        if fs::write(&tmp_path, next).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = orig_perms
+                    .as_ref()
+                    .map(|p| p.mode() | 0o644)
+                    .unwrap_or(0o644);
+                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode));
+            }
+            #[cfg(not(unix))]
+            if let Some(perms) = orig_perms {
+                let _ = fs::set_permissions(&tmp_path, perms);
+            }
+            match fs::rename(&tmp_path, &path) {
+                Ok(()) => return Ok(true),
+                Err(_) => {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+            }
         }
-    })?;
+    }
+    fs::write(&path, next).map_err(|err| map_hosts_io_err(&path, err))?;
     Ok(true)
 }
 
@@ -477,7 +512,9 @@ fn tls_client_config() -> ClientConfig {
     crate::init_crypto_provider();
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut config = ClientConfig::builder()
+    let mut config = ClientConfig::builder_with_provider(crate::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("rustls default protocol versions")
         .with_root_certificates(root_store)
         .with_no_client_auth();
     // Browsers always offer ALPN; some SNI proxies stall or reset

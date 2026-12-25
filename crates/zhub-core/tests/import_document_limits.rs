@@ -117,12 +117,10 @@ async fn normalized_text_size_is_bounded_before_trimming_at_both_public_entries(
     );
     doc.push(' ');
     let manual = import_profiles_report(&doc, None)
-        .err()
-        .expect("manual size error");
+        .expect_err("manual size error");
     let smart = zhub_core::vpn::import_smart_with_meta(&doc, None)
         .await
-        .err()
-        .expect("smart size error");
+        .expect_err("smart size error");
     for err in [manual, smart] {
         assert!(err.to_string().contains("24 MiB"));
     }

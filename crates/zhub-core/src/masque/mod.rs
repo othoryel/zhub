@@ -179,19 +179,26 @@ fn valid_edge(raw: &str) -> bool {
 }
 
 fn append_diag_log(data_dir: &Path, line: &str) {
+    const MAX_LOG_BYTES: u64 = 512 * 1024;
     static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _ = std::fs::create_dir_all(data_dir);
     let path = data_dir.join("masque.log");
+    let truncate = std::fs::metadata(&path)
+        .map(|m| m.len() >= MAX_LOG_BYTES)
+        .unwrap_or(false);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    if let Ok(mut file) = opts.open(path) {
         let _ = writeln!(file, "[{ts}] {line}");
     }
 }
@@ -397,14 +404,12 @@ pub async fn register(paths: &AppPaths) -> ZhubResult<VpnProfileSecret> {
                 "Cloudflare MASQUE returned a non-P256 peer key (enrollment rejected)".into(),
             )
         })?;
-        let creds = MasqueCredentials {
-            private_key: priv_b64,
-            endpoint_v4: ep_host.to_string(),
-            endpoint_pub_key: peer_pub.to_string(),
-            ipv4: ipv4.to_string(),
-            ipv6: ipv6.to_string(),
-            ..Default::default()
-        };
+        let mut creds = MasqueCredentials::default();
+        creds.private_key = priv_b64;
+        creds.endpoint_v4 = ep_host.to_string();
+        creds.endpoint_pub_key = peer_pub.to_string();
+        creds.ipv4 = ipv4.to_string();
+        creds.ipv6 = ipv6.to_string();
         let sealed = crypto::seal(&creds)?;
         let val = serde_json::to_value(sealed)?;
         if cfg!(windows) {
@@ -438,7 +443,9 @@ fn trace_tls_connector() -> &'static TlsConnector {
         crate::init_crypto_provider();
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = ClientConfig::builder()
+        let tls_cfg = ClientConfig::builder_with_provider(crate::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("rustls default protocol versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
         TlsConnector::from(Arc::new(tls_cfg))

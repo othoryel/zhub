@@ -30,6 +30,8 @@ import {
   Upload,
   XCircle,
 } from 'lucide-react';
+import { AppearanceSection } from '../components/settings/AppearanceSection';
+import { DiscordRpcSection } from '../components/settings/DiscordRpcSection';
 import { Hint } from '../components/Hint';
 import { VpnComponents } from '../components/VpnComponents';
 import { api, openExternalUrl } from '../api';
@@ -43,7 +45,11 @@ import {
   type ResolvedLang,
 } from '../i18n';
 import { useZhubStore } from '../store';
-import type { DiagnosticItem, DiagnosticReport, NetworkReport } from '../types';
+import type {
+  DiagnosticItem,
+  DiagnosticReport,
+  NetworkReport,
+} from '../types';
 
 const PRESET_SWATCHES = [
   { hex: '#2dd4bf', name: 'Teal' },
@@ -419,9 +425,16 @@ export function SettingsPage() {
       {/* Tab: General — Appearance & Language */}
       <div hidden={settingsTab !== 'general'} className="space-y-4">
       <section data-snow-surface="true" className="surface-card overflow-hidden">
-        <div className="px-5 py-3.5 flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
-          <Palette className="w-4 h-4 text-[var(--text-secondary)]" strokeWidth={1.6} />
-          <span>{t(lang, 'settings.appearance')}</span>
+        <div className="px-5 py-3.5 flex items-center gap-2.5 text-[14px] font-medium text-[var(--text-primary)]">
+          <span className="w-7 h-7 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
+            <Palette className="w-4 h-4" strokeWidth={1.7} />
+          </span>
+          <div className="min-w-0">
+            <div className="leading-tight">{t(lang, 'settings.appearance')}</div>
+            <div className="text-[11.5px] font-normal text-[var(--text-tertiary)] mt-0.5">
+              {ru ? 'Язык, тема оформления, акцент и фоновые эффекты' : 'Language, theme, accent color and background effects'}
+            </div>
+          </div>
         </div>
 
         {/* Language & Theme */}
@@ -634,6 +647,10 @@ export function SettingsPage() {
                 { id: 'rain', label: t(lang, 'settings.effectRain') },
                 { id: 'ambient', label: t(lang, 'settings.effectAmbient') },
                 { id: 'telemetry', label: t(lang, 'settings.effectTelemetry') },
+                { id: 'matrix', label: t(lang, 'settings.effectMatrix') },
+                { id: 'sakura', label: t(lang, 'settings.effectSakura') },
+                { id: 'fireflies', label: t(lang, 'settings.effectFireflies') },
+                { id: 'stars', label: t(lang, 'settings.effectStars') },
               ] as const
             ).map((eff) => {
               const active = state.ui_prefs.effect_mode === eff.id;
@@ -674,15 +691,25 @@ export function SettingsPage() {
           />
         </div>
       </section>
+
+      <AppearanceSection lang={lang} />
+      <DiscordRpcSection lang={lang} active={settingsTab === 'general'} />
       </div>
 
       {/* Tab: Engine & Network — System, Autostart, Zapret Engine, Recovery */}
       <div hidden={settingsTab !== 'engine'} className="space-y-4">
       {/* 2. System & Autostart */}
       <section data-snow-surface="true" className="surface-card overflow-hidden">
-        <div className="px-5 py-3.5 flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
-          <Power className="w-4 h-4 text-[var(--text-secondary)]" strokeWidth={1.6} />
-          <span>{t(lang, 'settings.systemSection')}</span>
+        <div className="px-5 py-3.5 flex items-center gap-2.5 text-[14px] font-medium text-[var(--text-primary)]">
+          <span className="w-7 h-7 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
+            <Power className="w-4 h-4" strokeWidth={1.7} />
+          </span>
+          <div className="min-w-0">
+            <div className="leading-tight">{t(lang, 'settings.systemSection')}</div>
+            <div className="text-[11.5px] font-normal text-[var(--text-tertiary)] mt-0.5">
+              {ru ? 'Автозапуск, поведение окна и работа в трее' : 'Autostart, window behavior and tray mode'}
+            </div>
+          </div>
         </div>
 
         {/* Linux-only Daemon / Privileges Row */}
@@ -761,15 +788,12 @@ export function SettingsPage() {
             <div className="text-[12px] text-[var(--text-tertiary)] mt-0.5">
               {t(lang, 'settings.autostartDesc')}
             </div>
-            <div className="text-[11.5px] text-[var(--text-tertiary)] mt-1 leading-[16px]">
-              <span className="font-medium">{t(lang, 'settings.autostartStatus')}:</span>{' '}
-              {state.autostart_report?.detail}
-              {state.autostart_report?.session_entry ? (
-                <span className="block font-mono text-[11px] break-all">
-                  {state.autostart_report.session_entry}
-                </span>
-              ) : null}
-            </div>
+            {state.autostart_report?.detail && (
+              <div className="text-[11.5px] text-[var(--text-tertiary)] mt-1 leading-[16px]">
+                <span className="font-medium">{t(lang, 'settings.autostartStatus')}:</span>{' '}
+                {formatAutostartDetail(state.autostart_report.detail, ru)}
+              </div>
+            )}
           </div>
           <Switch
             checked={state.autostart}
@@ -847,45 +871,33 @@ export function SettingsPage() {
                 : t(lang, 'settings.closeQuitDesc')}
             </div>
           </div>
-          <div
-            role="radiogroup"
-            aria-label={t(lang, 'settings.closeAction')}
-            className="inline-flex p-0.5 rounded-[9px] border border-[var(--border-subtle)] bg-[var(--bg-input)] gap-0.5 shrink-0"
-          >
-            {(
-              [
-                { value: true, label: t(lang, 'settings.closeTray') },
-                { value: false, label: t(lang, 'settings.closeQuit') },
-              ] as const
-            ).map((opt) => {
-              const selected = state.close_to_tray === opt.value;
-              return (
-                <button
-                  key={String(opt.value)}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  onClick={() => void updateSettings({ close_to_tray: opt.value })}
-                  className={`px-3 py-1 rounded-[7px] text-[12.5px] font-medium transition-colors whitespace-nowrap ${
-                    selected
-                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-[var(--specular-top)]'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
+          <Tabs<'tray' | 'quit'>
+            variant="segmented"
+            size="sm"
+            ariaLabel={t(lang, 'settings.closeAction')}
+            value={state.close_to_tray ? 'tray' : 'quit'}
+            onChange={(val) => void updateSettings({ close_to_tray: val === 'tray' })}
+            items={[
+              { id: 'tray', label: t(lang, 'settings.closeTray') },
+              { id: 'quit', label: t(lang, 'settings.closeQuit') },
+            ]}
+          />
         </div>
       </section>
 
       {/* 3. Updates & Zapret Engine — Unified Two-Row Hairline Panel */}
       <section data-snow-surface="true" className="surface-card overflow-hidden">
         <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
-            <Shield className="w-4 h-4 text-[var(--text-secondary)]" strokeWidth={1.6} />
-            <span>{t(lang, 'settings.updates')}</span>
+          <div className="flex items-center gap-2.5 text-[14px] font-medium text-[var(--text-primary)]">
+            <span className="w-7 h-7 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
+              <Shield className="w-4 h-4" strokeWidth={1.7} />
+            </span>
+            <div className="min-w-0">
+              <div className="leading-tight">{t(lang, 'settings.updates')}</div>
+              <div className="text-[11.5px] font-normal text-[var(--text-tertiary)] mt-0.5">
+                {ru ? 'Версия ZHub, движок Zapret и проверка релизов' : 'ZHub version, Zapret engine and release checks'}
+              </div>
+            </div>
           </div>
 
           <div className="flex items-center gap-2.5">
@@ -1080,11 +1092,18 @@ export function SettingsPage() {
                 )}
               </div>
 
-              {state.zapret_install.binary_path && (
-                <div className="text-[11.5px] font-mono text-[var(--text-muted)] break-all">
-                  {state.zapret_install.binary_path}
+              {state.zapret_install.installed && state.zapret_install.missing_files.length === 0 ? (
+                <div className="text-[12px] text-[var(--status-ok)]">
+                  {ru
+                    ? 'Все файлы движка на месте и готовы к работе.'
+                    : 'All engine components are installed and ready.'}
                 </div>
-              )}
+              ) : state.zapret_install.missing_files.length > 0 ? (
+                <div className="text-[12px] text-[var(--status-err)]">
+                  {ru ? 'Не хватает файлов: ' : 'Missing files: '}
+                  {state.zapret_install.missing_files.join(', ')}
+                </div>
+              ) : null}
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1172,7 +1191,18 @@ export function SettingsPage() {
             </div>
           </div>
 
-          <div className="flex flex-wrap gap-1.5">
+          <details className="group">
+            <summary className="cursor-pointer select-none text-[12px] text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] list-none inline-flex items-center gap-1.5">
+              <span className="transition-transform group-open:rotate-90 inline-block">▸</span>
+              <span>{ru ? 'Технические подробности' : 'Technical details'}</span>
+            </summary>
+            <div className="mt-2.5 space-y-2 pt-2 border-t border-[var(--border-subtle)]/70">
+              {state.zapret_install.binary_path && (
+                <div className="text-[11.5px] font-mono text-[var(--text-muted)] break-all">
+                  {state.zapret_install.binary_path}
+                </div>
+              )}
+              <div className="flex flex-wrap gap-1.5">
             {(isLinux
               ? ([
                   [isV2 ? 'nfqws2' : 'nfqws', state.zapret_install.windivert_found],
@@ -1213,7 +1243,9 @@ export function SettingsPage() {
                 {f}
               </span>
             ))}
-          </div>
+              </div>
+            </div>
+          </details>
 
           {downloadProgress && (
             <div className="pt-2 space-y-1.5">
@@ -1262,24 +1294,28 @@ export function SettingsPage() {
             </div>
 
             <div className="text-[12.5px] font-mono tabular-nums text-[var(--text-secondary)]">
-              <div className="mb-1">IP geolocation by DB-IP · db-ip.com · CC BY 4.0</div>
-              v{state.version || state.updates.zhub_current}
-              {state.updates.zhub_update_available && state.updates.zhub_latest ? (
-                <span className="text-[var(--text-muted)]">
-                  {' '}
-                  → v{state.updates.zhub_latest.replace(/^v/, '')} (othoryel/zhub)
-                </span>
-              ) : (
-                <span className="text-[var(--text-muted)]">
-                  {' '}
-                  · {t(lang, 'settings.upToDate')} (othoryel/zhub)
-                </span>
-              )}
+              <div>
+                v{state.version || state.updates.zhub_current}
+                {state.updates.zhub_update_available && state.updates.zhub_latest ? (
+                  <span className="text-[var(--text-muted)]">
+                    {' '}
+                    → v{state.updates.zhub_latest.replace(/^v/, '')} (othoryel/zhub)
+                  </span>
+                ) : (
+                  <span className="text-[var(--text-muted)]">
+                    {' '}
+                    · {t(lang, 'settings.upToDate')} (othoryel/zhub)
+                  </span>
+                )}
+              </div>
+              <div className="mt-1 text-[11px] text-[var(--text-tertiary)]">
+                IP geolocation by DB-IP · db-ip.com · CC BY 4.0
+              </div>
             </div>
 
             {state.updates.zhub_release_notes && (
               <p className="text-[12.5px] text-[var(--text-tertiary)] leading-relaxed line-clamp-2 pt-0.5">
-                {state.updates.zhub_release_notes}
+                {formatReleaseNotesPreview(state.updates.zhub_release_notes)}
               </p>
             )}
 
@@ -1303,9 +1339,16 @@ export function SettingsPage() {
       {/* Diagnostics */}
       <section data-snow-surface="true" className="surface-card overflow-hidden">
         <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
-            <Activity className="w-4 h-4 text-[var(--text-secondary)]" strokeWidth={1.6} />
-            <span>{t(lang, 'settings.diagnostics')}</span>
+          <div className="flex items-center gap-2.5 text-[14px] font-medium text-[var(--text-primary)]">
+            <span className="w-7 h-7 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
+              <Activity className="w-4 h-4" strokeWidth={1.7} />
+            </span>
+            <div className="min-w-0">
+              <div className="leading-tight">{t(lang, 'settings.diagnostics')}</div>
+              <div className="text-[11.5px] font-normal text-[var(--text-tertiary)] mt-0.5">
+                {ru ? 'Проверка компонентов, прав и сетевой доступности' : 'Component, permission and network checks'}
+              </div>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1522,4 +1565,33 @@ export function SettingsPage() {
       </div>
     </div>
   );
+}
+
+function formatAutostartDetail(detail: string, ru: boolean): string {
+  const lower = detail.trim().toLowerCase();
+  if (!lower) return '';
+  if (lower.includes('autostart is enabled') || lower.includes('registry autostart is enabled')) {
+    return ru ? 'включён в автозагрузке Windows' : 'Enabled in Windows startup';
+  }
+  if (lower.includes('autostart is disabled') || lower.includes('registry autostart is disabled')) {
+    return ru ? 'выключен' : 'Disabled';
+  }
+  if (lower.includes('xdg autostart') && lower.includes('enabled')) {
+    return ru ? 'включён в автозагрузке системы' : 'Enabled in system autostart';
+  }
+  if (lower.includes('xdg autostart') && lower.includes('disabled')) {
+    return ru ? 'выключен' : 'Disabled';
+  }
+  return detail;
+}
+
+function formatReleaseNotesPreview(raw: string): string {
+  return raw
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/__(.+?)__/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/^\s*[-*]\s+/gm, '• ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
