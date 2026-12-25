@@ -110,14 +110,14 @@ pub(super) const AUTOSTART_SYSTEMD_UNIT: &str = "zhub-autostart.service";
 #[cfg(not(windows))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AutostartEnv {
-    config_home: PathBuf,
-    exe_path: PathBuf,
-    current_desktop: String,
-    session_desktop: String,
-    hyprland: bool,
-    sway: bool,
-    niri: bool,
-    graphical_session: bool,
+    pub(super) config_home: PathBuf,
+    pub(super) exe_path: PathBuf,
+    pub(super) current_desktop: String,
+    pub(super) session_desktop: String,
+    pub(super) hyprland: bool,
+    pub(super) sway: bool,
+    pub(super) niri: bool,
+    pub(super) graphical_session: bool,
 }
 
 #[cfg(not(windows))]
