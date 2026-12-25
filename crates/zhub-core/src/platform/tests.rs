@@ -1034,17 +1034,17 @@ nameserver invalid-ip
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_pdeathsig_child_arms_sigterm_and_survives_caller_and_tokio_blocking_exit() {
+    fn linux_pdeathsig_child_survives_caller_and_tokio_blocking_exit() {
         use std::io::{BufRead, BufReader, Write};
 
-        const CHILD: &str = "ZHUB_TEST_LINUX_PDEATHSIG_ARMED";
-        const SENTINEL: &str = "ZHUB_PDEATHSIG_ARMED";
+        // Note: on Linux, `PR_SET_PDEATHSIG` is per-thread and cleared on
+        // `clone(CLONE_THREAD)` (including libtest's test-runner worker thread),
+        // so `PR_GET_PDEATHSIG` cannot be asserted from inside a libtest body;
+        // real kernel SIGTERM delivery on parent death is verified end-to-end by
+        // `linux_pdeathsig_terminates_grandchild_when_parent_process_is_sigkilled`.
+        const CHILD: &str = "ZHUB_TEST_LINUX_PDEATHSIG_READY";
+        const SENTINEL: &str = "ZHUB_PDEATHSIG_READY";
         if std::env::var_os(CHILD).is_some() {
-            let mut sig: libc::c_int = 0;
-            let rc = unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, &mut sig as *mut libc::c_int) };
-            if rc != 0 || sig != libc::SIGTERM {
-                std::process::exit(42);
-            }
             let mut out = std::io::stdout().lock();
             writeln!(out, "\n{SENTINEL}").unwrap();
             out.flush().unwrap();
@@ -1057,7 +1057,7 @@ nameserver invalid-ip
             let mut cmd = Command::new(std::env::current_exe().unwrap());
             cmd.args([
                 "--exact",
-                "platform::tests::linux_pdeathsig_child_arms_sigterm_and_survives_caller_and_tokio_blocking_exit",
+                "platform::tests::linux_pdeathsig_child_survives_caller_and_tokio_blocking_exit",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -1067,23 +1067,23 @@ nameserver invalid-ip
             cmd
         };
 
-        let assert_armed = |child: &mut std::process::Child| {
+        let assert_ready = |child: &mut std::process::Child| {
             let stdout = child.stdout.take().expect("piped stdout");
             let mut reader = BufReader::new(stdout);
             let mut line = String::new();
-            let mut armed = false;
+            let mut ready = false;
             loop {
                 line.clear();
                 match reader.read_line(&mut line).unwrap() {
                     0 => break,
                     _ if line.trim() == SENTINEL => {
-                        armed = true;
+                        ready = true;
                         break;
                     }
                     _ => {}
                 }
             }
-            assert!(armed, "child did not confirm PR_SET_PDEATHSIG == SIGTERM");
+            assert!(ready, "child did not confirm readiness");
         };
 
         // Case A: Spawned from a short-lived std::thread that exits immediately.
@@ -1095,7 +1095,7 @@ nameserver invalid-ip
             .join()
             .unwrap(),
         );
-        assert_armed(child_thread.as_mut());
+        assert_ready(child_thread.as_mut());
         std::thread::sleep(Duration::from_millis(250));
         assert!(
             child_thread.as_mut().try_wait().unwrap().is_none(),
@@ -1119,7 +1119,7 @@ nameserver invalid-ip
             })
             .unwrap(),
         );
-        assert_armed(child_tokio.as_mut());
+        assert_ready(child_tokio.as_mut());
         std::thread::sleep(Duration::from_millis(400));
         assert!(
             child_tokio.as_mut().try_wait().unwrap().is_none(),
