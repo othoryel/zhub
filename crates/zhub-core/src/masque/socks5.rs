@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
@@ -107,8 +108,9 @@ async fn serve_client(
         client.write_all(&[5, 2]).await?;
         if client.read_u8().await? != 1
             || read_field(&mut client).await? != b"zhub"
-            || read_field(&mut client).await? != password.as_bytes()
+            || !bool::from(read_field(&mut client).await?.ct_eq(password.as_bytes()))
         {
+            let _ = client.write_all(&[1, 1]).await;
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "auth failed"));
         }
         client.write_all(&[1, 0]).await?;

@@ -49,19 +49,20 @@ class PortableRecognition(unittest.TestCase):
 
     def test_setup_recognizes_known_portable_layouts(self):
         cases = [
-            ("1.0.0.0", "1.0", "zhub", RECOGNIZED),
-            ("1.1.3.1", "1.1.3", "zhub", RECOGNIZED),
-            ("1.3.1.0", "1.3.1", "zhub", RECOGNIZED),
-            ("2.0.0.0", "1.3.1", "zhub", FOREIGN),
-            ("1.3.1.0", "other", "zhub", FOREIGN),
-            ("1.3.1.0", "1.3.1", "Other Product", FOREIGN),
+            ("1.0.0.0", "1.0", "zhub", "zhub-daemon.exe", RECOGNIZED),
+            ("1.1.3.1", "1.1.3", "zhub", "zhub-daemon.exe", RECOGNIZED),
+            ("1.3.1.0", "1.3.1", "zhub", "zhub-daemon.exe", RECOGNIZED),
+            ("1.3.2.0", "1.3.2", "zhub", "tg-ws-proxy.exe", RECOGNIZED),
+            ("2.0.0.0", "1.3.1", "zhub", "zhub-daemon.exe", FOREIGN),
+            ("1.3.1.0", "other", "zhub", "zhub-daemon.exe", FOREIGN),
+            ("1.3.1.0", "1.3.1", "Other Product", "zhub-daemon.exe", FOREIGN),
         ]
-        for pe, readme, product, expected in cases:
-            with self.subTest(pe=pe, readme=readme, product=product), tempfile.TemporaryDirectory() as work:
+        for pe, readme, product, helper, expected in cases:
+            with self.subTest(pe=pe, readme=readme, product=product, helper=helper), tempfile.TemporaryDirectory() as work:
                 probe, layout = self.make_probe(work, pe, product)
                 (layout / "README.txt").write_bytes(f"ZHub {readme} for Windows 10/11 x64\r\n".encode())
                 (layout / "THIRD_PARTY_NOTICES.md").write_text("fixture")
-                (layout / "zhub-daemon.exe").write_bytes(b"fixture")
+                (layout / helper).write_bytes(b"fixture")
                 shutil.copyfile(probe, layout / "zhub.exe")
                 self.assert_classification(probe, expected)
 
@@ -79,7 +80,9 @@ class PortableRecognition(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             probe, layout = self.make_probe(work)
             with zipfile.ZipFile(os.environ["ZHUB_TEST_PORTABLE_ZIP"]) as archive:
-                for name in ("zhub.exe", "README.txt", "THIRD_PARTY_NOTICES.md", "zhub-daemon.exe"):
+                names = set(archive.namelist())
+                helper = "tg-ws-proxy.exe" if "tg-ws-proxy.exe" in names else "zhub-daemon.exe"
+                for name in ("zhub.exe", "README.txt", "THIRD_PARTY_NOTICES.md", helper):
                     with archive.open(name) as src, (layout / name).open("wb") as dst:
                         shutil.copyfileobj(src, dst)
             self.assert_classification(probe, RECOGNIZED)

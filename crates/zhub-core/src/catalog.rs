@@ -797,8 +797,10 @@ pub(crate) fn sync_user_services(state: &mut crate::types::AppState) {
 
 #[test]
 fn saved_sites_have_stable_grouped_checks() {
-    let mut st = crate::types::AppState::default();
-    st.catalog = default_services();
+    let mut st = crate::types::AppState {
+        catalog: default_services(),
+        ..Default::default()
+    };
     let count = st.catalog.len();
     st.custom_domains = vec!["www.VirusTotal.com".into(), "virustotal.com".into(), "youtube.com".into()];
     st.site_hosts.insert("virustotal.com".into(), vec!["api.virustotal.com".into(),
@@ -1468,10 +1470,10 @@ pub fn prepare_strategy_text(text: &str, live_config: &str) -> String {
 }
 
 fn strip_bat_continuation(line: &str) -> &str {
-    let trimmed_end = line.trim_end_matches(|c| c == ' ' || c == '\t');
+    let trimmed_end = line.trim_end_matches([' ', '\t']);
     if let Some(before_caret) = trimmed_end.strip_suffix('^') {
         if before_caret.ends_with(' ') || before_caret.ends_with('\t') {
-            return before_caret.trim_end_matches(|c| c == ' ' || c == '\t');
+            return before_caret.trim_end_matches([' ', '\t']);
         }
     }
     line

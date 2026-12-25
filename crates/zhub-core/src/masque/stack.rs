@@ -131,13 +131,28 @@ impl Drop for StackGuard {
 static NEXT_PORT: AtomicU16 = AtomicU16::new(40000);
 
 fn alloc_ephemeral_port() -> u16 {
-    let p = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-    if p < 40000 || p > 64000 {
-        NEXT_PORT.store(40001, Ordering::Relaxed);
-        40000
-    } else {
-        p
+    40000 + (NEXT_PORT.fetch_add(1, Ordering::Relaxed) % 24000)
+}
+
+fn alloc_free_ephemeral_port(
+    sockets: &SocketSet<'_>,
+    tcp_entries: &[TcpEntry],
+    udp_entries: &[UdpEntry],
+) -> u16 {
+    for _ in 0..64 {
+        let port = alloc_ephemeral_port();
+        let tcp_used = tcp_entries
+            .iter()
+            .any(|e| sockets.get::<tcp::Socket>(e.handle).local_endpoint().is_some_and(|ep| ep.port == port));
+        let udp_used = !tcp_used
+            && udp_entries
+                .iter()
+                .any(|e| sockets.get::<udp::Socket>(e.handle).endpoint().port == port);
+        if !tcp_used && !udp_used {
+            return port;
+        }
     }
+    alloc_ephemeral_port()
 }
 
 fn to_smol_ip(ip: IpAddr) -> IpAddress {
@@ -206,7 +221,10 @@ pub(crate) fn spawn_stack(
             while let Some(pkt) = device.tx_queue.pop_front() {
                 match net_tx.try_send(pkt) {
                     Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => break,
+                    Err(mpsc::error::TrySendError::Full(pkt)) => {
+                        device.tx_queue.push_front(pkt);
+                        break;
+                    }
                     Err(mpsc::error::TrySendError::Closed(_)) => break 'stack,
                 }
             }
@@ -285,7 +303,8 @@ pub(crate) fn spawn_stack(
 
                 // Read from smoltcp recv buffer -> app.
                 while sock.can_recv() && entry.tx_to_app.capacity() > 0 {
-                    let mut chunk = vec![0u8; 16 * 1024];
+                    let want = sock.recv_queue().clamp(1, 16 * 1024);
+                    let mut chunk = vec![0u8; want];
                     match sock.recv_slice(&mut chunk) {
                         Ok(n) if n > 0 => {
                             chunk.truncate(n);
@@ -361,7 +380,10 @@ pub(crate) fn spawn_stack(
             while let Some(pkt) = device.tx_queue.pop_front() {
                 match net_tx.try_send(pkt) {
                     Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => break,
+                    Err(mpsc::error::TrySendError::Full(pkt)) => {
+                        device.tx_queue.push_front(pkt);
+                        break;
+                    }
                     Err(mpsc::error::TrySendError::Closed(_)) => break 'stack,
                 }
             }
@@ -402,7 +424,7 @@ pub(crate) fn spawn_stack(
                             let mut sock = tcp::Socket::new(rx_buf, tx_buf);
                             sock.set_nagle_enabled(false);
                             sock.set_ack_delay(None);
-                            let local_port = alloc_ephemeral_port();
+                            let local_port = alloc_free_ephemeral_port(&sockets, &tcp_entries, &udp_entries);
                             let remote = IpEndpoint::new(to_smol_ip(dst.ip()), dst.port());
                             if let Err(e) = sock.connect(iface.context(), remote, local_port) {
                                 let _ = reply.send(Err(io::Error::new(
@@ -447,7 +469,7 @@ pub(crate) fn spawn_stack(
                             let mut sock = udp::Socket::new(rx_buf, tx_buf);
                             let mut bind_err = None;
                             for _ in 0..8 {
-                                let local_port = alloc_ephemeral_port();
+                                let local_port = alloc_free_ephemeral_port(&sockets, &tcp_entries, &udp_entries);
                                 match sock.bind(IpListenEndpoint { addr: None, port: local_port }) {
                                     Ok(()) => {
                                         bind_err = None;
@@ -705,5 +727,30 @@ impl VirtualUdpSocket {
 
     pub(crate) async fn recv_from(&mut self) -> Option<(SocketAddr, Vec<u8>)> {
         self.rx.recv().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn alloc_ephemeral_port_stays_in_range_and_is_thread_safe() {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    (0..200).map(|_| alloc_ephemeral_port()).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut seen = HashSet::new();
+        for h in handles {
+            for port in h.join().unwrap() {
+                assert!((40000..=64000).contains(&port), "port out of range: {port}");
+                assert!(seen.insert(port), "duplicate ephemeral port allocated: {port}");
+            }
+        }
+        assert_eq!(seen.len(), 800);
     }
 }

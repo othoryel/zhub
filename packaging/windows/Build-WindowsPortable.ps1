@@ -18,7 +18,7 @@ $parent = [IO.Path]::GetDirectoryName($out)
 if (![IO.Directory]::Exists($parent)) { throw "Output directory not found: $parent" }
 
 $inputs = [ordered]@{}
-foreach ($name in 'zhub.exe','zhub-daemon.exe','tg-ws-proxy.exe'){
+foreach ($name in 'zhub.exe','tg-ws-proxy.exe'){
     $inputs[$name] = Join-Path $release $name
 }
 foreach ($name in 'THIRD_PARTY_NOTICES.md','assets/zapret2/licenses/Flowseal-LICENSE.txt','assets/zapret2/licenses/Zapret2-LICENSE.txt'){
@@ -31,11 +31,11 @@ foreach ($name in $inputs.Keys) {
     }
 }
 $ver = [Diagnostics.FileVersionInfo]::GetVersionInfo($inputs['zhub.exe'])
-if ($ver.ProductName -ine 'zhub' -or $ver.ProductVersion -notin @('1.3.1','1.3.1.0')) {
-    throw 'Expected ZHub 1.3.1 product metadata in zhub.exe.'
+if ($ver.ProductName -ine 'zhub' -or $ver.ProductVersion -notin @('1.3.2','1.3.2.0')) {
+    throw 'Expected ZHub 1.3.2 product metadata in zhub.exe.'
 }
 
-foreach ($name in 'zhub.exe','zhub-daemon.exe','tg-ws-proxy.exe') {
+foreach ($name in 'zhub.exe','tg-ws-proxy.exe') {
     Assert-ZHubPEArchitecture $inputs[$name]
 }
 
@@ -51,7 +51,7 @@ try {
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $launcher -PathType Leaf)) { throw 'NSIS failed to build ZHub Startup.' }
     Assert-ZHubPEArchitecture $launcher -Startup
     [IO.File]::WriteAllLines($readme, [string[]]@(
-        'ZHub 1.3.1 for Windows 10/11 x64',
+        'ZHub 1.3.2 for Windows 10/11 x64',
         'Extract the entire folder and run zhub.exe. Windows asks for administrator approval.',
         'Keep zhub-startup.exe beside zhub.exe for optional sign-in startup.',
         'VPN components are available in VPN > VPN components.',

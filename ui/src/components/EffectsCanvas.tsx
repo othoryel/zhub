@@ -1,266 +1,32 @@
 import { useEffect, useRef } from 'react';
 import { useZhubStore } from '../store';
-
-interface SnowSurface {
-  el: Element;
-  left: number;
-  right: number;
-  top: number;
-  bottom: number;
-  width: number;
-  inset: number;
-  step: number;
-  visible: boolean;
-  buckets: Float32Array;
-}
-
-interface SnowFlake {
-  x: number;
-  y: number;
-  r: number;
-  vy: number;
-  vx: number;
-  gustVx: number;
-  gustVy: number;
-  phase: number;
-  angle: number;
-  spin: number;
-  twinkleSpeed: number;
-  layer: number;
-  sprite: 0 | 1 | 2;
-  alpha: number;
-}
-
-interface SnowPuff {
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
-  r: number;
-  life: number;
-  maxLife: number;
-  sparkle: boolean;
-}
-
-interface SnowBall {
-  x: number;
-  y: number;
-  vx: number;
-  r: number;
-  angle: number;
-  grounded: boolean;
-}
-
-interface Snowman {
-  x: number;
-  y: number;
-  scale: number;
-  spawnT: number;
-  phase: number;
-  tilt: number;
-  vx: number;
-  scarfPhase: number;
-}
-
-interface RainDrop {
-  x: number;
-  y: number;
-  len: number;
-  speed: number;
-  alpha: number;
-  layer: number;
-  accented: boolean;
-}
-
-interface RainRipple {
-  x: number;
-  y: number;
-  r: number;
-  maxR: number;
-  alpha: number;
-  accented: boolean;
-}
-
-interface RainSplashDrop {
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
-  r: number;
-  life: number;
-  maxLife: number;
-  accented: boolean;
-}
-
-interface StarlightMote {
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
-  size: number;
-  baseAlpha: number;
-  phase: number;
-  twinkleSpeed: number;
-  tinted: boolean;
-  glint: boolean;
-}
-
-interface TelemetryNode {
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
-}
-
-function parseColorRgb(color: string, fallback: [number, number, number]): [number, number, number] {
-  const trimmed = color.trim();
-  if (trimmed.startsWith('#')) {
-    const hex = trimmed.slice(1);
-    if (hex.length === 3) {
-      const r = parseInt(hex[0] + hex[0], 16);
-      const g = parseInt(hex[1] + hex[1], 16);
-      const b = parseInt(hex[2] + hex[2], 16);
-      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) return [r, g, b];
-    } else if (hex.length === 6) {
-      const r = parseInt(hex.slice(0, 2), 16);
-      const g = parseInt(hex.slice(2, 4), 16);
-      const b = parseInt(hex.slice(4, 6), 16);
-      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) return [r, g, b];
-    }
-  }
-  const m = trimmed.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
-  if (m) {
-    return [Number(m[1]), Number(m[2]), Number(m[3])];
-  }
-  return fallback;
-}
-
-function mixRgb(
-  a: [number, number, number],
-  b: [number, number, number],
-  t: number,
-): [number, number, number] {
-  return [
-    Math.round(a[0] + (b[0] - a[0]) * t),
-    Math.round(a[1] + (b[1] - a[1]) * t),
-    Math.round(a[2] + (b[2] - a[2]) * t),
-  ];
-}
-
-function angleDiffPositive(target: number, source: number): number {
-  const twoPi = Math.PI * 2;
-  return (((source - target) % twoPi) + twoPi) % twoPi;
-}
-
-function createSnowSprites(isLight: boolean): [HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement] {
-  const makeSprite = (draw: (c: CanvasRenderingContext2D, half: number) => void): HTMLCanvasElement => {
-    const size = 40;
-    const off = document.createElement('canvas');
-    off.width = size;
-    off.height = size;
-    const c = off.getContext('2d');
-    if (c) {
-      c.save();
-      c.translate(size / 2, size / 2);
-      draw(c, size / 2);
-      c.restore();
-    }
-    return off;
-  };
-
-  const mainRgb = isLight ? '106, 140, 184' : '244, 249, 255';
-  const glowRgb = isLight ? '128, 162, 204' : '206, 232, 255';
-
-  // Sprite 0: Soft out-of-focus bokeh frost orb
-  const orb = makeSprite((c, half) => {
-    const g = c.createRadialGradient(0, 0, 0, 0, 0, half * 0.9);
-    g.addColorStop(0, `rgba(${mainRgb}, 0.95)`);
-    g.addColorStop(0.38, `rgba(${mainRgb}, 0.62)`);
-    g.addColorStop(0.75, `rgba(${glowRgb}, 0.18)`);
-    g.addColorStop(1, `rgba(${glowRgb}, 0)`);
-    c.fillStyle = g;
-    c.beginPath();
-    c.arc(0, 0, half * 0.9, 0, Math.PI * 2);
-    c.fill();
-  });
-
-  // Sprite 1: Crisp 6-pointed frost star crystal
-  const star = makeSprite((c, half) => {
-    const g = c.createRadialGradient(0, 0, 0, 0, 0, half * 0.85);
-    g.addColorStop(0, `rgba(${mainRgb}, 0.55)`);
-    g.addColorStop(0.55, `rgba(${glowRgb}, 0.16)`);
-    g.addColorStop(1, `rgba(${glowRgb}, 0)`);
-    c.fillStyle = g;
-    c.beginPath();
-    c.arc(0, 0, half * 0.85, 0, Math.PI * 2);
-    c.fill();
-
-    c.strokeStyle = `rgba(${mainRgb}, 0.95)`;
-    c.lineCap = 'round';
-    c.lineWidth = 1.65;
-    const arm = half * 0.72;
-    for (let k = 0; k < 6; k += 1) {
-      const a = (k * Math.PI) / 3;
-      const cos = Math.cos(a);
-      const sin = Math.sin(a);
-      c.beginPath();
-      c.moveTo(0, 0);
-      c.lineTo(cos * arm, sin * arm);
-      c.stroke();
-    }
-    c.fillStyle = `rgba(${mainRgb}, 1)`;
-    c.beginPath();
-    c.arc(0, 0, 2.2, 0, Math.PI * 2);
-    c.fill();
-  });
-
-  // Sprite 2: Detailed 6-armed dendritic snowflake crystal
-  const crystal = makeSprite((c, half) => {
-    const g = c.createRadialGradient(0, 0, 0, 0, 0, half * 0.92);
-    g.addColorStop(0, `rgba(${mainRgb}, 0.42)`);
-    g.addColorStop(0.5, `rgba(${glowRgb}, 0.14)`);
-    g.addColorStop(1, `rgba(${glowRgb}, 0)`);
-    c.fillStyle = g;
-    c.beginPath();
-    c.arc(0, 0, half * 0.92, 0, Math.PI * 2);
-    c.fill();
-
-    c.strokeStyle = `rgba(${mainRgb}, 0.96)`;
-    c.lineCap = 'round';
-    const arm = half * 0.82;
-    for (let k = 0; k < 6; k += 1) {
-      c.save();
-      c.rotate((k * Math.PI) / 3);
-      c.lineWidth = 1.45;
-      c.beginPath();
-      c.moveTo(0, 0);
-      c.lineTo(0, -arm);
-      c.stroke();
-
-      // Symmetric frost V-branches
-      c.lineWidth = 1.1;
-      for (const [frac, branchLen] of [
-        [0.48, arm * 0.3],
-        [0.74, arm * 0.22],
-      ] as const) {
-        const y = -arm * frac;
-        c.beginPath();
-        c.moveTo(0, y);
-        c.lineTo(-branchLen * 0.72, y - branchLen * 0.68);
-        c.moveTo(0, y);
-        c.lineTo(branchLen * 0.72, y - branchLen * 0.68);
-        c.stroke();
-      }
-      c.restore();
-    }
-    c.fillStyle = `rgba(${mainRgb}, 1)`;
-    c.beginPath();
-    c.arc(0, 0, 2.1, 0, Math.PI * 2);
-    c.fill();
-  });
-
-  return [orb, star, crystal];
-}
+import {
+  createSnowSprites,
+  parseColorRgb,
+  type RainDrop,
+  type RainRipple,
+  type RainSplashDrop,
+  type SnowBall,
+  type SnowFlake,
+  type Snowman,
+  type SnowPuff,
+  type SnowSurface,
+  type StarlightMote,
+  type TelemetryNode,
+} from './effects/canvasHelpers';
+import {
+  drawAmbientEffect,
+  drawRainEffect,
+  drawTelemetryEffect,
+} from './effects/classicEffects';
+import {
+  createExtraEffectsState,
+  drawFirefliesEffect,
+  drawMatrixEffect,
+  drawSakuraEffect,
+  drawStarsEffect,
+  mixRgb,
+} from './effects/extraEffects';
 
 export function EffectsCanvas() {
   const effectMode = useZhubStore((s) => s.state?.ui_prefs.effect_mode ?? 'off');
@@ -340,7 +106,8 @@ export function EffectsCanvas() {
     let mainClipRect = { left: 0, top: 0, width: vw, height: vh };
     const scrollTopStore = new WeakMap<Element, number>();
     const BUCKET_STEP = 4;
-    const MAX_DRIFT = 16;
+    const MAX_DRIFT = 34;
+    const MAX_FLOOR_DRIFT = 46;
 
     const updateClipRect = () => {
       const mainEl = document.querySelector('main');
@@ -468,6 +235,7 @@ export function EffectsCanvas() {
 
     const mutationObserver = new MutationObserver(() => {
       if (paused || document.hidden) return;
+      surfacesNeedRectSync = true;
       scheduleSurfaceRefresh();
     });
     const rootEl = document.getElementById('root');
@@ -509,13 +277,33 @@ export function EffectsCanvas() {
     const onFocus = () => {
       windowFocused = true;
     };
+    let snowDragLocked = false;
+    const setSnowDragLock = (locked: boolean) => {
+      if (snowDragLocked === locked) return;
+      snowDragLocked = locked;
+      if (typeof document !== 'undefined') {
+        document.documentElement.classList.toggle('zhub-snow-dragging', locked);
+      }
+      if (locked && typeof window !== 'undefined') {
+        window.getSelection()?.removeAllRanges();
+      }
+    };
+    const onSelectStart = (e: Event) => {
+      if (snowDragLocked) {
+        e.preventDefault();
+      }
+    };
+
     const onBlur = () => {
       windowFocused = false;
+      pointer.down = false;
+      releaseSnowDrag();
     };
     window.addEventListener('scroll', onScroll, { passive: true, capture: true });
     window.addEventListener('resize', onResize, { passive: true });
     window.addEventListener('focus', onFocus, { passive: true });
     window.addEventListener('blur', onBlur, { passive: true });
+    document.addEventListener('selectstart', onSelectStart);
 
     const pointer = {
       x: -9999,
@@ -536,18 +324,21 @@ export function EffectsCanvas() {
       if (!(target instanceof Element)) return false;
       return Boolean(
         target.closest(
-          'button, a, input, textarea, select, label, [role="button"], [role="tab"], [role="switch"], [contenteditable="true"]',
+          'button, a, input, textarea, select, label, code, pre, .select-text, [role="button"], [role="tab"], [role="switch"], [contenteditable="true"]',
         ),
       );
     };
 
-    // Interactive snowballs & snowmen (snow mode)
-    const SNOWMAN_THRESHOLD = 33;
+    // Interactive snowballs & snowmen (Claude-style snow physics)
+    const MAX_BALL_R = 32; // ~64px diameter cap; rolling past this crumbles the ball
     const snowballs: SnowBall[] = [];
     const snowmen: Snowman[] = [];
     let activeBall: SnowBall | null = null;
     let draggedSnowman: Snowman | null = null;
     let dragOffsetX = 0;
+    let dragOffsetY = 0;
+    let dragTargetX = 0;
+    let dragTargetY = 0;
 
     let floorStep = 10;
     let floorBuckets = new Float32Array(Math.max(16, Math.ceil(vw / floorStep)));
@@ -580,6 +371,219 @@ export function EffectsCanvas() {
       }
     };
 
+    /**
+     * Scoops real fallen snow from the bottom snowdrift or any snow-covered card surface
+     * near (x, y). Returns { scooped, surfaceY } so snowballs only form and grow where
+     * actual snow has fallen.
+     */
+    const scoopRealSnow = (
+      x: number,
+      y: number,
+      radius: number,
+      takeFraction: number,
+    ): { scooped: number; surfaceY: number | null } => {
+      let scooped = 0;
+      let surfaceY: number | null = null;
+
+      // 1. Bottom viewport snowdrift
+      if (y + radius >= vh - 38) {
+        const iStart = Math.max(0, Math.floor((x - radius) / floorStep));
+        const iEnd = Math.min(floorBuckets.length - 1, Math.ceil((x + radius) / floorStep));
+        for (let i = iStart; i <= iEnd; i += 1) {
+          const avail = floorBuckets[i];
+          if (avail > 0.35) {
+            const take = Math.min(avail, avail * takeFraction + 0.18);
+            floorBuckets[i] = Math.max(0, avail - take);
+            scooped += take;
+            surfaceY = vh - 2;
+          }
+        }
+      }
+
+      // 2. Card top snowdrifts
+      for (let sIdx = 0; sIdx < cachedSurfaces.length; sIdx += 1) {
+        const surf = cachedSurfaces[sIdx];
+        if (!surf.visible || x < surf.left - 10 || x > surf.right + 10) continue;
+        if (Math.abs(y - surf.top) > Math.max(36, radius + 24)) continue;
+        const startX = surf.left + surf.inset;
+        const iStart = Math.max(0, Math.floor((x - radius - startX) / surf.step));
+        const iEnd = Math.min(surf.buckets.length - 1, Math.ceil((x + radius - startX) / surf.step));
+        for (let i = iStart; i <= iEnd; i += 1) {
+          const avail = surf.buckets[i];
+          if (avail > 0.35) {
+            const take = Math.min(avail, avail * takeFraction + 0.18);
+            surf.buckets[i] = Math.max(0, avail - take);
+            scooped += take;
+            if (surfaceY === null) surfaceY = surf.top;
+          }
+        }
+      }
+
+      return { scooped, surfaceY };
+    };
+
+    const findLandingY = (x: number, prevBottomY: number, nextBottomY: number): number | null => {
+      let bestY: number | null = null;
+      for (let s = 0; s < cachedSurfaces.length; s += 1) {
+        const surf = cachedSurfaces[s];
+        if (!surf.visible) continue;
+        if (x < surf.left + surf.inset - 6 || x > surf.right - surf.inset + 6) continue;
+        if (prevBottomY <= surf.top + 8 && nextBottomY >= surf.top - 1) {
+          if (bestY === null || surf.top < bestY) {
+            bestY = surf.top;
+          }
+        }
+      }
+      const floorY = vh - 3;
+      if (nextBottomY >= floorY) {
+        if (bestY === null || floorY < bestY) bestY = floorY;
+      }
+      return bestY;
+    };
+
+    const hasSurfaceUnder = (x: number, bottomY: number): boolean => {
+      if (bottomY >= vh - 9) return true;
+      for (let s = 0; s < cachedSurfaces.length; s += 1) {
+        const surf = cachedSurfaces[s];
+        if (!surf.visible) continue;
+        if (x >= surf.left + surf.inset - 6 && x <= surf.right - surf.inset + 6 && Math.abs(bottomY - surf.top) <= 6) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const findShadowFloorY = (x: number, bottomY: number): number => {
+      let bestY = vh - 3;
+      for (let s = 0; s < cachedSurfaces.length; s += 1) {
+        const surf = cachedSurfaces[s];
+        if (!surf.visible) continue;
+        if (x < surf.left + surf.inset - 6 || x > surf.right - surf.inset + 6) continue;
+        if (surf.top >= bottomY - 4 && surf.top < bestY) {
+          bestY = surf.top;
+        }
+      }
+      return bestY;
+    };
+
+    const depositLooseSnowAt = (x: number, y: number, amount: number) => {
+      // Drop crumbled snow onto the nearest card below or the bottom snowdrift
+      for (let s = 0; s < cachedSurfaces.length; s += 1) {
+        const surf = cachedSurfaces[s];
+        if (!surf.visible) continue;
+        if (x >= surf.left + surf.inset && x <= surf.right - surf.inset && Math.abs(y - surf.top) <= 36) {
+          depositSnow(surf, x, amount);
+          return;
+        }
+      }
+      const centerBucket = Math.floor(x / floorStep);
+      for (let d = -4; d <= 4; d += 1) {
+        const j = centerBucket + d;
+        if (j >= 0 && j < floorBuckets.length) {
+          const w = Math.max(0.15, 1 - Math.abs(d) / 5);
+          floorBuckets[j] = Math.min(20, floorBuckets[j] + amount * w);
+        }
+      }
+    };
+
+    const shatterSnowBall = (b: SnowBall, dirHint = 0) => {
+      const count = Math.min(34, Math.max(14, Math.round(b.r * 1.1)));
+      for (let k = 0; k < count; k += 1) {
+        if (puffs.length >= 260) break;
+        const angle = Math.random() * Math.PI * 2;
+        const speed = 45 + Math.random() * 170;
+        const vx = dirHint !== 0
+          ? dirHint * (60 + Math.random() * 170)
+          : Math.cos(angle) * speed;
+        const vy = Math.sin(angle) * speed - 65;
+        puffs.push({
+          x: b.x + (Math.random() - 0.5) * b.r * 0.9,
+          y: b.y + (Math.random() - 0.5) * b.r * 0.9,
+          vx,
+          vy,
+          r: k < 4 ? 2.6 + Math.random() * 2.2 : 1.3 + Math.random() * 2.1,
+          life: 0,
+          maxLife: 0.48 + Math.random() * 0.52,
+          sparkle: Math.random() < 0.4,
+        });
+      }
+      depositLooseSnowAt(b.x, b.y + b.r, Math.max(2.2, b.r * 0.16));
+    };
+
+    const createSnowmanFromStack = (base: SnowBall, top: SnowBall) => {
+      const clampedX = Math.max(46, Math.min(vw - 46, base.x));
+      const baseBottomY = base.y + base.r;
+      const rBot = Math.max(14, Math.min(28, Math.max(base.r, top.r)));
+      const rMid = Math.max(10, Math.min(rBot * 0.84, Math.min(base.r, top.r)));
+      const scale = rBot / 24;
+      spawnSnowBurst(clampedX, baseBottomY - rBot - rMid * 0.6, 20, 0.85);
+      snowmen.push({
+        x: clampedX,
+        y: baseBottomY,
+        tiers: 2,
+        rBot,
+        rMid,
+        rHead: Math.max(8.5, rMid * 0.72),
+        scale,
+        spawnT: 0,
+        phase: Math.random() * Math.PI * 2,
+        tilt: Math.max(-0.18, Math.min(0.18, top.vx * 0.00025)),
+        vx: base.vx * 0.3,
+        vy: 0,
+        squash: 0.82,
+        grounded: hasSurfaceUnder(clampedX, baseBottomY),
+        scarfPhase: Math.random() * Math.PI * 2,
+      });
+      if (snowmen.length > 5) {
+        snowmen.shift();
+      }
+    };
+
+    const upgradeSnowmanTo3Tier = (sm: Snowman, headBall: SnowBall) => {
+      sm.tiers = 3;
+      sm.rHead = Math.max(8.5, Math.min(sm.rMid * 0.84, headBall.r));
+      sm.squash = 0.8;
+      sm.spawnT = 0.25;
+      spawnSnowBurst(sm.x, sm.y - sm.rBot * 1.7 - sm.rMid * 1.3, 28, 1.05);
+    };
+
+    const shatterSnowman = (sm: Snowman, wallSide: 'left' | 'right' | 'floor') => {
+      const idx = snowmen.indexOf(sm);
+      if (idx !== -1) snowmen.splice(idx, 1);
+      if (draggedSnowman === sm) {
+        draggedSnowman = null;
+        pointer.down = false;
+        setSnowDragLock(false);
+      }
+
+      const bounceDir = wallSide === 'left' ? 1 : wallSide === 'right' ? -1 : 0;
+      const heights = sm.tiers === 3
+        ? [sm.y - sm.rBot, sm.y - sm.rBot * 1.8 - sm.rMid * 0.6, sm.y - sm.rBot * 1.8 - sm.rMid * 1.5 - sm.rHead * 0.5]
+        : [sm.y - sm.rBot, sm.y - sm.rBot * 1.8 - sm.rMid * 0.6];
+      for (let hIdx = 0; hIdx < heights.length; hIdx += 1) {
+        const cy = heights[hIdx];
+        for (let k = 0; k < 18; k += 1) {
+          if (puffs.length >= 260) break;
+          const speed = 70 + Math.random() * 210;
+          const spreadY = (Math.random() - 0.65) * 180;
+          puffs.push({
+            x: sm.x + (bounceDir !== 0 ? bounceDir * (4 + Math.random() * 14) : (Math.random() - 0.5) * 28),
+            y: cy + (Math.random() - 0.5) * 16,
+            vx: bounceDir !== 0
+              ? bounceDir * speed * (0.45 + Math.random() * 0.85)
+              : (Math.random() - 0.5) * speed * 1.6,
+            vy: bounceDir !== 0 ? spreadY - 40 : -70 - Math.random() * 170,
+            r: k < 4 ? 3.2 + Math.random() * 2.8 : 1.5 + Math.random() * 2.4,
+            life: 0,
+            maxLife: 0.6 + Math.random() * 0.65,
+            sparkle: Math.random() < 0.45,
+          });
+        }
+      }
+
+      depositLooseSnowAt(sm.x, sm.y, 5.5);
+    };
+
     const onPointerMove = (e: PointerEvent) => {
       if (pointer.active) {
         pointer.prevX = pointer.x;
@@ -594,97 +598,41 @@ export function EffectsCanvas() {
       pointer.y = e.clientY;
       pointer.active = true;
 
+      if (pointer.down && (e.buttons & 1) === 0) {
+        pointer.down = false;
+        releaseSnowDrag();
+      }
+
       if (effectMode === 'snow' && pointer.down && !pointer.dragInteractive) {
         const dx = pointer.x - pointer.prevX;
-        pointer.travelX += Math.abs(dx);
+        const dy = pointer.y - pointer.prevY;
+        pointer.travelX += Math.hypot(dx, dy);
+        if (pointer.travelX >= 4 || activeBall || draggedSnowman) {
+          setSnowDragLock(true);
+        }
 
         if (draggedSnowman) {
-          const targetX = Math.max(46, Math.min(vw - 46, pointer.x - dragOffsetX));
-          const moveDx = targetX - draggedSnowman.x;
-          draggedSnowman.x = targetX;
-          draggedSnowman.vx = moveDx * 14;
-          draggedSnowman.tilt = Math.max(-0.28, Math.min(0.28, draggedSnowman.tilt + moveDx * 0.008));
-          if (Math.abs(moveDx) > 2 && puffs.length < 200 && Math.random() < 0.45) {
-            puffs.push({
-              x: draggedSnowman.x + (Math.random() - 0.5) * 24,
-              y: draggedSnowman.y - 4,
-              vx: -moveDx * 4 + (Math.random() - 0.5) * 35,
-              vy: -24 - Math.random() * 40,
-              r: 1.3 + Math.random() * 1.9,
-              life: 0,
-              maxLife: 0.4 + Math.random() * 0.35,
-              sparkle: Math.random() < 0.35,
-            });
-          }
+          dragTargetX = pointer.x - dragOffsetX;
+          dragTargetY = pointer.y - dragOffsetY;
           return;
         }
 
-        if (!activeBall && pointer.travelX >= 8) {
-          activeBall = {
-            x: pointer.x,
-            y: Math.min(vh - 10, pointer.y),
-            vx: dx * 12,
-            r: 8.5,
-            angle: 0,
-            grounded: false,
-          };
-          spawnSnowBurst(activeBall.x, activeBall.y, 7, 0.55);
-        }
-
-        if (activeBall) {
-          activeBall.x = Math.max(activeBall.r + 6, Math.min(vw - activeBall.r - 6, pointer.x));
-          activeBall.y = Math.max(activeBall.r + 6, Math.min(vh - activeBall.r - 2, pointer.y));
-          activeBall.vx = dx * 18;
-          const dist = Math.hypot(dx, pointer.y - pointer.prevY);
-          if (Math.abs(dx) > 0.1) {
-            activeBall.angle += dx / Math.max(8, activeBall.r);
-          }
-
-          // Gather snow faster when rolling horizontally or over floor/card drifts
-          let driftBoost = 1;
-          if (activeBall.y + activeBall.r >= vh - 26) {
-            const idx = Math.floor(activeBall.x / floorStep);
-            if (idx >= 0 && idx < floorBuckets.length && floorBuckets[idx] > 1) {
-              floorBuckets[idx] = Math.max(0, floorBuckets[idx] - 0.45);
-              driftBoost = 1.65;
-            }
-          }
-          const grow = (Math.abs(dx) * 0.036 + dist * 0.008) * driftBoost;
-          activeBall.r = Math.min(SNOWMAN_THRESHOLD + 2, activeBall.r + grow);
-
-          if (Math.abs(dx) > 1.2 && puffs.length < 200 && Math.random() < 0.55) {
-            puffs.push({
-              x: activeBall.x - Math.sign(dx) * activeBall.r * 0.65,
-              y: activeBall.y + activeBall.r * 0.72,
-              vx: -dx * 2.4 + (Math.random() - 0.5) * 42,
-              vy: -28 - Math.random() * 52,
-              r: 1.3 + Math.random() * 2.1,
-              life: 0,
-              maxLife: 0.42 + Math.random() * 0.36,
-              sparkle: activeBall.r > 24 || Math.random() < 0.3,
-            });
-          }
-
-          // Giant snowball transforms into a Snowman!
-          if (activeBall.r >= SNOWMAN_THRESHOLD) {
-            const sx = Math.max(48, Math.min(vw - 48, activeBall.x));
-            const sy = vh - 6;
-            spawnSnowBurst(sx, Math.min(activeBall.y, sy - 40), 28, 1.15);
-            snowmen.push({
-              x: sx,
-              y: sy,
-              scale: 0.92 + Math.random() * 0.16,
-              spawnT: 0,
-              phase: Math.random() * Math.PI * 2,
-              tilt: Math.max(-0.22, Math.min(0.22, dx * 0.012)),
+        if (!activeBall && pointer.travelX >= 6) {
+          // Only start forming a snowball where actual fallen snow exists (floor or card drift)
+          const initial = scoopRealSnow(pointer.x, pointer.y, 28, 0.32);
+          if (initial.scooped >= 0.25) {
+            const startR = Math.min(11, 6.2 + Math.sqrt(initial.scooped) * 1.6);
+            const snapY = initial.surfaceY !== null ? initial.surfaceY - startR + 1 : Math.min(vh - startR - 2, pointer.y);
+            activeBall = {
+              x: pointer.x,
+              y: snapY,
               vx: 0,
-              scarfPhase: Math.random() * Math.PI * 2,
-            });
-            if (snowmen.length > 3) {
-              snowmen.shift();
-            }
-            activeBall = null;
-            pointer.down = false;
+              vy: 0,
+              r: startR,
+              angle: 0,
+              grounded: initial.surfaceY !== null,
+            };
+            spawnSnowBurst(activeBall.x, activeBall.y, 6, 0.48);
           }
         }
       }
@@ -713,6 +661,11 @@ export function EffectsCanvas() {
           ) {
             draggedSnowman = sm;
             dragOffsetX = e.clientX - sm.x;
+            dragOffsetY = e.clientY - sm.y;
+            dragTargetX = sm.x;
+            dragTargetY = sm.y;
+            sm.grounded = false;
+            setSnowDragLock(true);
             return;
           }
         }
@@ -722,6 +675,7 @@ export function EffectsCanvas() {
           if (Math.hypot(e.clientX - b.x, e.clientY - b.y) <= Math.max(24, b.r + 10)) {
             activeBall = snowballs.splice(i, 1)[0];
             activeBall.grounded = false;
+            setSnowDragLock(true);
             return;
           }
         }
@@ -729,14 +683,51 @@ export function EffectsCanvas() {
     };
     const releaseSnowDrag = () => {
       if (activeBall) {
-        activeBall.vx = Math.max(-420, Math.min(420, activeBall.vx));
-        snowballs.push(activeBall);
-        if (snowballs.length > 6) snowballs.shift();
+        const b = activeBall;
         activeBall = null;
+        // 1. Check if dropped on top of a 2-tier snowman -> upgrade to 3-tier with scarf & hat!
+        let stacked = false;
+        for (let i = snowmen.length - 1; i >= 0; i -= 1) {
+          const sm = snowmen[i];
+          if (sm.tiers !== 2) continue;
+          const topCenterY = sm.y - sm.rBot * 1.65 - sm.rMid * 0.7;
+          if (Math.hypot(b.x - sm.x, b.y - topCenterY) <= sm.rMid + b.r + 14) {
+            upgradeSnowmanTo3Tier(sm, b);
+            stacked = true;
+            break;
+          }
+        }
+        // 2. Check if dropped on top of another snowball -> stack into a 2-tier snowman!
+        if (!stacked) {
+          for (let i = snowballs.length - 1; i >= 0; i -= 1) {
+            const other = snowballs[i];
+            if (Math.hypot(b.x - other.x, b.y - other.y) <= b.r + other.r + 10) {
+              snowballs.splice(i, 1);
+              createSnowmanFromStack(other, b);
+              stacked = true;
+              break;
+            }
+          }
+        }
+        if (!stacked) {
+          b.vx = Math.max(-720, Math.min(720, b.vx));
+          b.vy = Math.max(-560, Math.min(560, b.vy));
+          snowballs.push(b);
+          if (snowballs.length > 12) snowballs.shift();
+        }
       }
-      draggedSnowman = null;
+      if (draggedSnowman) {
+        draggedSnowman.vx = Math.max(-1350, Math.min(1350, draggedSnowman.vx));
+        draggedSnowman.vy = Math.max(-900, Math.min(900, draggedSnowman.vy));
+        draggedSnowman = null;
+      }
+      setSnowDragLock(false);
     };
     const onPointerUp = () => {
+      pointer.down = false;
+      releaseSnowDrag();
+    };
+    const onPointerCancel = () => {
       pointer.down = false;
       releaseSnowDrag();
     };
@@ -752,6 +743,7 @@ export function EffectsCanvas() {
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     window.addEventListener('pointerdown', onPointerDown, { passive: true });
     window.addEventListener('pointerup', onPointerUp, { passive: true });
+    window.addEventListener('pointercancel', onPointerCancel, { passive: true });
     window.addEventListener('pointerleave', onPointerLeave, { passive: true });
 
     const snowSprites = effectMode === 'snow' ? createSnowSprites(isLight) : null;
@@ -764,6 +756,7 @@ export function EffectsCanvas() {
     const splashDrops: RainSplashDrop[] = [];
     const motes: StarlightMote[] = [];
     const nodes: TelemetryNode[] = [];
+    const extraState = createExtraEffectsState(effectMode, vw, vh);
 
     const spawnFlake = (randomY: boolean): SnowFlake => {
       const roll = Math.random();
@@ -850,39 +843,74 @@ export function EffectsCanvas() {
     let lastTs = performance.now();
     let elapsed = 0;
 
+    const relaxSnowSlope = (buckets: Float32Array, maxSlope: number, dt: number) => {
+      // Angle-of-repose avalanche: snow only slides when a cliff is steeper than maxSlope.
+      // Cleared gaps stay clean and varied mounds keep their natural shapes!
+      const transfer = Math.min(0.45, dt * 10);
+      for (let i = 0; i < buckets.length - 1; i += 1) {
+        const diff = buckets[i] - buckets[i + 1];
+        if (diff > maxSlope) {
+          const move = (diff - maxSlope) * transfer;
+          buckets[i] -= move;
+          buckets[i + 1] += move;
+        } else if (diff < -maxSlope) {
+          const move = (-diff - maxSlope) * transfer;
+          buckets[i + 1] -= move;
+          buckets[i] += move;
+        }
+      }
+    };
+
     const depositSnow = (surf: SnowSurface, x: number, amount: number) => {
       const startX = surf.left + surf.inset;
       const idx = Math.floor((x - startX) / surf.step);
       const len = surf.buckets.length;
       if (idx < 0 || idx >= len) return;
 
-      for (let d = -2; d <= 2; d += 1) {
+      const surfSeed = (surf.left * 0.037 + surf.top * 0.071) % 6.28;
+      for (let d = -3; d <= 3; d += 1) {
         const j = idx + d;
         if (j < 0 || j >= len) continue;
-        const weight = d === 0 ? 1 : Math.abs(d) === 1 ? 0.64 : 0.28;
+        const ad = Math.abs(d);
+        const weight = ad === 0 ? 1 : ad === 1 ? 0.72 : ad === 2 ? 0.38 : 0.14;
         const u = (j + 0.5) / len;
-        const edgeEnvelope = Math.pow(Math.sin(Math.PI * u), 0.55);
-        const cap = MAX_DRIFT * edgeEnvelope;
+        const edgeEnvelope = Math.pow(Math.sin(Math.PI * u), 0.48);
+        // Organic varied drift height profile so mounds grow unevenly upward
+        const hillWave = 0.62 + 0.38 * Math.abs(Math.sin(u * Math.PI * 4.5 + surfSeed) * Math.cos(u * Math.PI * 2.1 - surfSeed));
+        const cap = MAX_DRIFT * edgeEnvelope * hillWave;
         surf.buckets[j] = Math.min(cap, surf.buckets[j] + amount * weight);
       }
     };
 
-    const drawSnowBallVisual = (b: SnowBall, isActive: boolean) => {
+    const drawSnowBallVisual = (b: SnowBall, isActive: boolean, stackHighlight = false) => {
       ctx.save();
-      // Soft contact shadow
-      ctx.fillStyle = isLight ? 'rgba(72, 102, 142, 0.18)' : 'rgba(4, 10, 20, 0.34)';
+      // Soft contact shadow projected onto the surface directly below (card or floor)
+      const shadowY = findShadowFloorY(b.x, b.y + b.r);
+      const heightAbove = Math.max(0, shadowY - (b.y + b.r));
+      const shadowScale = Math.max(0.28, 1 - heightAbove / 360);
+      const shadowAlpha = Math.max(0.08, 1 - heightAbove / 300);
+      ctx.fillStyle = isLight
+        ? `rgba(72, 102, 142, ${0.18 * shadowAlpha})`
+        : `rgba(4, 10, 20, ${0.34 * shadowAlpha})`;
       ctx.beginPath();
-      ctx.ellipse(b.x, b.y + b.r * 0.92, b.r * 0.88, Math.max(2.5, b.r * 0.24), 0, 0, Math.PI * 2);
+      ctx.ellipse(b.x, shadowY + 0.5, b.r * 0.88 * shadowScale, Math.max(2.2, b.r * 0.24 * shadowScale), 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Subtle glowing aura when getting close to snowman size
-      if (isActive && b.r >= 24) {
-        const progress = Math.min(1, (b.r - 24) / (SNOWMAN_THRESHOLD - 24));
-        const pulse = 0.65 + 0.35 * Math.sin(elapsed * 8);
-        ctx.strokeStyle = `rgba(${accR}, ${accG}, ${accB}, ${(0.22 + progress * 0.45) * pulse})`;
-        ctx.lineWidth = 1.6 + progress * 1.2;
+      // Subtle glowing aura when about to crumble (near max size) or when ready to stack
+      if (stackHighlight) {
+        const pulse = 0.65 + 0.35 * Math.sin(elapsed * 9);
+        ctx.strokeStyle = `rgba(${accR}, ${accG}, ${accB}, ${0.55 * pulse})`;
+        ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.arc(b.x, b.y, b.r + 4 + progress * 3, 0, Math.PI * 2);
+        ctx.arc(b.x, b.y, b.r + 4.5, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (isActive && b.r >= MAX_BALL_R - 5) {
+        const progress = Math.min(1, (b.r - (MAX_BALL_R - 5)) / 5);
+        const pulse = 0.65 + 0.35 * Math.sin(elapsed * 11);
+        ctx.strokeStyle = `rgba(255, 255, 255, ${(0.25 + progress * 0.5) * pulse})`;
+        ctx.lineWidth = 1.4 + progress * 1.1;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, b.r + 3.5 + progress * 2.5, 0, Math.PI * 2);
         ctx.stroke();
       }
 
@@ -940,25 +968,35 @@ export function EffectsCanvas() {
       ctx.restore();
     };
 
-    const drawSnowmanVisual = (sm: Snowman) => {
-      const pop = sm.spawnT < 1 ? 1 + Math.sin(sm.spawnT * Math.PI) * 0.18 : 1;
-      const s = sm.scale * Math.min(1, sm.spawnT * 1.4) * pop;
-      if (s <= 0.02) return;
+    const drawSnowmanVisual = (sm: Snowman, stackHighlight = false) => {
+      const pop = sm.spawnT < 1 ? 1 + Math.sin(sm.spawnT * Math.PI) * 0.14 : 1;
+      const grow = Math.min(1, sm.spawnT * 1.6) * pop;
+      if (grow <= 0.02) return;
 
-      const sway = Math.sin(elapsed * 1.7 + sm.phase) * 0.038 + sm.tilt;
-      const rBot = 26 * s;
-      const rMid = 19 * s;
-      const rHead = 13.5 * s;
+      const s = sm.scale * grow;
+      const sway = Math.sin(elapsed * 1.7 + sm.phase) * 0.032 + sm.tilt;
+      const rBot = sm.rBot * grow;
+      const rMid = sm.rMid * grow;
+      const rHead = sm.rHead * grow;
 
       ctx.save();
-      // Ground shadow
-      ctx.fillStyle = isLight ? 'rgba(72, 102, 142, 0.22)' : 'rgba(4, 10, 20, 0.42)';
+      // Ground shadow projected onto the surface directly below (card or bottom floor)
+      const shadowY = findShadowFloorY(sm.x, sm.y);
+      const heightAbove = Math.max(0, shadowY - sm.y);
+      const shadowScale = Math.max(0.28, 1 - heightAbove / 420);
+      const shadowAlpha = Math.max(0.08, 1 - heightAbove / 340);
+      ctx.fillStyle = isLight
+        ? `rgba(72, 102, 142, ${0.22 * shadowAlpha})`
+        : `rgba(4, 10, 20, ${0.42 * shadowAlpha})`;
       ctx.beginPath();
-      ctx.ellipse(sm.x, sm.y + 1, rBot * 1.12, 6 * s, 0, 0, Math.PI * 2);
+      ctx.ellipse(sm.x, shadowY + 1, rBot * 1.12 * shadowScale, Math.max(2.5, 5.5 * s * shadowScale), 0, 0, Math.PI * 2);
       ctx.fill();
 
       ctx.translate(sm.x, sm.y);
       ctx.rotate(sway);
+      const syScale = Math.max(0.7, Math.min(1.25, sm.squash));
+      const sxScale = 1 / Math.sqrt(syScale);
+      ctx.scale(sxScale, syScale);
 
       const drawSphere = (cx: number, cy: number, r: number) => {
         const g = ctx.createRadialGradient(cx - r * 0.3, cy - r * 0.32, r * 0.1, cx, cy, r);
@@ -974,107 +1012,128 @@ export function EffectsCanvas() {
         ctx.stroke();
       };
 
-      const yBot = -rBot + 3 * s;
+      const yBot = -rBot + 2.5 * s;
       const yMid = yBot - rBot * 0.82 - rMid * 0.72;
       const yHead = yMid - rMid * 0.82 - rHead * 0.72;
+
+      const faceY = sm.tiers === 3 ? yHead : yMid;
+      const faceR = sm.tiers === 3 ? rHead : rMid;
+      const torsoY = sm.tiers === 3 ? yMid : yBot;
+      const torsoR = sm.tiers === 3 ? rMid : rBot;
+      const fs = faceR / 13.5;
 
       // Twig arms (behind/beside torso)
       const wave = Math.sin(elapsed * 2.4 + sm.phase) * 0.14;
       ctx.strokeStyle = isLight ? '#6b4c35' : '#8c6648';
-      ctx.lineWidth = Math.max(1.5, 2.2 * s);
+      ctx.lineWidth = Math.max(1.4, 2.1 * s);
       ctx.lineCap = 'round';
-      // Left arm
       ctx.save();
-      ctx.translate(-rMid * 0.88, yMid - 2 * s);
+      ctx.translate(-torsoR * 0.88, torsoY - 2 * s);
       ctx.rotate(-0.48 + wave);
       ctx.beginPath();
       ctx.moveTo(0, 0);
-      ctx.lineTo(-20 * s, -8 * s);
-      ctx.moveTo(-13 * s, -5 * s);
-      ctx.lineTo(-17 * s, -12 * s);
+      ctx.lineTo(-18 * s, -7.5 * s);
+      ctx.moveTo(-12 * s, -4.8 * s);
+      ctx.lineTo(-15.5 * s, -11 * s);
       ctx.stroke();
       ctx.restore();
-      // Right arm
       ctx.save();
-      ctx.translate(rMid * 0.88, yMid - 2 * s);
+      ctx.translate(torsoR * 0.88, torsoY - 2 * s);
       ctx.rotate(0.45 - wave);
       ctx.beginPath();
       ctx.moveTo(0, 0);
-      ctx.lineTo(20 * s, -9 * s);
-      ctx.moveTo(13 * s, -6 * s);
-      ctx.lineTo(17 * s, -13 * s);
+      ctx.lineTo(18 * s, -8.5 * s);
+      ctx.moveTo(12 * s, -5.5 * s);
+      ctx.lineTo(15.5 * s, -12 * s);
       ctx.stroke();
       ctx.restore();
 
-      // 3 snowballs
+      // Stacked snowballs (2 tiers or 3 tiers)
       drawSphere(0, yBot, rBot);
       drawSphere(0, yMid, rMid);
-      drawSphere(0, yHead, rHead);
+      if (sm.tiers === 3) {
+        drawSphere(0, yHead, rHead);
+      }
+
+      // Highlight ring on a 2-tier snowman when hovering a 3rd snowball over it
+      if (stackHighlight && sm.tiers === 2) {
+        const pulse = 0.65 + 0.35 * Math.sin(elapsed * 9);
+        ctx.strokeStyle = `rgba(${accR}, ${accG}, ${accB}, ${0.58 * pulse})`;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(0, yMid - rMid * 0.85, rMid * 0.72, 0, Math.PI * 2);
+        ctx.stroke();
+      }
 
       // Coal buttons on torso
       ctx.fillStyle = '#1e2530';
-      for (let bIdx = -1; bIdx <= 1; bIdx += 1) {
+      const btnCount = sm.tiers === 3 ? 3 : 2;
+      for (let bIdx = 0; bIdx < btnCount; bIdx += 1) {
+        const offset = (bIdx - (btnCount - 1) / 2) * (torsoR * 0.34);
         ctx.beginPath();
-        ctx.arc(0, yMid + bIdx * 5.2 * s, 1.8 * s, 0, Math.PI * 2);
+        ctx.arc(0, torsoY + offset, Math.max(1.3, 1.75 * s), 0, Math.PI * 2);
         ctx.fill();
       }
 
-      // Cozy theme-accent scarf
-      const scarfY = yHead + rHead * 0.78;
-      ctx.fillStyle = `rgb(${accR}, ${accG}, ${accB})`;
-      ctx.beginPath();
-      ctx.roundRect(-rHead * 0.92, scarfY - 2.6 * s, rHead * 1.84, 5.4 * s, 3 * s);
-      ctx.fill();
-      // Fluttering scarf tail
-      const flutter = Math.sin(elapsed * 3.1 + sm.scarfPhase) * 2.5 * s;
-      ctx.beginPath();
-      ctx.moveTo(rHead * 0.32, scarfY + 1.5 * s);
-      ctx.quadraticCurveTo(rHead * 0.75 + flutter, scarfY + 8 * s, rHead * 0.55 + flutter * 1.2, scarfY + 16 * s);
-      ctx.lineTo(rHead * 0.18 + flutter, scarfY + 15 * s);
-      ctx.quadraticCurveTo(rHead * 0.32 + flutter * 0.5, scarfY + 8 * s, rHead * 0.02, scarfY + 2 * s);
-      ctx.closePath();
-      ctx.fill();
+      // 3-tier bonus (just like Claude.ai): cozy fluttering accent scarf!
+      if (sm.tiers === 3) {
+        const scarfY = yHead + rHead * 0.78;
+        ctx.fillStyle = `rgb(${accR}, ${accG}, ${accB})`;
+        ctx.beginPath();
+        ctx.roundRect(-rHead * 0.92, scarfY - 2.6 * fs, rHead * 1.84, 5.4 * fs, 3 * fs);
+        ctx.fill();
+        const flutter = Math.sin(elapsed * 3.1 + sm.scarfPhase) * 2.5 * fs;
+        ctx.beginPath();
+        ctx.moveTo(rHead * 0.32, scarfY + 1.5 * fs);
+        ctx.quadraticCurveTo(rHead * 0.75 + flutter, scarfY + 8 * fs, rHead * 0.55 + flutter * 1.2, scarfY + 16 * fs);
+        ctx.lineTo(rHead * 0.18 + flutter, scarfY + 15 * fs);
+        ctx.quadraticCurveTo(rHead * 0.32 + flutter * 0.5, scarfY + 8 * fs, rHead * 0.02, scarfY + 2 * fs);
+        ctx.closePath();
+        ctx.fill();
+      }
 
       // Coal eyes
       ctx.fillStyle = '#161b24';
       ctx.beginPath();
-      ctx.arc(-4.2 * s, yHead - 3.2 * s, 1.65 * s, 0, Math.PI * 2);
-      ctx.arc(4.2 * s, yHead - 3.2 * s, 1.65 * s, 0, Math.PI * 2);
+      ctx.arc(-4.2 * fs, faceY - 3.0 * fs, Math.max(1.2, 1.65 * fs), 0, Math.PI * 2);
+      ctx.arc(4.2 * fs, faceY - 3.0 * fs, Math.max(1.2, 1.65 * fs), 0, Math.PI * 2);
       ctx.fill();
 
       // Cute smile
       for (let m = -2; m <= 2; m += 1) {
         ctx.beginPath();
-        ctx.arc(m * 2.3 * s, yHead + 3.6 * s - Math.abs(m) * 0.55 * s, 0.95 * s, 0, Math.PI * 2);
+        ctx.arc(m * 2.2 * fs, faceY + 3.5 * fs - Math.abs(m) * 0.52 * fs, Math.max(0.8, 0.95 * fs), 0, Math.PI * 2);
         ctx.fill();
       }
 
       // Carrot nose
-      const noseGrad = ctx.createLinearGradient(0, yHead, 11 * s, yHead + 2 * s);
+      const noseGrad = ctx.createLinearGradient(0, faceY, 11 * fs, faceY + 2 * fs);
       noseGrad.addColorStop(0, '#ff8c2b');
       noseGrad.addColorStop(1, '#e85a19');
       ctx.fillStyle = noseGrad;
       ctx.beginPath();
-      ctx.moveTo(0, yHead - 1.4 * s);
-      ctx.lineTo(11.5 * s, yHead + 0.8 * s);
-      ctx.lineTo(0, yHead + 2.1 * s);
+      ctx.moveTo(0, faceY - 1.4 * fs);
+      ctx.lineTo(11.5 * fs, faceY + 0.8 * fs);
+      ctx.lineTo(0, faceY + 2.1 * fs);
       ctx.closePath();
       ctx.fill();
 
-      // Classic winter hat with accent ribbon
-      ctx.save();
-      ctx.translate(0, yHead - rHead * 0.82);
-      ctx.rotate(-0.08);
-      ctx.fillStyle = '#1f2430';
-      ctx.beginPath();
-      ctx.roundRect(-14 * s, -2.2 * s, 28 * s, 3.6 * s, 2 * s);
-      ctx.fill();
-      ctx.beginPath();
-      ctx.roundRect(-9.5 * s, -15 * s, 19 * s, 13.5 * s, [3 * s, 3 * s, 1 * s, 1 * s]);
-      ctx.fill();
-      ctx.fillStyle = `rgb(${accR}, ${accG}, ${accB})`;
-      ctx.fillRect(-9.5 * s, -5.2 * s, 19 * s, 2.8 * s);
-      ctx.restore();
+      // Classic winter hat on 3-tier snowman
+      if (sm.tiers === 3) {
+        ctx.save();
+        ctx.translate(0, yHead - rHead * 0.82);
+        ctx.rotate(-0.08);
+        ctx.fillStyle = '#1f2430';
+        ctx.beginPath();
+        ctx.roundRect(-14 * fs, -2.2 * fs, 28 * fs, 3.6 * fs, 2 * fs);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.roundRect(-9.5 * fs, -15 * fs, 19 * fs, 13.5 * fs, [3 * fs, 3 * fs, 1 * fs, 1 * fs]);
+        ctx.fill();
+        ctx.fillStyle = `rgb(${accR}, ${accG}, ${accB})`;
+        ctx.fillRect(-9.5 * fs, -5.2 * fs, 19 * fs, 2.8 * fs);
+        ctx.restore();
+      }
 
       ctx.restore();
     };
@@ -1085,10 +1144,11 @@ export function EffectsCanvas() {
       const pointerSpeed = Math.hypot(pointer.vx, pointer.vy);
       let clearedThisFrame = 0;
 
-      // 1. Tactile mouse snow clearing along visible snowdrifts (interpolated for fast strokes)
-      if (pointer.active && (pointerSpeed > 0.25 || pointer.down)) {
-        const brushPx = pointer.down ? 72 : 40;
+      // 1. Tactile mouse snow plowing along visible snowdrifts & bottom floor (hover only — holding LMB rolls a snowball)
+      if (pointer.active && !pointer.down && !activeBall && pointerSpeed > 0.25) {
+        const brushPx = 38;
         const steps = pointerSpeed > 18 ? 3 : 1;
+        const pushDir = pointer.vx >= 0 ? 1 : -1;
         for (let surfIdx = 0; surfIdx < cachedSurfaces.length; surfIdx += 1) {
           const surf = cachedSurfaces[surfIdx];
           if (!surf.visible) continue;
@@ -1114,15 +1174,23 @@ export function EffectsCanvas() {
               const normDist = Math.abs(j - centerIdx) / (radiusBuckets + 0.5);
               if (normDist >= 1) continue;
               const falloff = 1 - normDist * normDist;
-              const clearFrac = pointer.down
-                ? Math.min(1, falloff * 1.15)
-                : Math.min(1, falloff * (0.68 + Math.min(0.32, pointerSpeed * 0.032)));
+              const clearFrac = normDist < 0.65 ? 1 : Math.min(1, falloff * 1.35);
               const carved = h * clearFrac;
               const nextH = h - carved;
-              surf.buckets[j] = nextH < 0.35 ? 0 : nextH;
+              surf.buckets[j] = nextH < 0.4 ? 0 : nextH;
               clearedThisFrame += carved;
 
-              if (carved > 0.25 && puffs.length < 180 && Math.random() < 0.62) {
+              // Shove displaced snow strictly OUTSIDE the cursor brush so cleared gaps stay clean!
+              const destIdx = centerIdx + pushDir * (radiusBuckets + 1);
+              if (destIdx >= 0 && destIdx < surf.buckets.length) {
+                surf.buckets[destIdx] = Math.min(MAX_DRIFT * 1.15, surf.buckets[destIdx] + carved * 0.24);
+                const dest2 = destIdx + pushDir;
+                if (dest2 >= 0 && dest2 < surf.buckets.length) {
+                  surf.buckets[dest2] = Math.min(MAX_DRIFT * 1.15, surf.buckets[dest2] + carved * 0.14);
+                }
+              }
+
+              if (carved > 0.25 && puffs.length < 180 && Math.random() < 0.58) {
                 const bx = startX + (j + 0.5) * surf.step;
                 const dirX = pointer.vx !== 0 ? pointer.vx * 0.35 : (Math.random() - 0.5) * 40;
                 puffs.push({
@@ -1139,9 +1207,30 @@ export function EffectsCanvas() {
             }
           }
         }
+
+        // Also plow the bottom floor snowdrift when hovering near the bottom edge
+        if (pointer.y >= vh - MAX_FLOOR_DRIFT - 24) {
+          const centerIdx = Math.floor(pointer.x / floorStep);
+          const radiusBuckets = Math.max(3, Math.ceil(brushPx / floorStep));
+          const lo = Math.max(0, centerIdx - radiusBuckets);
+          const hi = Math.min(floorBuckets.length - 1, centerIdx + radiusBuckets);
+          for (let j = lo; j <= hi; j += 1) {
+            const h = floorBuckets[j];
+            if (h <= 0.15) continue;
+            const normDist = Math.abs(j - centerIdx) / (radiusBuckets + 0.5);
+            if (normDist >= 1) continue;
+            const carved = normDist < 0.65 ? h : h * (1 - normDist * normDist) * 0.9;
+            floorBuckets[j] = h - carved < 0.4 ? 0 : h - carved;
+            const destIdx = centerIdx + pushDir * (radiusBuckets + 1);
+            if (destIdx >= 0 && destIdx < floorBuckets.length) {
+              floorBuckets[destIdx] = Math.min(MAX_FLOOR_DRIFT, floorBuckets[destIdx] + carved * 0.25);
+            }
+            clearedThisFrame += carved;
+          }
+        }
       }
 
-      // 2. Pillowy multi-layer snowdrifts clipped strictly to <main> viewport (zero scroll bleed/teleport)
+      // 2. Pillowy multi-mound snowdrifts clipped strictly to <main> viewport (zero strip when cleared)
       ctx.save();
       ctx.beginPath();
       ctx.rect(mainClipRect.left, mainClipRect.top, mainClipRect.width, mainClipRect.height);
@@ -1155,72 +1244,76 @@ export function EffectsCanvas() {
 
         for (let i = 0; i < len; i += 1) {
           if (b[i] > 0) {
-            b[i] = Math.max(0, b[i] - dt * 0.018);
-            if (b[i] > 0.14) hasSnow = true;
+            b[i] = Math.max(0, b[i] - dt * 0.006);
+            if (b[i] > 0.25) hasSnow = true;
           }
         }
         if (!hasSnow || !surf.visible) continue;
 
-        for (let i = 1; i < len - 1; i += 1) {
-          const avg = (b[i - 1] + b[i] * 2 + b[i + 1]) * 0.25;
-          b[i] += (avg - b[i]) * Math.min(1, dt * 3.2);
-        }
+        // Angle-of-repose relaxation (natural snow mounds; cleared gaps stay clean!)
+        relaxSnowSlope(b, 2.35, dt);
 
         const startX = surf.left + surf.inset;
-        const endX = surf.right - surf.inset;
-
-        // Smooth midpoint quadratic curve for pillowy snowdrift crest
-        ctx.beginPath();
-        ctx.moveTo(startX, surf.top + 0.8);
-        let prevX = startX;
-        let prevY = surf.top + 0.8;
-        for (let i = 0; i < len; i += 1) {
-          const x = startX + (i + 0.5) * surf.step;
-          const u = (i + 0.5) / len;
-          const taper = Math.pow(Math.sin(Math.PI * u), 0.52);
-          const y = surf.top - b[i] * taper;
-          const midX = (prevX + x) * 0.5;
-          const midY = (prevY + y) * 0.5;
-          ctx.quadraticCurveTo(prevX, prevY, midX, midY);
-          prevX = x;
-          prevY = y;
-        }
-        ctx.quadraticCurveTo(prevX, prevY, endX, surf.top + 0.8);
-        ctx.closePath();
-
-        // Subtle seating shadow along the card top edge
-        ctx.save();
-        ctx.strokeStyle = isLight ? 'rgba(92, 122, 160, 0.22)' : 'rgba(6, 12, 22, 0.36)';
-        ctx.lineWidth = 1.6;
-        ctx.stroke();
-        ctx.restore();
-
         const grad = ctx.createLinearGradient(0, surf.top - MAX_DRIFT, 0, surf.top + 1.5);
         if (isLight) {
-          grad.addColorStop(0, 'rgba(232, 241, 252, 0.96)');
-          grad.addColorStop(0.55, 'rgba(206, 222, 242, 0.9)');
-          grad.addColorStop(1, 'rgba(176, 198, 226, 0.82)');
+          grad.addColorStop(0, 'rgba(242, 248, 255, 0.98)');
+          grad.addColorStop(0.55, 'rgba(210, 226, 246, 0.92)');
+          grad.addColorStop(1, 'rgba(176, 198, 226, 0.84)');
         } else {
-          grad.addColorStop(0, 'rgba(250, 253, 255, 0.97)');
-          grad.addColorStop(0.55, 'rgba(224, 236, 252, 0.88)');
-          grad.addColorStop(1, 'rgba(182, 206, 236, 0.72)');
+          grad.addColorStop(0, 'rgba(252, 254, 255, 0.98)');
+          grad.addColorStop(0.55, 'rgba(226, 238, 254, 0.9)');
+          grad.addColorStop(1, 'rgba(180, 206, 238, 0.76)');
         }
-        ctx.fillStyle = grad;
-        ctx.fill();
 
-        // Crisp frost rim highlight along drift crest
-        ctx.strokeStyle = isLight ? 'rgba(138, 168, 204, 0.45)' : 'rgba(255, 255, 255, 0.55)';
-        ctx.lineWidth = 0.85;
-        ctx.stroke();
+        // Render each contiguous snowdrift mound separately so cleared gaps have ZERO white border line
+        let segStart = -1;
+        for (let i = 0; i <= len; i += 1) {
+          const val = i < len ? b[i] : 0;
+          if (val > 0.28) {
+            if (segStart === -1) segStart = i;
+          } else if (segStart !== -1) {
+            const segEnd = i - 1;
+            const leftX = startX + Math.max(0, segStart - 0.5) * surf.step;
+            const rightX = startX + Math.min(len, segEnd + 1.5) * surf.step;
+
+            ctx.beginPath();
+            ctx.moveTo(leftX, surf.top + 0.8);
+            let prevX = leftX;
+            let prevY = surf.top + 0.8;
+            for (let k = segStart; k <= segEnd; k += 1) {
+              const x = startX + (k + 0.5) * surf.step;
+              const u = (k + 0.5) / len;
+              const taper = Math.pow(Math.sin(Math.PI * u), 0.45);
+              const y = surf.top - b[k] * taper;
+              const midX = (prevX + x) * 0.5;
+              const midY = (prevY + y) * 0.5;
+              ctx.quadraticCurveTo(prevX, prevY, midX, midY);
+              prevX = x;
+              prevY = y;
+            }
+            ctx.quadraticCurveTo(prevX, prevY, rightX, surf.top + 0.8);
+            ctx.closePath();
+
+            ctx.fillStyle = grad;
+            ctx.fill();
+
+            // Soft crest highlight only along the snow mound itself
+            ctx.strokeStyle = isLight ? 'rgba(138, 168, 204, 0.42)' : 'rgba(255, 255, 255, 0.52)';
+            ctx.lineWidth = 0.85;
+            ctx.stroke();
+
+            segStart = -1;
+          }
+        }
 
         // Subtle ice crystal glints sparkling along taller drift crests
         for (let i = 4; i < len - 4; i += 11) {
-          if (b[i] < 3.2) continue;
+          if (b[i] < 4.5) continue;
           const glint = Math.sin(elapsed * 2.4 + i * 1.7 + s * 3.1);
           if (glint <= 0.86) continue;
           const gx = startX + (i + 0.5) * surf.step;
           const u = (i + 0.5) / len;
-          const gy = surf.top - b[i] * Math.pow(Math.sin(Math.PI * u), 0.52) + 1.2;
+          const gy = surf.top - b[i] * Math.pow(Math.sin(Math.PI * u), 0.45) + 1.4;
           const a = (glint - 0.86) * 5.2;
           ctx.fillStyle = isLight ? `rgba(120, 158, 206, ${a})` : `rgba(255, 255, 255, ${a})`;
           ctx.fillRect(gx - 2, gy, 5, 1);
@@ -1275,7 +1368,7 @@ export function EffectsCanvas() {
             f.x >= surf.left + surf.inset &&
             f.x <= surf.right - surf.inset
           ) {
-            depositSnow(surf, f.x, 0.7 + f.layer * 0.46);
+            depositSnow(surf, f.x, 1.05 + f.layer * 0.65);
             landed = true;
             break;
           }
@@ -1288,11 +1381,14 @@ export function EffectsCanvas() {
         if (f.y >= vh - 3) {
           const fIdx = Math.floor(f.x / floorStep);
           if (fIdx >= 0 && fIdx < floorBuckets.length) {
-            for (let d = -2; d <= 2; d += 1) {
+            for (let d = -3; d <= 3; d += 1) {
               const j = fIdx + d;
               if (j < 0 || j >= floorBuckets.length) continue;
-              const w = d === 0 ? 1 : Math.abs(d) === 1 ? 0.62 : 0.25;
-              floorBuckets[j] = Math.min(18, floorBuckets[j] + (0.42 + f.layer * 0.28) * w);
+              const ad = Math.abs(d);
+              const w = ad === 0 ? 1 : ad === 1 ? 0.7 : ad === 2 ? 0.36 : 0.14;
+              const u = (j + 0.5) / floorBuckets.length;
+              const hillCap = MAX_FLOOR_DRIFT * (0.64 + 0.36 * Math.abs(Math.sin(u * Math.PI * 5.2) * Math.cos(u * Math.PI * 2.4)));
+              floorBuckets[j] = Math.min(hillCap, floorBuckets[j] + (0.68 + f.layer * 0.42) * w);
             }
           }
           flakes[i] = spawnFlake(false);
@@ -1316,94 +1412,341 @@ export function EffectsCanvas() {
         }
       }
 
-      // 4. Bottom viewport snowdrift + resting snowballs + active rolled snowball + snowmen
+      // 4. Bottom viewport snowdrifts (contiguous mounds with angle-of-repose; cleared gaps stay clean)
       let hasFloorSnow = false;
       for (let i = 0; i < floorBuckets.length; i += 1) {
         if (floorBuckets[i] > 0) {
-          floorBuckets[i] = Math.max(0, floorBuckets[i] - dt * 0.008);
-          if (floorBuckets[i] > 0.2) hasFloorSnow = true;
+          floorBuckets[i] = Math.max(0, floorBuckets[i] - dt * 0.004);
+          if (floorBuckets[i] > 0.28) hasFloorSnow = true;
         }
       }
       if (hasFloorSnow) {
-        for (let i = 1; i < floorBuckets.length - 1; i += 1) {
-          const avg = (floorBuckets[i - 1] + floorBuckets[i] * 2 + floorBuckets[i + 1]) * 0.25;
-          floorBuckets[i] += (avg - floorBuckets[i]) * Math.min(1, dt * 2.8);
-        }
+        relaxSnowSlope(floorBuckets, 3.4, dt);
         ctx.save();
-        ctx.beginPath();
-        ctx.moveTo(0, vh + 2);
-        let prevFX = 0;
-        let prevFY = vh;
-        for (let i = 0; i < floorBuckets.length; i += 1) {
-          const fx = (i + 0.5) * floorStep;
-          const fy = vh - floorBuckets[i];
-          ctx.quadraticCurveTo(prevFX, prevFY, (prevFX + fx) * 0.5, (prevFY + fy) * 0.5);
-          prevFX = fx;
-          prevFY = fy;
-        }
-        ctx.lineTo(vw, vh + 2);
-        ctx.closePath();
-        const floorGrad = ctx.createLinearGradient(0, vh - 18, 0, vh);
+        const floorGrad = ctx.createLinearGradient(0, vh - MAX_FLOOR_DRIFT, 0, vh);
         if (isLight) {
-          floorGrad.addColorStop(0, 'rgba(234, 243, 254, 0.92)');
-          floorGrad.addColorStop(1, 'rgba(182, 204, 232, 0.85)');
+          floorGrad.addColorStop(0, 'rgba(242, 248, 255, 0.96)');
+          floorGrad.addColorStop(0.55, 'rgba(210, 226, 246, 0.92)');
+          floorGrad.addColorStop(1, 'rgba(182, 204, 232, 0.86)');
         } else {
-          floorGrad.addColorStop(0, 'rgba(246, 251, 255, 0.9)');
-          floorGrad.addColorStop(1, 'rgba(178, 204, 236, 0.72)');
+          floorGrad.addColorStop(0, 'rgba(250, 253, 255, 0.95)');
+          floorGrad.addColorStop(0.55, 'rgba(222, 236, 254, 0.88)');
+          floorGrad.addColorStop(1, 'rgba(178, 204, 236, 0.74)');
         }
-        ctx.fillStyle = floorGrad;
-        ctx.fill();
-        ctx.strokeStyle = isLight ? 'rgba(138, 168, 204, 0.35)' : 'rgba(255, 255, 255, 0.45)';
-        ctx.lineWidth = 0.8;
-        ctx.stroke();
+
+        let segStart = -1;
+        for (let i = 0; i <= floorBuckets.length; i += 1) {
+          const val = i < floorBuckets.length ? floorBuckets[i] : 0;
+          if (val > 0.28) {
+            if (segStart === -1) segStart = i;
+          } else if (segStart !== -1) {
+            const segEnd = i - 1;
+            const leftX = Math.max(0, (segStart - 0.5) * floorStep);
+            const rightX = Math.min(vw, (segEnd + 1.5) * floorStep);
+            ctx.beginPath();
+            ctx.moveTo(leftX, vh + 2);
+            let prevFX = leftX;
+            let prevFY = vh + 2;
+            for (let k = segStart; k <= segEnd; k += 1) {
+              const fx = (k + 0.5) * floorStep;
+              const fy = vh - floorBuckets[k];
+              ctx.quadraticCurveTo(prevFX, prevFY, (prevFX + fx) * 0.5, (prevFY + fy) * 0.5);
+              prevFX = fx;
+              prevFY = fy;
+            }
+            ctx.quadraticCurveTo(prevFX, prevFY, rightX, vh + 2);
+            ctx.closePath();
+            ctx.fillStyle = floorGrad;
+            ctx.fill();
+            ctx.strokeStyle = isLight ? 'rgba(138, 168, 204, 0.35)' : 'rgba(255, 255, 255, 0.45)';
+            ctx.lineWidth = 0.85;
+            ctx.stroke();
+            segStart = -1;
+          }
+        }
         ctx.restore();
       }
 
-      // Update & draw resting snowballs (roll with inertia & settle gently to bottom)
-      for (let i = 0; i < snowballs.length; i += 1) {
+      // Update & draw resting snowballs (sit on cards & floor, roll off edges, collide, and shatter on hard impact)
+      for (let i = snowballs.length - 1; i >= 0; i -= 1) {
         const b = snowballs[i];
-        const floorY = vh - b.r - 3;
-        if (b.y < floorY) {
-          b.y = Math.min(floorY, b.y + 320 * dt);
-        } else {
-          b.y = floorY;
-          b.grounded = true;
+        if (b.grounded && !hasSurfaceUnder(b.x, b.y + b.r)) {
+          b.grounded = false;
         }
-        if (Math.abs(b.vx) > 2) {
+
+        const prevBottom = b.y + b.r;
+        if (!b.grounded || b.vy < 0) {
+          b.vy += 1320 * dt;
+          b.y += b.vy * dt;
+          const landingY = b.vy >= 0 ? findLandingY(b.x, prevBottom, b.y + b.r) : null;
+          if (landingY !== null) {
+            if (b.vy > 700) {
+              b.y = landingY - b.r;
+              snowballs.splice(i, 1);
+              shatterSnowBall(b, 0);
+              continue;
+            }
+            b.y = landingY - b.r;
+            if (b.vy > 140) {
+              b.vy = -b.vy * 0.32;
+              b.vx *= 0.86;
+            } else {
+              b.vy = 0;
+              b.grounded = true;
+            }
+          }
+        }
+
+        if (Math.abs(b.vx) > 1.5) {
           b.x += b.vx * dt;
           b.angle += (b.vx * dt) / Math.max(8, b.r);
-          b.vx *= Math.max(0, 1 - dt * 2.4);
+          const drag = b.grounded ? Math.exp(-2.6 * dt) : Math.exp(-0.45 * dt);
+          b.vx *= drag;
           if (b.x < b.r + 6) {
+            if (b.vx < -440) {
+              b.x = b.r + 6;
+              snowballs.splice(i, 1);
+              shatterSnowBall(b, 1);
+              continue;
+            }
             b.x = b.r + 6;
             b.vx = Math.abs(b.vx) * 0.45;
           } else if (b.x > vw - b.r - 6) {
+            if (b.vx > 440) {
+              b.x = vw - b.r - 6;
+              snowballs.splice(i, 1);
+              shatterSnowBall(b, -1);
+              continue;
+            }
             b.x = vw - b.r - 6;
             b.vx = -Math.abs(b.vx) * 0.45;
           }
+        } else {
+          b.vx = 0;
         }
-        drawSnowBallVisual(b, false);
       }
 
-      // Update & draw snowmen
-      for (let i = 0; i < snowmen.length; i += 1) {
-        const sm = snowmen[i];
-        sm.y = vh - 6;
-        if (sm.spawnT < 1) {
-          sm.spawnT = Math.min(1, sm.spawnT + dt * 2.6);
-        }
-        if (sm !== draggedSnowman) {
-          sm.tilt *= Math.max(0, 1 - dt * 5.2);
-          if (Math.abs(sm.vx) > 2) {
-            sm.x = Math.max(46, Math.min(vw - 46, sm.x + sm.vx * dt));
-            sm.vx *= Math.max(0, 1 - dt * 5.5);
+      // Gentle snowball-snowball elastic collisions
+      for (let i = 0; i < snowballs.length; i += 1) {
+        for (let j = i + 1; j < snowballs.length; j += 1) {
+          const a = snowballs[i];
+          const b = snowballs[j];
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const minDist = a.r + b.r;
+          const d2 = dx * dx + dy * dy;
+          if (d2 > 0.01 && d2 < minDist * minDist) {
+            const dist = Math.sqrt(d2);
+            const nx = dx / dist;
+            const ny = dy / dist;
+            const overlap = (minDist - dist) * 0.5;
+            a.x -= nx * overlap;
+            b.x += nx * overlap;
+            const relV = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+            if (relV < 0) {
+              const imp = -relV * 0.55;
+              a.vx -= nx * imp;
+              b.vx += nx * imp;
+            }
           }
         }
-        drawSnowmanVisual(sm);
       }
 
-      // Draw currently rolled snowball on top
+      for (let i = 0; i < snowballs.length; i += 1) {
+        const b = snowballs[i];
+        const highlight = activeBall !== null && Math.hypot(activeBall.x - b.x, activeBall.y - b.y) <= activeBall.r + b.r + 12;
+        drawSnowBallVisual(b, false, highlight);
+      }
+
+      // Update & draw snowmen (sit on cards & floor, smooth 2D spring drag, real gravity, wall/drop shatter)
+      const snowmanFloorY = vh - 3;
+      for (let i = snowmen.length - 1; i >= 0; i -= 1) {
+        const sm = snowmen[i];
+        if (sm.spawnT < 1) {
+          sm.spawnT = Math.min(1, sm.spawnT + dt * 3.2);
+        }
+        sm.squash += (1 - sm.squash) * (1 - Math.exp(-14 * dt));
+
+        if (sm === draggedSnowman) {
+          const minY = Math.min(snowmanFloorY, (sm.rBot * 2 + sm.rMid * 2) * 0.9);
+          const clampedX = Math.max(42, Math.min(vw - 42, dragTargetX));
+          const clampedY = Math.max(minY, Math.min(snowmanFloorY, dragTargetY));
+          const follow = 1 - Math.exp(-26 * dt);
+          const stepX = (clampedX - sm.x) * follow;
+          const stepY = (clampedY - sm.y) * follow;
+          sm.x += stepX;
+          sm.y += stepY;
+          sm.grounded = false;
+
+          const instVx = stepX / dt;
+          const instVy = stepY / dt;
+          sm.vx = sm.vx * 0.45 + instVx * 0.55;
+          sm.vy = sm.vy * 0.45 + instVy * 0.55;
+
+          const targetTilt = Math.max(-0.34, Math.min(0.34, sm.vx * 0.00042));
+          sm.tilt += (targetTilt - sm.tilt) * (1 - Math.exp(-16 * dt));
+
+          // Slamming a dragged snowman hard into the left/right screen edge shatters it
+          if (dragTargetX <= 42 && sm.x <= 52 && sm.vx < -220) {
+            sm.x = 42;
+            shatterSnowman(sm, 'left');
+            continue;
+          }
+          if (dragTargetX >= vw - 42 && sm.x >= vw - 52 && sm.vx > 220) {
+            sm.x = vw - 42;
+            shatterSnowman(sm, 'right');
+            continue;
+          }
+
+          if (Math.hypot(stepX, stepY) > 2.2 && puffs.length < 200 && Math.random() < 0.42) {
+            puffs.push({
+              x: sm.x + (Math.random() - 0.5) * 24,
+              y: sm.y - 8,
+              vx: -sm.vx * 0.16 + (Math.random() - 0.5) * 35,
+              vy: -24 - Math.random() * 40,
+              r: 1.3 + Math.random() * 1.9,
+              life: 0,
+              maxLife: 0.4 + Math.random() * 0.35,
+              sparkle: Math.random() < 0.35,
+            });
+          }
+        } else {
+          if (sm.grounded && !hasSurfaceUnder(sm.x, sm.y)) {
+            sm.grounded = false;
+          }
+
+          const prevY = sm.y;
+          if (!sm.grounded || sm.vy < 0) {
+            sm.vy += 1360 * dt;
+          }
+
+          sm.x += sm.vx * dt;
+          sm.y += sm.vy * dt;
+
+          // Left/right wall impact: shatter if thrown fast, gently bounce if slow
+          if (sm.x <= 42) {
+            if (sm.vx < -200) {
+              sm.x = 42;
+              shatterSnowman(sm, 'left');
+              continue;
+            }
+            sm.x = 42;
+            sm.vx = Math.abs(sm.vx) * 0.36;
+          } else if (sm.x >= vw - 42) {
+            if (sm.vx > 200) {
+              sm.x = vw - 42;
+              shatterSnowman(sm, 'right');
+              continue;
+            }
+            sm.x = vw - 42;
+            sm.vx = -Math.abs(sm.vx) * 0.36;
+          }
+
+          // Soft ceiling clamp
+          const minY = Math.min(snowmanFloorY, (sm.rBot * 2 + sm.rMid * 2) * 0.9);
+          if (sm.y < minY) {
+            sm.y = minY;
+            if (sm.vy < 0) sm.vy = -sm.vy * 0.2;
+          }
+
+          // Card or bottom-floor landing with elastic squash, soft bounce, or shatter on extreme fall
+          const landingY = sm.vy >= 0 ? findLandingY(sm.x, prevY, sm.y) : null;
+          if (landingY !== null) {
+            if (sm.vy > 860) {
+              sm.y = landingY;
+              shatterSnowman(sm, 'floor');
+              continue;
+            }
+            sm.y = landingY;
+            if (sm.vy > 170) {
+              sm.squash = Math.max(0.72, 1 - sm.vy * 0.00028);
+              spawnSnowBurst(sm.x, landingY - 6, Math.min(18, Math.round(sm.vy * 0.025)), 0.65);
+              sm.vy = -sm.vy * 0.22;
+              sm.vx *= 0.82;
+            } else {
+              sm.vy = 0;
+              sm.grounded = true;
+            }
+          }
+
+          const horizDrag = sm.grounded ? Math.exp(-4.4 * dt) : Math.exp(-0.5 * dt);
+          sm.vx *= horizDrag;
+          if (Math.abs(sm.vx) < 1.5) sm.vx = 0;
+
+          const targetTilt = sm.grounded ? 0 : Math.max(-0.28, Math.min(0.28, sm.vx * 0.0003));
+          sm.tilt += (targetTilt - sm.tilt) * (1 - Math.exp(-7.5 * dt));
+        }
+
+        const topCenterY = sm.y - sm.rBot * 1.65 - sm.rMid * 0.7;
+        const smHighlight =
+          activeBall !== null &&
+          sm.tiers === 2 &&
+          Math.hypot(activeBall.x - sm.x, activeBall.y - topCenterY) <= sm.rMid + activeBall.r + 14;
+        drawSnowmanVisual(sm, smHighlight);
+      }
+
+      // Smoothly update & draw currently rolled/dragged snowball on top (Claude-style: stays a ball; stack to build snowmen!)
       if (activeBall) {
-        drawSnowBallVisual(activeBall, true);
+        const targetX = Math.max(activeBall.r + 6, Math.min(vw - activeBall.r - 6, pointer.x));
+        let targetY = Math.max(activeBall.r + 6, Math.min(vh - activeBall.r - 2, pointer.y));
+
+        const follow = 1 - Math.exp(-28 * dt);
+        const nextX = activeBall.x + (targetX - activeBall.x) * follow;
+        const rawNextY = activeBall.y + (targetY - activeBall.y) * follow;
+        const stepDist = Math.hypot(nextX - activeBall.x, rawNextY - activeBall.y);
+
+        let scoopedNow = 0;
+        if (stepDist > 0.35) {
+          const res = scoopRealSnow(nextX, rawNextY, activeBall.r + 10, 0.42);
+          scoopedNow = res.scooped;
+          if (res.surfaceY !== null && Math.abs(pointer.y - res.surfaceY) < 42) {
+            targetY = Math.min(vh - activeBall.r - 2, res.surfaceY - activeBall.r + 1);
+            activeBall.grounded = true;
+          } else {
+            activeBall.grounded = false;
+          }
+        }
+
+        const stepX = nextX - activeBall.x;
+        const stepY = (targetY - activeBall.y) * follow;
+        activeBall.x = nextX;
+        activeBall.y += stepY;
+        activeBall.vx = activeBall.vx * 0.45 + (stepX / dt) * 0.55;
+        activeBall.vy = activeBall.vy * 0.45 + (stepY / dt) * 0.55;
+
+        if (Math.abs(stepX) > 0.08) {
+          activeBall.angle += stepX / Math.max(8, activeBall.r);
+        }
+
+        if (scoopedNow > 0) {
+          const areaGain = scoopedNow * 24;
+          activeBall.r = Math.sqrt(activeBall.r * activeBall.r + areaGain);
+        }
+
+        if (scoopedNow > 0.15 && Math.abs(stepX) > 0.9 && puffs.length < 200 && Math.random() < 0.6) {
+          puffs.push({
+            x: activeBall.x - Math.sign(stepX) * activeBall.r * 0.65,
+            y: activeBall.y + activeBall.r * 0.72,
+            vx: -activeBall.vx * 0.18 + (Math.random() - 0.5) * 42,
+            vy: -28 - Math.random() * 52,
+            r: 1.3 + Math.random() * 2.1,
+            life: 0,
+            maxLife: 0.42 + Math.random() * 0.36,
+            sparkle: activeBall.r > 20 || Math.random() < 0.3,
+          });
+        }
+
+        // Just like Claude.ai: rolling a snowball past max size (~64px diameter) crumbles it back into snow!
+        if (activeBall.r >= MAX_BALL_R) {
+          shatterSnowBall(activeBall, 0);
+          activeBall = null;
+          pointer.down = false;
+          setSnowDragLock(false);
+        }
+
+        if (activeBall) {
+          drawSnowBallVisual(activeBall, true, false);
+        }
       }
 
       // 5. Sparkling snow puffs scattered by mouse clearing & snowball rolling
@@ -1447,387 +1790,56 @@ export function EffectsCanvas() {
       }
     };
 
-    const drawRain = (dt: number) => {
-      const slantX = -0.22;
-      ctx.lineCap = 'round';
+    const drawRain = (dt: number) =>
+      drawRainEffect({
+        ctx,
+        vw,
+        vh,
+        dt,
+        isLight,
+        drops,
+        ripples,
+        splashDrops,
+        cachedSurfaces,
+        rainAccentRgb,
+        slateRgb,
+        spawnRainDrop,
+      });
 
-      for (let i = 0; i < drops.length; i += 1) {
-        const d = drops[i];
-        const prevY = d.y;
-        d.y += d.speed * dt;
-        d.x += d.speed * slantX * dt;
+    const drawAmbient = (dt: number) =>
+      drawAmbientEffect({
+        ctx,
+        vw,
+        vh,
+        dt,
+        elapsed,
+        isLight,
+        accRgb,
+        washOrb2Rgb,
+        washOrb3Rgb,
+        inkRgb,
+        motes,
+        pointer,
+      });
 
-        let hit = false;
-        for (let s = 0; s < cachedSurfaces.length; s += 1) {
-          const surf = cachedSurfaces[s];
-          if (!surf.visible) continue;
-          if (
-            prevY <= surf.top &&
-            d.y >= surf.top &&
-            d.x >= surf.left + surf.inset &&
-            d.x <= surf.right - surf.inset
-          ) {
-            if (ripples.length < 56) {
-              ripples.push({
-                x: d.x,
-                y: surf.top,
-                r: 1,
-                maxR: 7 + d.layer * 4.5,
-                alpha: 0.32 + d.layer * 0.1,
-                accented: d.accented,
-              });
-            }
-            // Spawn tiny bounce droplets for mid & foreground impacts
-            if (d.layer >= 1 && splashDrops.length < 64) {
-              const count = d.layer === 2 ? 2 : 1;
-              for (let k = 0; k < count; k += 1) {
-                splashDrops.push({
-                  x: d.x,
-                  y: surf.top - 0.5,
-                  vx: (Math.random() - 0.5) * 76,
-                  vy: -(46 + Math.random() * 54),
-                  r: 0.8 + Math.random() * 0.65,
-                  life: 0,
-                  maxLife: 0.24 + Math.random() * 0.18,
-                  accented: d.accented,
-                });
-              }
-            }
-            hit = true;
-            break;
-          }
-        }
+    const drawTelemetry = (dt: number) =>
+      drawTelemetryEffect({
+        ctx,
+        vw,
+        vh,
+        dt,
+        elapsed,
+        isLight,
+        accRgb,
+        nodes,
+        pointer,
+      });
 
-        if (hit || d.y > vh + 24) {
-          drops[i] = spawnRainDrop(false);
-          continue;
-        }
-
-        const tailX = d.x - d.len * slantX;
-        const tailY = d.y - d.len;
-        const rgb = d.accented ? rainAccentRgb : slateRgb;
-
-        if (d.layer === 2) {
-          // Luminous gradient streak for foreground drops
-          const grad = ctx.createLinearGradient(tailX, tailY, d.x, d.y);
-          grad.addColorStop(0, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0)`);
-          grad.addColorStop(0.65, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${d.alpha * 0.65})`);
-          grad.addColorStop(1, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${d.alpha})`);
-          ctx.strokeStyle = grad;
-          ctx.lineWidth = 1.25;
-        } else {
-          ctx.strokeStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${d.alpha})`;
-          ctx.lineWidth = d.layer === 1 ? 0.95 : 0.7;
-        }
-        ctx.beginPath();
-        ctx.moveTo(tailX, tailY);
-        ctx.lineTo(d.x, d.y);
-        ctx.stroke();
-      }
-
-      // Elliptical splash ripples on card tops
-      for (let i = ripples.length - 1; i >= 0; i -= 1) {
-        const rp = ripples[i];
-        rp.r += 36 * dt;
-        rp.alpha -= 1.25 * dt;
-        if (rp.alpha <= 0 || rp.r >= rp.maxR) {
-          ripples.splice(i, 1);
-          continue;
-        }
-        const rgb = rp.accented ? rainAccentRgb : slateRgb;
-        ctx.strokeStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${rp.alpha})`;
-        ctx.lineWidth = 0.9;
-        ctx.beginPath();
-        ctx.ellipse(rp.x, rp.y, rp.r, rp.r * 0.28, 0, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-
-      // Tiny bounce droplets
-      for (let i = splashDrops.length - 1; i >= 0; i -= 1) {
-        const sd = splashDrops[i];
-        sd.life += dt;
-        if (sd.life >= sd.maxLife) {
-          splashDrops.splice(i, 1);
-          continue;
-        }
-        sd.vy += 290 * dt;
-        sd.x += sd.vx * dt;
-        sd.y += sd.vy * dt;
-        const alpha = (1 - sd.life / sd.maxLife) * (isLight ? 0.55 : 0.65);
-        const rgb = sd.accented ? rainAccentRgb : slateRgb;
-        ctx.fillStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`;
-        ctx.beginPath();
-        ctx.arc(sd.x, sd.y, sd.r, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    };
-
-    const drawAmbient = (dt: number) => {
-      // 1. Slow-drifting volumetric radial light washes synced to --accent (0.10-0.16 opacity)
-      const baseScale = Math.max(vw, vh);
-      const peakScale = isLight ? 0.8 : 1;
-      const orbs: Array<{
-        x: number;
-        y: number;
-        r: number;
-        rgb: [number, number, number];
-        peak: number;
-      }> = [
-        {
-          x: vw * (0.56 + 0.17 * Math.sin(elapsed * 0.11)),
-          y: vh * (0.28 + 0.14 * Math.cos(elapsed * 0.085)),
-          r: baseScale * 0.44,
-          rgb: accRgb,
-          peak: 0.155 * peakScale,
-        },
-        {
-          x: vw * (0.3 + 0.16 * Math.cos(elapsed * 0.09 + 1.4)),
-          y: vh * (0.72 + 0.13 * Math.sin(elapsed * 0.075 + 0.6)),
-          r: baseScale * 0.4,
-          rgb: washOrb2Rgb,
-          peak: 0.125 * peakScale,
-        },
-        {
-          x: vw * (0.78 + 0.12 * Math.sin(elapsed * 0.07 + 2.8)),
-          y: vh * (0.64 + 0.16 * Math.cos(elapsed * 0.1 + 1.1)),
-          r: baseScale * 0.34,
-          rgb: washOrb3Rgb,
-          peak: 0.105 * peakScale,
-        },
-      ];
-
-      for (let i = 0; i < orbs.length; i += 1) {
-        const orb = orbs[i];
-        const grad = ctx.createRadialGradient(orb.x, orb.y, 0, orb.x, orb.y, orb.r);
-        grad.addColorStop(0, `rgba(${orb.rgb[0]}, ${orb.rgb[1]}, ${orb.rgb[2]}, ${orb.peak})`);
-        grad.addColorStop(0.42, `rgba(${orb.rgb[0]}, ${orb.rgb[1]}, ${orb.rgb[2]}, ${orb.peak * 0.48})`);
-        grad.addColorStop(0.76, `rgba(${orb.rgb[0]}, ${orb.rgb[1]}, ${orb.rgb[2]}, ${orb.peak * 0.12})`);
-        grad.addColorStop(1, `rgba(${orb.rgb[0]}, ${orb.rgb[1]}, ${orb.rgb[2]}, 0)`);
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, vw, vh);
-      }
-
-      // 2. Gently drifting crisp starlight motes
-      for (let i = 0; i < motes.length; i += 1) {
-        const m = motes[i];
-        m.x += (m.vx + Math.sin(elapsed * 0.42 + m.phase) * 4.5) * dt;
-        m.y += m.vy * dt;
-
-        if (m.x < -6) m.x = vw + 6;
-        else if (m.x > vw + 6) m.x = -6;
-        if (m.y < -6) {
-          m.y = vh + 6;
-          m.x = Math.random() * vw;
-        }
-
-        const twinkle = 0.68 + 0.32 * Math.sin(elapsed * m.twinkleSpeed + m.phase);
-        let boost = 0;
-        if (pointer.active) {
-          const pd = Math.hypot(m.x - pointer.x, m.y - pointer.y);
-          if (pd < 150) boost = (1 - pd / 150) * 0.22;
-        }
-        const alpha = Math.min(0.45, m.baseAlpha * twinkle * (isLight ? 0.85 : 1) + boost);
-        const rgb = m.tinted ? accRgb : inkRgb;
-        const rx = Math.round(m.x);
-        const ry = Math.round(m.y);
-
-        ctx.fillStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`;
-        ctx.fillRect(rx, ry, m.size, m.size);
-
-        if (m.glint && twinkle > 0.78) {
-          const glintAlpha = alpha * 0.42;
-          ctx.fillStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${glintAlpha})`;
-          ctx.fillRect(rx - 2, ry, m.size + 4, 1);
-          ctx.fillRect(rx, ry - 2, 1, m.size + 4);
-        }
-      }
-    };
-
-    const drawTelemetry = (dt: number) => {
-      const radarCx = vw > 720 ? 228 + (vw - 228) * 0.5 : vw * 0.5;
-      const radarCy = vh * 0.5;
-      const radarRadius = Math.min(Math.max(vw - 228, 320), vh) * 0.48;
-      const sweepAngle = (elapsed * 0.34) % (Math.PI * 2);
-      const trailArc = 0.88; // ~50 degrees soft trailing beam
-
-      // 1. Slow subtle orbital radar rings + trailing sweep beam synced to --accent
-      const ringAlphas = isLight ? [0.065, 0.05, 0.038] : [0.065, 0.048, 0.035];
-      const ringScales = [0.42, 0.72, 1.0];
-      ctx.lineWidth = 1;
-      for (let i = 0; i < ringScales.length; i += 1) {
-        ctx.strokeStyle = `rgba(${accR}, ${accG}, ${accB}, ${ringAlphas[i]})`;
-        ctx.beginPath();
-        ctx.arc(radarCx, radarCy, radarRadius * ringScales[i], 0, Math.PI * 2);
-        ctx.stroke();
-      }
-
-      // Feathered trailing radar wedge (10 smooth alpha slices)
-      const slices = 10;
-      const sliceStep = trailArc / slices;
-      for (let s = 0; s < slices; s += 1) {
-        const start = sweepAngle - (s + 1) * sliceStep;
-        const end = sweepAngle - s * sliceStep;
-        const progress = 1 - s / slices;
-        const sliceAlpha = progress * progress * (isLight ? 0.045 : 0.055);
-        ctx.fillStyle = `rgba(${accR}, ${accG}, ${accB}, ${sliceAlpha})`;
-        ctx.beginPath();
-        ctx.moveTo(radarCx, radarCy);
-        ctx.arc(radarCx, radarCy, radarRadius, start, end);
-        ctx.closePath();
-        ctx.fill();
-      }
-
-      // Crisp leading orbital radar vector
-      const leadX = radarCx + Math.cos(sweepAngle) * radarRadius;
-      const leadY = radarCy + Math.sin(sweepAngle) * radarRadius;
-      const leadGrad = ctx.createLinearGradient(radarCx, radarCy, leadX, leadY);
-      leadGrad.addColorStop(0, `rgba(${accR}, ${accG}, ${accB}, 0.02)`);
-      leadGrad.addColorStop(0.7, `rgba(${accR}, ${accG}, ${accB}, ${isLight ? 0.14 : 0.18})`);
-      leadGrad.addColorStop(1, `rgba(${accR}, ${accG}, ${accB}, ${isLight ? 0.24 : 0.3})`);
-      ctx.strokeStyle = leadGrad;
-      ctx.lineWidth = 1.1;
-      ctx.beginPath();
-      ctx.moveTo(radarCx, radarCy);
-      ctx.lineTo(leadX, leadY);
-      ctx.stroke();
-
-      // 2. Live glowing cursor proximity halo + precision reticle
-      if (pointer.active) {
-        const haloRadius = 150;
-        const haloGrad = ctx.createRadialGradient(
-          pointer.x,
-          pointer.y,
-          0,
-          pointer.x,
-          pointer.y,
-          haloRadius,
-        );
-        haloGrad.addColorStop(0, `rgba(${accR}, ${accG}, ${accB}, ${isLight ? 0.1 : 0.13})`);
-        haloGrad.addColorStop(0.5, `rgba(${accR}, ${accG}, ${accB}, ${isLight ? 0.04 : 0.055})`);
-        haloGrad.addColorStop(1, `rgba(${accR}, ${accG}, ${accB}, 0)`);
-        ctx.fillStyle = haloGrad;
-        ctx.beginPath();
-        ctx.arc(pointer.x, pointer.y, haloRadius, 0, Math.PI * 2);
-        ctx.fill();
-
-        // Subtle crisp cursor reticle ticks
-        ctx.strokeStyle = `rgba(${accR}, ${accG}, ${accB}, ${isLight ? 0.26 : 0.32})`;
-        ctx.lineWidth = 1;
-        const rx = Math.round(pointer.x) + 0.5;
-        const ry = Math.round(pointer.y) + 0.5;
-        ctx.beginPath();
-        ctx.moveTo(rx - 10, ry);
-        ctx.lineTo(rx - 4, ry);
-        ctx.moveTo(rx + 4, ry);
-        ctx.lineTo(rx + 10, ry);
-        ctx.moveTo(rx, ry - 10);
-        ctx.lineTo(rx, ry - 4);
-        ctx.moveTo(rx, ry + 4);
-        ctx.lineTo(rx, ry + 10);
-        ctx.stroke();
-      }
-
-      // 3. Precision dot-matrix grid with cursor proximity & radar illumination
-      const spacing = 44;
-      const baseDotAlpha = isLight ? 0.085 : 0.078;
-      let colIdx = 0;
-      for (let gx = spacing / 2; gx < vw; gx += spacing) {
-        let rowIdx = 0;
-        for (let gy = spacing / 2; gy < vh; gy += spacing) {
-          let a = baseDotAlpha;
-          let size = 1;
-
-          // Radar sweep ping illumination
-          const rdx = gx - radarCx;
-          const rdy = gy - radarCy;
-          const rDist = Math.hypot(rdx, rdy);
-          if (rDist <= radarRadius) {
-            const ang = Math.atan2(rdy, rdx);
-            const delta = angleDiffPositive(ang, sweepAngle);
-            if (delta < trailArc) {
-              const beam = 1 - delta / trailArc;
-              a += beam * beam * 0.16;
-            }
-          }
-
-          if (pointer.active) {
-            const dist = Math.hypot(gx - pointer.x, gy - pointer.y);
-            if (dist < 155) {
-              const boost = 1 - dist / 155;
-              a += boost * 0.32;
-              size = boost > 0.42 ? 2 : 1;
-            }
-          }
-
-          ctx.fillStyle = `rgba(${accR}, ${accG}, ${accB}, ${Math.min(0.65, a)})`;
-          ctx.fillRect(Math.round(gx - size / 2), Math.round(gy - size / 2), size, size);
-
-          // Crisp micro-crosshair every 4th intersection
-          if (colIdx % 4 === 1 && rowIdx % 4 === 1) {
-            const crossAlpha = Math.min(0.32, a * 0.72);
-            ctx.fillStyle = `rgba(${accR}, ${accG}, ${accB}, ${crossAlpha})`;
-            ctx.fillRect(Math.round(gx) - 3, Math.round(gy), 7, 1);
-            ctx.fillRect(Math.round(gx), Math.round(gy) - 3, 1, 7);
-          }
-
-          rowIdx += 1;
-        }
-        colIdx += 1;
-      }
-
-      // 4. Connected constellation nodes with crisp vectors
-      for (const n of nodes) {
-        n.x += n.vx * dt;
-        n.y += n.vy * dt;
-        if (n.x < 0 || n.x > vw) n.vx *= -1;
-        if (n.y < 0 || n.y > vh) n.vy *= -1;
-      }
-
-      ctx.lineWidth = 0.85;
-      for (let i = 0; i < nodes.length; i += 1) {
-        const a = nodes[i];
-        const adx = a.x - radarCx;
-        const ady = a.y - radarCy;
-        const aRadarDist = Math.hypot(adx, ady);
-        let radarBoost = 0;
-        if (aRadarDist <= radarRadius) {
-          const delta = angleDiffPositive(Math.atan2(ady, adx), sweepAngle);
-          if (delta < trailArc) {
-            const p = 1 - delta / trailArc;
-            radarBoost = p * p * 0.35;
-          }
-        }
-
-        for (let j = i + 1; j < nodes.length; j += 1) {
-          const b = nodes[j];
-          const dist = Math.hypot(a.x - b.x, a.y - b.y);
-          if (dist < 148) {
-            const alpha = (1 - dist / 148) * (0.16 + radarBoost * 0.3);
-            ctx.strokeStyle = `rgba(${accR}, ${accG}, ${accB}, ${alpha})`;
-            ctx.beginPath();
-            ctx.moveTo(a.x, a.y);
-            ctx.lineTo(b.x, b.y);
-            ctx.stroke();
-          }
-        }
-
-        if (pointer.active) {
-          const pd = Math.hypot(a.x - pointer.x, a.y - pointer.y);
-          if (pd < 175) {
-            const alpha = (1 - pd / 175) * 0.3;
-            ctx.strokeStyle = `rgba(${accR}, ${accG}, ${accB}, ${alpha})`;
-            ctx.beginPath();
-            ctx.moveTo(a.x, a.y);
-            ctx.lineTo(pointer.x, pointer.y);
-            ctx.stroke();
-          }
-        }
-
-        const nodeAlpha = Math.min(0.85, 0.36 + radarBoost);
-        ctx.fillStyle = `rgba(${accR}, ${accG}, ${accB}, ${nodeAlpha})`;
-        ctx.fillRect(Math.round(a.x - 1.5), Math.round(a.y - 1.5), 3, 3);
-      }
-    };
+    const extraCtx = (dt: number) => ({ ctx, vw, vh, dt, elapsed, isLight, accRgb, pointer });
+    const drawMatrix = (dt: number) => drawMatrixEffect(extraState, extraCtx(dt));
+    const drawSakura = (dt: number) => drawSakuraEffect(extraState, extraCtx(dt));
+    const drawFireflies = (dt: number) => drawFirefliesEffect(extraState, extraCtx(dt));
+    const drawStars = (dt: number) => drawStarsEffect(extraState, extraCtx(dt));
 
     const tick = (now: number) => {
       if (paused || document.hidden) {
@@ -1835,10 +1847,17 @@ export function EffectsCanvas() {
         return;
       }
 
-      // Pace slow effects (ambient/telemetry) & unfocused snow/rain to ~30 FPS
+      // Pace slow effects (ambient/telemetry/matrix/stars/fireflies) & unfocused snow/rain to ~30 FPS
       // (exact 2:1 divisor of 60Hz/120Hz -> zero judder, ~50% lower GPU/CPU load).
       const minFrameMs =
-        effectMode === 'ambient' || effectMode === 'telemetry' || !windowFocused ? 31 : 0;
+        effectMode === 'ambient' ||
+        effectMode === 'telemetry' ||
+        effectMode === 'matrix' ||
+        effectMode === 'stars' ||
+        effectMode === 'fireflies' ||
+        !windowFocused
+          ? 31
+          : 0;
       const deltaMs = now - lastTs;
       if (minFrameMs > 0 && deltaMs < minFrameMs) {
         rafId = window.requestAnimationFrame(tick);
@@ -1859,6 +1878,10 @@ export function EffectsCanvas() {
       else if (effectMode === 'rain') drawRain(dt);
       else if (effectMode === 'ambient') drawAmbient(dt);
       else if (effectMode === 'telemetry') drawTelemetry(dt);
+      else if (effectMode === 'matrix') drawMatrix(dt);
+      else if (effectMode === 'sakura') drawSakura(dt);
+      else if (effectMode === 'fireflies') drawFireflies(dt);
+      else if (effectMode === 'stars') drawStars(dt);
 
       pointer.prevX = pointer.x;
       pointer.prevY = pointer.y;
@@ -1900,6 +1923,10 @@ export function EffectsCanvas() {
       if (next.windowPaused !== prev.windowPaused) {
         applyPauseState(next.windowPaused || document.hidden);
       }
+      if (next.activePage !== prev.activePage) {
+        surfacesNeedRectSync = true;
+        scheduleSurfaceRefresh();
+      }
     });
     document.addEventListener('visibilitychange', onVisibilityChange);
     startLoop();
@@ -1907,6 +1934,7 @@ export function EffectsCanvas() {
     return () => {
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       if (refreshTimer !== null) window.clearTimeout(refreshTimer);
+      setSnowDragLock(false);
       unsubStore();
       resizeObserver.disconnect();
       mutationObserver.disconnect();
@@ -1917,7 +1945,9 @@ export function EffectsCanvas() {
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
       window.removeEventListener('pointerleave', onPointerLeave);
+      document.removeEventListener('selectstart', onSelectStart);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [effectMode, accentHex, themeMode, detectedMode]);

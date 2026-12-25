@@ -315,7 +315,7 @@ fn wrapper_metadata_dns_agree_when_ini_omits_dns() {
         assert_eq!(cfg.lines().filter(|l| *l == "DNS = 192.0.2.53").count(), 1);
     }
     for (global, section, client) in [(a, b, ""), ("", b, a), (a, "", b), (a, a, b)] {
-        let err = imported(global, section, client).err().expect("contradictory DNS policy imported");
+        let err = imported(global, section, client).expect_err("contradictory DNS policy imported");
         assert!(err.contains("DNS") && !err.contains(a) && !err.contains(b));
     }
 }

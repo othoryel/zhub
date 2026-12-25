@@ -256,7 +256,16 @@ export interface UpdateStatus {
 export type LanguageCode = 'ru' | 'en';
 export type ThemeMode = 'auto' | 'dark' | 'light';
 export type AccentSource = 'system' | 'preset' | 'custom';
-export type EffectMode = 'off' | 'snow' | 'rain' | 'ambient' | 'telemetry';
+export type EffectMode =
+  | 'off'
+  | 'snow'
+  | 'rain'
+  | 'ambient'
+  | 'telemetry'
+  | 'matrix'
+  | 'sakura'
+  | 'fireflies'
+  | 'stars';
 
 export interface UiPrefs {
   language: LanguageCode;
@@ -821,4 +830,21 @@ export interface WarpGeneratorOptions {
   keepalive?: number;
   custom_sni?: string;
   custom_i1?: string;
+}
+
+export interface DiscordRpcConfig {
+  enabled: boolean;
+  client_id: string;
+  show_strategy: boolean;
+  show_vpn: boolean;
+  show_timer: boolean;
+  large_image: string;
+}
+
+export interface DiscordRpcStatus {
+  config: DiscordRpcConfig;
+  connected: boolean;
+  last_error: string | null;
+  details: string;
+  state_line: string;
 }

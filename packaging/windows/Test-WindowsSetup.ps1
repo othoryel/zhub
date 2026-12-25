@@ -12,7 +12,7 @@ $setup = (Resolve-Path -LiteralPath $SetupPath).Path
 $zip = (Resolve-Path -LiteralPath $PortableZip).Path
 $bootstrap = (Resolve-Path -LiteralPath $Bootstrapper).Path
 $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($setup)
-if ($info.ProductVersion -ne '1.3.1' -or $info.ProductName -ne 'ZHub') { throw 'Wrong Setup product metadata.' }
+if ($info.ProductVersion -ne '1.3.2' -or $info.ProductName -ne 'ZHub') { throw 'Wrong Setup product metadata.' }
 & $SevenZip t -bso0 -bsp0 $setup
 if ($LASTEXITCODE -ne 0) { throw '7-Zip failed to test the installer payload.' }
 
@@ -27,7 +27,7 @@ try {
     $portable = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
         $names = @(
-            'zhub.exe', 'zhub-startup.exe', 'zhub-daemon.exe', 'tg-ws-proxy.exe', 'README.txt', 'THIRD_PARTY_NOTICES.md',
+            'zhub.exe', 'zhub-startup.exe', 'tg-ws-proxy.exe', 'README.txt', 'THIRD_PARTY_NOTICES.md',
             'Flowseal-LICENSE.txt', 'Zapret2-LICENSE.txt', 'MicrosoftEdgeWebview2Setup.exe'
         )
         foreach ($name in $names) {
@@ -51,7 +51,7 @@ try {
         $unexpected = @($actual | Where-Object {$_.Name -notin $names -and $_.Name -notin @('Uninstall.exe','[NSIS].nsi','System.dll','nsDialogs.dll','modern-wizard.bmp')})
         if ($unexpected.Count) { throw ("Unexpected NSIS payload file: " + (($unexpected | Select-Object -ExpandProperty Name) -join ", ")) }
     } finally { $portable.Dispose() }
-    'Setup product version, archive integrity, all four executables, notices, and Microsoft bootstrapper verified without running the installer.'
+    'Setup product version, archive integrity, all three executables, notices, and Microsoft bootstrapper verified without running the installer.'
 } finally {
     $target = [IO.Path]::GetFullPath($scratch)
     if ((Split-Path -Parent $target).TrimEnd('\') -ieq $base.TrimEnd('\') -and (Split-Path -Leaf $target) -ceq $scratchName) {

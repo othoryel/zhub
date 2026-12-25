@@ -829,19 +829,7 @@ export function ServicesPage() {
                   >
                     <span>{ru ? 'Скрыть все' : 'Hide all'}</span>
                   </Button>
-                ) : (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      void updateSettings({
-                        monitored_services: state.catalog.map((c) => c.id),
-                      });
-                    }}
-                  >
-                    <span>{ru ? 'Выбрать все' : 'Select all'}</span>
-                  </Button>
-                )}
+                ) : null}
               </div>
             </div>
           </div>

@@ -425,7 +425,7 @@ impl Default for AwgFullObfuscation {
 
 impl From<AwgJunkConfig> for AwgFullObfuscation {
     fn from(junk: AwgJunkConfig) -> Self {
-        let jc = junk.jc.clamp(1, 10);
+        let jc = junk.jc.clamp(1, 128);
         let jmin = junk.jmin.clamp(4, 1024);
         let jmax = junk.jmax.clamp(jmin, 1280);
         let mut cps = Vec::new();
@@ -436,8 +436,8 @@ impl From<AwgJunkConfig> for AwgFullObfuscation {
         }
         Self {
             jc: jc as u16,
-            jmin: jmin as u16,
-            jmax: jmax as u16,
+            jmin,
+            jmax,
             cps,
             ..Default::default()
         }
@@ -743,7 +743,7 @@ fn blake2s_g(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, 
 
 fn blake2s_compress(h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool) {
     let mut m = [0u32; 16];
-    for (i, chunk) in block.chunks_exact(4).enumerate() {
+    for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
         m[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
     let mut v = [0u32; 16];
@@ -985,6 +985,8 @@ async fn start_inner(remote: SocketAddr, obf: AwgFullObfuscation, allow_fallback
         let mut mimic_step: usize = 0;
         let mimic_seed = OsRng.next_u32() as usize;
         let mut pending: Option<([u8; 4], std::time::Instant)> = None;
+        let mut ever_handshaked = false;
+        let mut consecutive_retries: u32 = 0;
         let mut buf_in = vec![0u8; 65535];
         let mut buf_out = vec![0u8; 65535];
         let mut obf_buf = Vec::with_capacity(2048);
@@ -1006,12 +1008,19 @@ async fn start_inner(remote: SocketAddr, obf: AwgFullObfuscation, allow_fallback
 
                     // WireGuard Handshake Initiation is always 148 bytes with message type 1.
                     if n == 148 && buf_in[0] == 1 {
-                        // Rotate target AND bind a fresh UDP socket (new ephemeral port / 5-tuple)
-                        // on handshake retry timeout so TSPU/CGNAT state doesn't stall retries.
+                        // Only rotate target after consecutive handshake retries fail, so a single
+                        // lost rekey packet never drops a working mid-session UDP socket.
+                        if pending.is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(2)) {
+                            consecutive_retries = consecutive_retries.saturating_add(1);
+                        } else {
+                            consecutive_retries = 0;
+                        }
+                        let rotate_threshold = if ever_handshaked { 3 } else { 2 };
                         if allow_fallback
                             && rotation.len() > 1
-                            && pending.is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(2))
+                            && consecutive_retries >= rotate_threshold
                         {
+                            consecutive_retries = 0;
                             target_idx = (target_idx + 1) % rotation.len();
                             let next = rotation[target_idx];
                             if let Ok(new_sock) = bind_upstream(next).await {
@@ -1020,7 +1029,14 @@ async fn start_inner(remote: SocketAddr, obf: AwgFullObfuscation, allow_fallback
                                 if let Ok(mut slot) = measured.lock() { *slot = None; }
                             }
                         }
-                        if !obf.cps.is_empty() {
+                        // For generated WARP profiles (allow_fallback), static <b 0x...> I1 templates
+                        // replay identical bytes on every rekey and get fingerprinted by stateful DPI.
+                        // Use dynamic QUIC/SIP mimicry unless CPS contains dynamic generators.
+                        let has_dynamic_cps = obf.cps.iter().any(|t| {
+                            t.contains("<r ") || t.contains("<rc ") || t.contains("<rd ")
+                                || t.contains("<t>") || t.contains("<c>")
+                        });
+                        if !obf.cps.is_empty() && (!allow_fallback || has_dynamic_cps) {
                             for tpl in &obf.cps {
                                 let pkt = render_cps_packet(tpl, &mut cps_counter);
                                 if !pkt.is_empty() {
@@ -1051,14 +1067,23 @@ async fn start_inner(remote: SocketAddr, obf: AwgFullObfuscation, allow_fallback
                                 if pkt[0] < 5 {
                                     pkt[0] = (pkt[0] % 250) + 5;
                                 }
-                                // Avoid accidentally colliding with H1..H4 ranges.
-                                if junk_collides_with_headers(&pkt, &obf) {
-                                    pkt[0] = pkt[0].wrapping_add(1).max(5);
+                                // Avoid accidentally colliding with wide H1..H4 header ranges.
+                                for _ in 0..16 {
+                                    if !junk_collides_with_headers(&pkt, &obf) {
+                                        break;
+                                    }
+                                    let header_len = pkt.len().min(4);
+                                    OsRng.fill_bytes(&mut pkt[..header_len]);
+                                    if pkt[0] < 5 {
+                                        pkt[0] = (pkt[0] % 250) + 5;
+                                    }
                                 }
                                 let _ = upstream.send(&pkt).await;
                             }
                         }
-                        pending = Some((buf_in[4..8].try_into().unwrap(), std::time::Instant::now()));
+                        if let Ok(sender_idx) = <[u8; 4]>::try_from(&buf_in[4..8]) {
+                            pending = Some((sender_idx, std::time::Instant::now()));
+                        }
                     }
 
                     obfuscate_wg_packet(&buf_in[..n], &obf, &mut obf_buf);
@@ -1082,6 +1107,8 @@ async fn start_inner(remote: SocketAddr, obf: AwgFullObfuscation, allow_fallback
                     if msg_type == 2 && deobf_buf.len() == 92 {
                         if let Some((_, at)) = pending.filter(|(id, _)| deobf_buf[8..12] == *id) {
                             pending = None;
+                            ever_handshaked = true;
+                            consecutive_retries = 0;
                             let elapsed = at.elapsed();
                             if elapsed < Duration::from_secs(5) {
                                 if let Ok(mut slot) = measured.lock() {
@@ -1212,6 +1239,30 @@ pub async fn attach_native_awg_to_singbox_config(
         }
         for (k, v) in &obf.awg3_fields {
             ep.insert(k.clone(), v.clone());
+        }
+    }
+
+    // Exclude real remote peer IPs from TUN route table to prevent routing loops
+    // on multi-NIC / Hyper-V / WSL hosts (matching attach_awg_to_singbox_config).
+    if !peer_ips.is_empty() {
+        if let Some(inbounds) = cfg.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
+            if let Some(tun) = inbounds
+                .iter_mut()
+                .find(|ib| ib.get("type").and_then(|t| t.as_str()) == Some("tun"))
+                .and_then(|v| v.as_object_mut())
+            {
+                let arr = tun
+                    .entry("route_exclude_address".to_string())
+                    .or_insert_with(|| json!([]));
+                if let Some(list) = arr.as_array_mut() {
+                    for ip in &peer_ips {
+                        let cidr = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
+                        if !list.iter().any(|v| v.as_str() == Some(cidr.as_str())) {
+                            list.push(json!(cidr));
+                        }
+                    }
+                }
+            }
         }
     }
 

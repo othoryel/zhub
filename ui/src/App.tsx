@@ -24,6 +24,13 @@ import {
   useZhubStore,
   type PageId,
 } from './store';
+import {
+  applyAppearanceToDocument,
+  BACKGROUND_PRESETS,
+  loadAppearance,
+  subscribeAppearance,
+  type AppearanceSettings,
+} from './utils/appearance';
 
 function LoadingSkeleton({ label }: { label: string }) {
   return (
@@ -109,6 +116,15 @@ export function App() {
 
   const [initAttempt, setInitAttempt] = useState(0);
   const [configStrategyId, setConfigStrategyId] = useState<string | null>(null);
+  const [appearance, setAppearance] = useState<AppearanceSettings>(() => loadAppearance());
+
+  useEffect(() => {
+    applyAppearanceToDocument(appearance);
+    return subscribeAppearance((next) => {
+      setAppearance(next);
+      applyAppearanceToDocument(next);
+    });
+  }, []);
 
   const handleOpenStrategyConfig = useCallback(
     (strategyId: string) => {
@@ -270,13 +286,51 @@ export function App() {
   const showTopBanner =
     Boolean(state) && activePage !== 'home' && activePage !== 'settings' && activePage !== 'history';
 
+  const activeBgPreset =
+    !appearance.customBgDataUrl && appearance.bgPreset !== 'none'
+      ? BACKGROUND_PRESETS.find((p) => p.id === appearance.bgPreset)
+      : null;
+  const hasCustomBackground = Boolean(appearance.customBgDataUrl || activeBgPreset?.cssBackground);
+
   return (
     <AppErrorBoundary>
-    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="relative flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      {hasCustomBackground && (
+        <div className="pointer-events-none fixed inset-0 z-0 overflow-hidden" aria-hidden="true">
+          {appearance.customBgDataUrl ? (
+            <div
+              className="absolute -inset-6 bg-cover bg-center transition-[filter] duration-200"
+              style={{
+                backgroundImage: `url("${appearance.customBgDataUrl}")`,
+                filter: appearance.bgBlur > 0 ? `blur(${appearance.bgBlur}px)` : undefined,
+              }}
+            />
+          ) : activeBgPreset?.cssBackground ? (
+            <div
+              className="absolute inset-0"
+              style={{ backgroundImage: activeBgPreset.cssBackground }}
+            />
+          ) : null}
+          <div
+            className="absolute inset-0 transition-opacity duration-200"
+            style={{
+              backgroundColor: 'var(--bg-canvas)',
+              opacity: appearance.customBgDataUrl
+                ? appearance.bgDim / 100
+                : Math.min(0.6, (appearance.bgDim / 100) * 0.45),
+            }}
+          />
+        </div>
+      )}
+      <div className="relative z-10 flex h-full w-full min-w-0">
       <Sidebar />
       <UpdateBubble />
 
-      <main ref={mainRef} className="flex-1 min-w-0 h-full overflow-y-auto custom-scrollbar relative">
+      <main
+        ref={mainRef}
+        className="flex-1 min-w-0 h-full overflow-y-auto custom-scrollbar relative"
+        style={hasCustomBackground ? { backgroundImage: 'none' } : undefined}
+      >
         <div className="max-w-[1160px] mx-auto px-7 py-6 pb-12">
           {!state ? (
             error ? (
@@ -316,6 +370,7 @@ export function App() {
       </main>
 
       <EffectsCanvas />
+      </div>
 
       {/* Toast notification */}
       {toast && (

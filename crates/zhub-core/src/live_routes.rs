@@ -8,6 +8,7 @@ use tempfile::TempDir;
 pub(crate) struct LiveRoutes {
     dir: TempDir,
     mode: String,
+    clash_api: Option<(u16, String)>,
 }
 
 struct Set {
@@ -63,6 +64,7 @@ impl LiveRoutes {
         let routes = cfg["route"]["rules"].as_array_mut().expect("route template");
         let mut process_index = routes.len().checked_sub(domain_count)
             .ok_or_else(|| ZhubError::Config("Missing domain routes".into()))?;
+        let mut process_dns_rules = Vec::new();
         for set in sets(mode, default, rules)? {
             let path = dir.path().join(&set.tag);
             platform::atomic_write_bytes(&path, &set.bytes, true)?;
@@ -71,15 +73,57 @@ impl LiveRoutes {
             if set.tag.starts_with("apps-default-") {
                 routes.push(entry);
             } else {
+                // Process-level DNS rules mirror route priority so apps routed
+                // to VPN resolve through VPN DNS while Zapret/Direct apps use
+                // local bootstrap DNS (avoiding ISP DNS poisoning or CDN mismatch).
+                let dns_server = if set.outbound == "vpn" { "dns" } else { "bootstrap" };
+                process_dns_rules.push(json!({"rule_set": [set.tag], "server": dns_server}));
                 routes.insert(process_index, entry);
                 process_index += 1;
             }
         }
         cfg["route"]["rule_set"] = Value::Array(sources);
         cfg["route"]["find_process"] = json!(true);
+        if !process_dns_rules.is_empty() {
+            if cfg["dns"].get("rules").is_none() {
+                cfg["dns"]["rules"] = json!([]);
+            }
+            if let Some(dns_rules) = cfg["dns"]["rules"].as_array_mut() {
+                // Insert explicit process DNS rules ahead of domain DNS rules.
+                let mut combined_dns = process_dns_rules;
+                combined_dns.append(dns_rules);
+                *dns_rules = combined_dns;
+            }
+        }
+        // Local-only Clash API with ephemeral port + random secret so live
+        // routing edits can flush stale TCP/UDP connections immediately
+        // without restarting sing-box or the user's apps.
+        let clash_api = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .ok()
+            .and_then(|l| l.local_addr().ok().map(|a| a.port()))
+            .map(|port| {
+                let secret = uuid::Uuid::new_v4().simple().to_string();
+                let exp = cfg
+                    .as_object_mut()
+                    .and_then(|obj| {
+                        obj.entry("experimental")
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                    });
+                if let Some(exp_obj) = exp {
+                    exp_obj.insert(
+                        "clash_api".to_string(),
+                        json!({
+                            "external_controller": format!("127.0.0.1:{port}"),
+                            "secret": secret,
+                        }),
+                    );
+                }
+                (port, secret)
+            });
         #[cfg(not(test))]
         platform::check_singbox(paths, &serde_json::to_vec(cfg)?).await?;
-        Ok(Self { dir, mode: mode.into() })
+        Ok(Self { dir, mode: mode.into(), clash_api })
     }
 
     pub(crate) async fn stage(
@@ -103,9 +147,58 @@ impl LiveRoutes {
         }
         Ok(Update(changes))
     }
+
+    /// Close active sing-box connections via the local Clash API after a brief
+    /// settle delay so sing-box's file watcher finishes reloading the updated
+    /// rule_set files. Existing apps (Discord, Spotify, browsers) reconnect
+    /// immediately on the new route without needing an app restart.
+    pub(crate) async fn close_connections(&self) {
+        #[cfg(test)]
+        {
+            let _ = &self.clash_api;
+        }
+        #[cfg(not(test))]
+        {
+            let Some((port, secret)) = &self.clash_api else {
+                return;
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let Ok(client) = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(2))
+                .build()
+            else {
+                return;
+            };
+            let url = format!("http://127.0.0.1:{port}/connections");
+            match client
+                .delete(&url)
+                .header("Authorization", format!("Bearer {secret}"))
+                .send()
+                .await
+            {
+                Ok(resp) if !resp.status().is_success() => {
+                    tracing::warn!(
+                        "live_routes: Clash API connection flush returned HTTP {}",
+                        resp.status()
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!("live_routes: Clash API connection flush skipped: {err}");
+                }
+            }
+        }
+    }
 }
 
 pub(crate) struct Update(Vec<(PathBuf, Vec<u8>, Vec<u8>)>);
+
+impl Update {
+    pub(crate) fn has_changes(&self) -> bool {
+        !self.0.is_empty()
+    }
+}
 
 // Never unlink a watched file on Windows if the replacement fails.
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> ZhubResult<()> {

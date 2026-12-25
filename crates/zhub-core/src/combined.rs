@@ -275,7 +275,10 @@ impl CaptureScope {
         }
         if !predefined.is_empty() {
             // Keep the hostname (TLS/SNI) while pinning DNS to the exact WinDivert exclusions.
-            cfg["dns"]["servers"].as_array_mut().unwrap().push(json!({
+            let servers = cfg["dns"]["servers"]
+                .as_array_mut()
+                .ok_or_else(|| ZhubError::Config("sing-box DNS servers missing".into()))?;
+            servers.push(json!({
                 "type":"hosts", "tag":"combined-peers", "predefined": predefined
             }));
             if cfg.pointer("/endpoints/0/peers").is_some() {
@@ -678,7 +681,7 @@ pub(crate) async fn prepare(
     cfg["dns"]["final"] = json!(if default_route == "vpn" { "dns" } else { "bootstrap" });
     cfg["outbounds"]
         .as_array_mut()
-        .unwrap()
+        .ok_or_else(|| ZhubError::Config("sing-box outbounds missing".into()))?
         .push(json!({"type":"direct", "tag":"bypass"}));
     add_process_rules(&mut cfg, routes, output);
 
@@ -693,17 +696,18 @@ pub(crate) async fn prepare(
             CaptureScope::for_config(&mut cfg).await?
         };
         let (relay, outbound) = crate::direct_relay::start().await?;
-        *cfg["outbounds"].as_array_mut().unwrap().last_mut().unwrap() = outbound;
+        if let Some(last) = cfg["outbounds"].as_array_mut().and_then(|arr| arr.last_mut()) {
+            *last = outbound;
+        }
         scope.bypass = Some(relay);
         scope
     };
     #[cfg(not(windows))]
     let scope = {
         // auto_redirect reserves its own marks, so use auto_route + strict_route.
-        cfg["inbounds"][1]
-            .as_object_mut()
-            .unwrap()
-            .remove("auto_redirect");
+        if let Some(tun) = cfg["inbounds"][1].as_object_mut() {
+            tun.remove("auto_redirect");
+        }
         cfg["outbounds"][0]["routing_mark"] = json!(crate::linux_fw::COMBINED_MARK);
         CaptureScope {}
     };
@@ -716,10 +720,18 @@ pub(crate) async fn prepare(
     });
     if profile.kind == "local-split" {
         // Routing-only TUN. There is no remote endpoint and no VPN DNS detour.
-        cfg["outbounds"].as_array_mut().unwrap().remove(1);
-        cfg["inbounds"].as_array_mut().unwrap().remove(0);
-        cfg["route"]["rules"].as_array_mut().unwrap().remove(0);
-        cfg["dns"]["servers"].as_array_mut().unwrap().remove(0);
+        if let Some(arr) = cfg["outbounds"].as_array_mut().filter(|a| a.len() > 1) {
+            arr.remove(1);
+        }
+        if let Some(arr) = cfg["inbounds"].as_array_mut().filter(|a| !a.is_empty()) {
+            arr.remove(0);
+        }
+        if let Some(arr) = cfg["route"]["rules"].as_array_mut().filter(|a| !a.is_empty()) {
+            arr.remove(0);
+        }
+        if let Some(arr) = cfg["dns"]["servers"].as_array_mut().filter(|a| !a.is_empty()) {
+            arr.remove(0);
+        }
         cfg["dns"]["final"] = json!("bootstrap");
     }
     Ok((cfg, scope))
@@ -732,16 +744,22 @@ pub(crate) fn add_scan_listener(cfg: &mut Value) -> ZhubResult<String> {
         .local_addr()?
         .port();
     let password = uuid::Uuid::new_v4().simple().to_string();
-    cfg["inbounds"].as_array_mut().unwrap().push(json!({
-        "type":"mixed", "tag":"strategy-check", "listen":"127.0.0.1", "listen_port":port,
-        "users":[{"username":"scan","password":password}]
-    }));
-    cfg["route"]["rules"].as_array_mut().unwrap().insert(
-        0,
-        json!({
-            "inbound":["strategy-check"],"action":"route","outbound":"direct"
-        }),
-    );
+    cfg["inbounds"]
+        .as_array_mut()
+        .ok_or_else(|| ZhubError::Config("sing-box inbounds missing".into()))?
+        .push(json!({
+            "type":"mixed", "tag":"strategy-check", "listen":"127.0.0.1", "listen_port":port,
+            "users":[{"username":"scan","password":password}]
+        }));
+    cfg["route"]["rules"]
+        .as_array_mut()
+        .ok_or_else(|| ZhubError::Config("sing-box route rules missing".into()))?
+        .insert(
+            0,
+            json!({
+                "inbound":["strategy-check"],"action":"route","outbound":"direct"
+            }),
+        );
     Ok(format!("http://scan:{password}@127.0.0.1:{port}"))
 }
 

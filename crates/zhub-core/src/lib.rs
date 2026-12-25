@@ -36,7 +36,18 @@ pub use types::*;
 /// Largest accepted local daemon request, including JSON framing and the trailing newline.
 pub const DAEMON_RPC_MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 
+/// Return the shared pure-Rust `ring` crypto provider for rustls.
+#[allow(deprecated)]
+pub(crate) fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: std::sync::OnceLock<std::sync::Arc<rustls::crypto::CryptoProvider>> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(
+        PROVIDER.get_or_init(|| std::sync::Arc::new(rustls::crypto::ring::default_provider())),
+    )
+}
+
 /// Install the pure-Rust `ring` crypto provider for rustls once per process.
+#[allow(deprecated)]
 pub fn init_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

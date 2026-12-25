@@ -48,6 +48,8 @@
   --bg-sidebar: var(--g-dark-950);
   --bg-card: var(--g-dark-850);
   --bg-elevated: var(--g-dark-800);
+  --card-opacity: 100%;
+  --card-blur: 0px;
   --bg-input: var(--g-dark-950);
   --bg-hover: rgba(237, 237, 239, 0.048);
   --bg-active: rgba(237, 237, 239, 0.08);

@@ -65,11 +65,12 @@ export function Select({
     const pad = 12;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const estimatedHeight = Math.min(options.length * 40 + 12, 280);
+    const maxCap = renderMenu ? 340 : 280;
+    const estimatedHeight = Math.min(options.length * 40 + 12, maxCap);
     const spaceBelow = vh - rect.bottom - pad;
     const spaceAbove = rect.top - pad;
     const flip = spaceBelow < Math.min(estimatedHeight, 180) && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(120, Math.min(280, (flip ? spaceAbove : spaceBelow) - gap));
+    const maxHeight = Math.max(140, Math.min(maxCap, (flip ? spaceAbove : spaceBelow) - gap));
     const width = Math.max(rect.width, 160);
     const left = Math.max(pad, Math.min(rect.left, vw - width - pad));
 
@@ -78,7 +79,7 @@ export function Select({
         ? { bottom: vh - rect.top + gap, left, width, maxHeight, flipped: true }
         : { top: rect.bottom + gap, left, width, maxHeight, flipped: false },
     );
-  }, [options.length]);
+  }, [options.length, renderMenu]);
 
   useLayoutEffect(() => {
     if (!open) {
@@ -266,7 +267,7 @@ export function Select({
             onBlur={renderMenu ? e => {
               if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget) && e.relatedTarget !== triggerRef.current) setOpen(false);
             } : undefined}
-            className="custom-scrollbar fixed z-[9999] overflow-y-auto rounded-[var(--card-radius)] bg-[var(--bg-elevated)] p-1.5"
+            className={`custom-scrollbar fixed z-[9999] overflow-y-auto rounded-[var(--card-radius)] bg-[color-mix(in_srgb,var(--bg-elevated)_84%,transparent)] backdrop-blur-xl ${renderMenu ? 'p-0' : 'p-1.5'}`}
             style={{
               top: pos.top,
               bottom: pos.bottom,

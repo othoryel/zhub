@@ -33,7 +33,7 @@ type DnsId = NonNullable<WarpGeneratorOptions['dns']>;
 type VariantId = NonNullable<WarpGeneratorOptions['variant']>;
 
 const SERVERS: { id: ServerId; labelRu: string; labelEn: string; subRu: string; subEn: string }[] = [
-  { id: 'default', labelRu: 'По умолчанию', labelEn: 'Default', subRu: '162.159.195.1:500', subEn: '162.159.195.1:500' },
+  { id: 'default', labelRu: 'По умолчанию', labelEn: 'Default', subRu: '162.159.192.1:2408', subEn: '162.159.192.1:2408' },
   { id: 'default2', labelRu: 'Альтернативный', labelEn: 'Alternative', subRu: 'engage.cloudflareclient.com:2408', subEn: 'engage.cloudflareclient.com:2408' },
   { id: 'fra1', labelRu: 'FRA #1', labelEn: 'FRA #1', subRu: '188.114.97.66:4500', subEn: '188.114.97.66:4500' },
   { id: 'fra2', labelRu: 'FRA #2', labelEn: 'FRA #2', subRu: '188.114.96.125:4500', subEn: '188.114.96.125:4500' },
@@ -174,9 +174,9 @@ export function WarpGeneratorModal({
         if (e.target === e.currentTarget && !busyVariant) onClose();
       }}
     >
-      <div className="w-full max-w-[680px] max-h-[90vh] overflow-y-auto rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl">
-        {/* Header */}
-        <div className="sticky top-0 z-10 px-5 pt-4 pb-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur space-y-3">
+      <div className="w-full max-w-[680px] max-h-[90vh] flex flex-col overflow-hidden rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl">
+        {/* Header (pinned above scroll area so content never overlaps) */}
+        <div className="shrink-0 z-10 px-5 pt-4 pb-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur space-y-3">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="w-8 h-8 rounded-[9px] flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
@@ -236,6 +236,7 @@ export function WarpGeneratorModal({
           )}
         </div>
 
+        <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar">
         {tab === 'masque' && onGenerateMasque ? (
           <div className="p-5 space-y-4">
             <div className="p-4 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 space-y-3">
@@ -544,6 +545,7 @@ export function WarpGeneratorModal({
           </div>
         </div>
         )}
+        </div>
       </div>
     </div>
   );

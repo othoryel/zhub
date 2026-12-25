@@ -1794,7 +1794,7 @@ pub fn parse_custom_endpoint_address(
     }
 
     // Strip path / query / fragment after host[:port]
-    if let Some(idx) = s.find(|c| c == '/' || c == '?' || c == '#') {
+    if let Some(idx) = s.find(['/', '?', '#']) {
         s = &s[..idx];
     }
     // Strip userinfo if accidentally pasted

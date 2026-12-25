@@ -78,8 +78,7 @@ fn legacy_ini_endpoint_is_not_a_url_and_keeps_ipv6_and_comments() {
     ] {
         let c = config().replace("192.0.2.1:4123", ep);
         let err = import_profiles_report(&c, None)
-            .err()
-            .expect("URL components must not be discarded")
+            .expect_err("URL components must not be discarded")
             .to_string();
         assert!(err.to_lowercase().contains("endpoint") && !err.contains("private-fixture-token"));
     }

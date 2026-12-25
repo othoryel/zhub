@@ -271,7 +271,7 @@ mod platform_impl {
         let conn = spawn_connection(stream);
         let (tx, rx) = oneshot::channel();
         {
-            let mut map = conn.pending.lock().expect("pending lock");
+            let mut map = conn.pending.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(0, tx);
         }
 

@@ -292,8 +292,7 @@ fn required_singbox_credentials_are_nonempty_strings_and_never_appear_in_diagnos
                 ob[field] = value;
             }
             let err = import_profiles_report(&ob.to_string(), None)
-                .err()
-                .expect("required credential");
+                .expect_err("required credential");
             let shown = err.to_string();
             assert!(shown.contains(field));
             assert!(!shown.contains(MARKER));

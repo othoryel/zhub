@@ -29,7 +29,7 @@ try {
     [void](New-Item $binaries -ItemType Directory)
     $portable = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $PortableZip).Path)
     try {
-        $inputs = @('zhub.exe', 'zhub-daemon.exe', 'tg-ws-proxy.exe')
+        $inputs = @('zhub.exe', 'tg-ws-proxy.exe')
         foreach ($file in $inputs) {
             $entry = $portable.GetEntry($file)
             if (!$entry) { throw "Missing input fixture: $file" }
@@ -38,7 +38,7 @@ try {
     } finally { $portable.Dispose() }
     # A distinct, unchanged AMD64 fixture proves this target is actually used.
     # It is a stand-in from the supplied ZIP, not a proxy that will be run.
-    [IO.File]::Copy((Join-Path $binaries 'zhub-daemon.exe'), (Join-Path $binaries 'tg-ws-proxy.exe'), $true)
+    [IO.File]::Copy((Join-Path $binaries 'zhub.exe'), (Join-Path $binaries 'tg-ws-proxy.exe'), $true)
     $originalLauncher = Join-Path $binaries 'zhub-startup.exe'
     [IO.File]::WriteAllBytes($originalLauncher, [byte[]](9,17,29))
     $originalLauncherHash = (Get-FileHash -LiteralPath $originalLauncher).Hash
@@ -74,10 +74,10 @@ OutFile "$wrongMain"
 Name "Foreign fixture"
 RequestExecutionLevel user
 SilentInstall silent
-VIProductVersion "1.3.1.0"
+VIProductVersion "1.3.2.0"
 VIAddVersionKey "ProductName" "Foreign product"
-VIAddVersionKey "ProductVersion" "1.3.1"
-VIAddVersionKey "FileVersion" "1.3.1.0"
+VIAddVersionKey "ProductVersion" "1.3.2"
+VIAddVersionKey "FileVersion" "1.3.2.0"
 VIAddVersionKey "FileDescription" "Fixture"
 VIAddVersionKey "LegalCopyright" "Fixture"
 Section
@@ -87,17 +87,17 @@ SectionEnd
     & $Makensis '/V1' $testNsi
     if ($LASTEXITCODE) { throw 'Could not compile unrelated PE fixture' }
     $wrongInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($wrongMain)
-    if ($wrongInfo.ProductName -cne 'Foreign product' -or $wrongInfo.ProductVersion -cne '1.3.1') {
+    if ($wrongInfo.ProductName -cne 'Foreign product' -or $wrongInfo.ProductVersion -cne '1.3.2') {
         throw 'Wrong-product fixture did not contain the requested PE metadata.'
     }
     $wrongTarget = Join-Path $temp 'unrelated Cargo output'
     [void](New-Item $wrongTarget -ItemType Directory)
-    foreach ($file in 'zhub-daemon.exe','tg-ws-proxy.exe'){
+    foreach ($file in 'tg-ws-proxy.exe'){
         Copy-Item -LiteralPath (Join-Path $binaries $file) -Destination (Join-Path $wrongTarget $file)
     }
     Copy-Item -LiteralPath $wrongMain -Destination (Join-Path $wrongTarget 'zhub.exe')
     $wrongZip = Join-Path $temp 'wrong-release.zip'
-    Assert-Rejected { & "$PSScriptRoot/Build-WindowsPortable.ps1" -ReleaseDir $wrongTarget -OutputPath $wrongZip -Makensis $Makensis } 'ZHub 1.3.1'
+    Assert-Rejected { & "$PSScriptRoot/Build-WindowsPortable.ps1" -ReleaseDir $wrongTarget -OutputPath $wrongZip -Makensis $Makensis } 'ZHub 1.3.2'
     if (Test-Path -LiteralPath $wrongZip) { throw 'Misidentified binary produced a portable ZIP.' }
     Copy-Item -LiteralPath $zip -Destination $wrongZip
     $edited = [IO.Compression.ZipFile]::Open($wrongZip,'Update')
@@ -105,7 +105,7 @@ SectionEnd
         $edited.GetEntry('zhub.exe').Delete()
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($edited,$wrongMain,'zhub.exe')
     } finally { $edited.Dispose() }
-    Assert-Rejected { & "$PSScriptRoot/Build-WindowsSetup.ps1" -PortableZip $wrongZip -ExpectedPortableSHA256 (Get-FileHash -LiteralPath $wrongZip).Hash -OutputPath (Join-Path $temp 'wrong-setup.exe') -WebView2Bootstrapper $wrongMain -ExpectedWebView2SHA256 ('0' * 64) } 'ZHub 1.3.1'
+    Assert-Rejected { & "$PSScriptRoot/Build-WindowsSetup.ps1" -PortableZip $wrongZip -ExpectedPortableSHA256 (Get-FileHash -LiteralPath $wrongZip).Hash -OutputPath (Join-Path $temp 'wrong-setup.exe') -WebView2Bootstrapper $wrongMain -ExpectedWebView2SHA256 ('0' * 64) } 'ZHub 1.3.2'
 
     # Catch a real, otherwise well-formed 32-bit PE accidentally staged as an x64 helper.
     [IO.File]::Copy((Join-Path $binaries 'zhub.exe'), (Join-Path $wrongTarget 'zhub.exe'), $true)
@@ -118,8 +118,8 @@ SectionEnd
     Copy-Item -LiteralPath $zip -Destination $badArch
     $edited = [IO.Compression.ZipFile]::Open($badArch,'Update')
     try {
-        $edited.GetEntry('zhub-daemon.exe').Delete()
-        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($edited,$wrongMain,'zhub-daemon.exe')
+        $edited.GetEntry('tg-ws-proxy.exe').Delete()
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($edited,$wrongMain,'tg-ws-proxy.exe')
     } finally { $edited.Dispose() }
     Assert-Rejected { & "$PSScriptRoot/Build-WindowsSetup.ps1" -PortableZip $badArch -ExpectedPortableSHA256 (Get-FileHash -LiteralPath $badArch).Hash -OutputPath (Join-Path $temp 'wrong-arch-setup.exe') -WebView2Bootstrapper $wrongMain -ExpectedWebView2SHA256 ('0' * 64) } 'AMD64'
 

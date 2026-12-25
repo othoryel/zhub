@@ -11,6 +11,7 @@ use zhub_core::{
 
 use zhub_core::DAEMON_RPC_MAX_REQUEST_BYTES as MAX_LINE_BYTES;
 const MAX_CONCURRENT_REQUESTS: usize = 16;
+const MAX_CONCURRENT_CLIENTS: usize = 64;
 const HTTP_PREFIXES: &[&[u8]] = &[
     b"GET ",
     b"POST ",
@@ -816,7 +817,7 @@ async fn stream_events<R, W>(
                     Ok(app_event) => app_event,
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::debug!("daemon event subscriber lagged by {skipped}; resyncing state");
-                        AppEvent::StateChanged(manager.get_state())
+                        AppEvent::StateChanged(Box::new(manager.get_state()))
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
@@ -963,9 +964,9 @@ mod transport {
             "version": ZHUB_VERSION,
         });
         let meta_bytes = serde_json::to_vec_pretty(&meta)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
         atomic_write_bytes(&daemon_file, &meta_bytes, true)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
 
         tracing::info!(
             "zhub-daemon v{} listening on 127.0.0.1:{} (metadata: {})",
@@ -976,6 +977,7 @@ mod transport {
 
         let shutdown = tokio::signal::ctrl_c();
         tokio::pin!(shutdown);
+        let client_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CLIENTS));
 
         loop {
             tokio::select! {
@@ -986,9 +988,15 @@ mod transport {
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, _addr)) => {
+                            let Ok(permit) = Arc::clone(&client_sem).try_acquire_owned() else {
+                                tracing::warn!("TCP client limit reached, dropping connection");
+                                drop(stream);
+                                continue;
+                            };
                             let mgr = Arc::clone(&manager);
                             let sec = Arc::clone(&secret_hex);
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 handle_client(stream, mgr, sec).await;
                             });
                         }
@@ -1252,7 +1260,13 @@ mod transport {
 
     async fn handle_client(stream: UnixStream, manager: Arc<AppManager>, expected_uid: u32) {
         let peer_ok = match stream.peer_cred() {
-            Ok(cred) => is_peer_authorized(cred.uid(), cred.gid(), expected_uid),
+            Ok(cred) => {
+                let uid = cred.uid();
+                let gid = cred.gid();
+                tokio::task::spawn_blocking(move || is_peer_authorized(uid, gid, expected_uid))
+                    .await
+                    .unwrap_or(false)
+            }
             Err(_) => false,
         };
         if !peer_ok {
@@ -1374,6 +1388,7 @@ mod transport {
         let mut sigterm = signal(SignalKind::terminate())?;
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
+        let client_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CLIENTS));
 
         loop {
             tokio::select! {
@@ -1388,8 +1403,14 @@ mod transport {
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, _addr)) => {
+                            let Ok(permit) = Arc::clone(&client_sem).try_acquire_owned() else {
+                                tracing::warn!("Unix socket client limit reached, dropping connection");
+                                drop(stream);
+                                continue;
+                            };
                             let mgr = Arc::clone(&manager);
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 handle_client(stream, mgr, expected_uid).await;
                             });
                         }

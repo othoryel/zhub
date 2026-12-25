@@ -236,7 +236,14 @@ fn validate_port_list(ports: &[String], field: &str) -> ZhubResult<Vec<PortRange
     Ok(merged)
 }
 
-fn validate_spec(spec: &LinuxFirewallSpec) -> ZhubResult<(Vec<PortRange>, Vec<PortRange>, Vec<PortRange>, Vec<PortRange>)> {
+type ValidatedFirewallPorts = (
+    Vec<PortRange>,
+    Vec<PortRange>,
+    Vec<PortRange>,
+    Vec<PortRange>,
+);
+
+fn validate_spec(spec: &LinuxFirewallSpec) -> ZhubResult<ValidatedFirewallPorts> {
     if spec.fwmark == 0 {
         return Err(ZhubError::validation(
             "fwmark",
