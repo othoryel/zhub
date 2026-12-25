@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Linux-22c55e?style=flat-square)](#install)
 [![License](https://img.shields.io/badge/License-MIT-a855f7?style=flat-square)](LICENSE)
 
-[Download v1.4.1](https://github.com/othoryel/zhub/releases/latest) · [What's new in 1.4.1](#whats-new-in-141) · [Features](#key-features) · [Install](#install) · [First connection](#first-connection) · [Changelog](CHANGELOG.md)
+[Download v1.4.2](https://github.com/othoryel/zhub/releases/latest) · [What's new in 1.4.2](#whats-new-in-142) · [Features](#key-features) · [Install](#install) · [First connection](#first-connection) · [Changelog](CHANGELOG.md)
 
 <br />
 
@@ -22,13 +22,12 @@
 
 **ZHub (ZapretHub)** brings **Zapret 2**, multi-protocol **VPN** powered by `sing-box-lx` (with native AmneziaWG 1.0–3.x and built-in **WARP/MASQUE**), and **Telegram WS Proxy** together in one fast Rust + Tauri desktop app. Assign routes per app or domain and toggle **Zapret**, **VPN**, or **Combined mode** in one click — without restarting your apps.
 
-## What's new in 1.4.1
+## What's new in 1.4.2
 
-- **Favorite VPN servers:** star your go-to servers on the **VPN** page or directly inside the **Home** server menu to pin them in a dedicated **★ Favorites** group at the top (persisted in settings and backups).
-- **Translucent modals restored:** **WARP Generator** and **VPN Spoofer (HWID)** modals once again use the translucent glass style from 1.3.1.
-- **Calm split-tunneling indicator:** on **Home**, when Direct default routing is intentionally paired with VPN app/domain rules, the notice now renders as a neutral info bar instead of an amber warning with an accidental one-click switch.
-- **Discord Rich Presence:** enabled by default on fresh installations (sensitive details such as VPN profile name and strategy remain hidden unless opted in).
-- **All 1.4.0 improvements included:** targeted Clash API connection resets, SSRF-hardened subscription proxy/fetcher, MASQUE TX backpressure with `1280` TUN MTU, unified `sing-box-lx` engine (legacy OpenVPN removed), and Windows/Linux security hardening.
+- **WireGuard and AmneziaWG** get up to 12 seconds to become ready after the local proxy opens. ZHub retries the tunnel check and keeps stale log entries out of notifications.
+- **WARP generator** adds Finland, the Netherlands, Poland, Latvia, Germany, Estonia and Russia, plus LTE options for Finland, Poland and Germany. Updated GeoHide and GeoDema DNS addresses.
+- ZHub keeps the selected regional or custom endpoint when reconnecting. Non-LTE regional servers require registration with the third-party operator linked in the generator.
+- Manage VPN application and domain rules in Apps. On Linux, restart zhub-daemon after updating to use the new generator settings.
 
 ## Key features
 
@@ -62,12 +61,12 @@
 
 | Package | File | How to run |
 | --- | --- | --- |
-| **Installer (recommended)** | `ZHub-1.4.1-Setup-x64.exe` | Run the installer — installs to `%LOCALAPPDATA%\Programs\ZHub`, creates shortcuts, and checks WebView2 Runtime if needed. |
-| **Portable** | `ZHub-1.4.1-Portable-x64.zip` | Extract the full archive to a folder and run `zhub.exe` (keep `zhub-startup.exe` beside it for optional sign-in startup). |
+| **Installer (recommended)** | `ZHub-1.4.2-Setup-x64.exe` | Run the installer — installs to `%LOCALAPPDATA%\Programs\ZHub`, creates shortcuts, and checks WebView2 Runtime if needed. |
+| **Portable** | `ZHub-1.4.2-Portable-x64.zip` | Extract the full archive to a folder and run `zhub.exe` (keep `zhub-startup.exe` beside it for optional sign-in startup). |
 
 ### Linux (x86_64 — Arch, Fedora, Debian/Ubuntu, openSUSE)
 
-Extract `ZHub-1.4.1-Linux-x86_64.tar.gz`, enter `ZHub`, and run as a regular user:
+Extract `ZHub-1.4.2-Linux-x86_64.tar.gz`, enter `ZHub`, and run as a regular user:
 
 ```bash
 bash scripts/install-linux.sh
@@ -83,13 +82,13 @@ Compare the hash with `SHA256SUMS.txt` in the release.
 
 **Windows PowerShell**
 ```powershell
-Get-FileHash .\ZHub-1.4.1-Setup-x64.exe -Algorithm SHA256
-Get-FileHash .\ZHub-1.4.1-Portable-x64.zip -Algorithm SHA256
+Get-FileHash .\ZHub-1.4.2-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\ZHub-1.4.2-Portable-x64.zip -Algorithm SHA256
 ```
 
 **Linux**
 ```bash
-sha256sum ZHub-1.4.1-Linux-x86_64.tar.gz
+sha256sum ZHub-1.4.2-Linux-x86_64.tar.gz
 ```
 
 </details>
