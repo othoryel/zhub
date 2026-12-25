@@ -907,7 +907,7 @@ mod tests {
     fn linux_teledrive_single_launch_and_autostart() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("TeleDrive.AppImage");
-        std::fs::copy("/usr/bin/yes", &path).unwrap();
+        std::fs::copy("/bin/sh", &path).unwrap();
         let hash = hex::encode(Sha256::digest(std::fs::read(&path).unwrap()));
         std::fs::write(path.with_extension("sha256"), hash).unwrap();
         let entry = root.path().join("teledrive.desktop");
@@ -925,7 +925,8 @@ mod tests {
         repair_entry(&entry, &path).unwrap();
         assert_eq!(std::fs::read_to_string(&entry).unwrap(), "Exec=custom");
         let mut external = std::process::Command::new(&path)
-            .stdout(std::process::Stdio::piped())
+            .args(["-c", "while :; do sleep 1; done"])
+            .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let detected = running(&path);
