@@ -276,10 +276,7 @@ install_deps() {
 print_optional_hints() {
   local pm="$1"
   local -a missing=()
-  command -v sing-box >/dev/null 2>&1 || missing+=("sing-box (VPN-движок 1.12+)")
-  command -v openvpn >/dev/null 2>&1 || missing+=("openvpn (OpenVPN-профили)")
-  command -v awg-quick >/dev/null 2>&1 || missing+=("amneziawg-tools (туннели AmneziaWG)")
-  command -v resolvconf >/dev/null 2>&1 || missing+=("openresolv (DNS для AmneziaWG)")
+  command -v sing-box >/dev/null 2>&1 || missing+=("sing-box-lx (VPN-движок: VLESS, WireGuard, AmneziaWG 1.0–3.x)")
 
   if [[ "${#missing[@]}" -gt 0 ]]; then
     echo ""
@@ -289,17 +286,8 @@ print_optional_hints() {
       echo "  - $item"
     done
     case "$pm" in
-      pacman)
-        echo "  Arch: sudo pacman -S openvpn openresolv  (sing-box 1.12+ и amneziawg-tools — из AUR или через GUI)"
-        ;;
-      dnf)
-        echo "  Fedora: sudo dnf install openvpn"
-        ;;
-      apt)
-        echo "  Debian/Ubuntu: sudo apt install openvpn openresolv"
-        ;;
-      zypper)
-        echo "  openSUSE: sudo zypper install openvpn"
+      pacman|dnf|apt|zypper)
+        echo "  Установите sing-box-lx через GUI: VPN → Компоненты VPN (загрузка с проверкой SHA-256)"
         ;;
     esac
   fi
@@ -346,13 +334,23 @@ do_privileged_install() {
   install -Dm644 "$ROOT/packaging/linux/zhub-daemon.socket" /etc/systemd/system/zhub-daemon.socket
 
   local nft_bin chgrp_bin
-  nft_bin="$(command -v nft || echo /usr/bin/nft)"
+  nft_bin="$(command -v nft || { [[ -x /usr/sbin/nft ]] && echo /usr/sbin/nft; } || { [[ -x /sbin/nft ]] && echo /sbin/nft; } || echo /usr/bin/nft)"
   chgrp_bin="$(command -v chgrp || echo /usr/bin/chgrp)"
   sed \
     -e "s|/usr/bin/nft|${nft_bin}|g" \
     -e "s|/usr/bin/chgrp|${chgrp_bin}|g" \
     "$ROOT/packaging/linux/zhub-daemon.service" \
     | install -Dm644 /dev/stdin /etc/systemd/system/zhub-daemon.service
+
+  if [[ -f "$ROOT/THIRD_PARTY_NOTICES.md" ]]; then
+    install -Dm644 "$ROOT/THIRD_PARTY_NOTICES.md" /usr/local/share/licenses/zhub/THIRD_PARTY_NOTICES.md
+  fi
+  for lic in "$ROOT/assets/zapret2/licenses/"*; do
+    [[ -f "$lic" ]] && install -Dm644 "$lic" "/usr/local/share/licenses/zhub/$(basename "$lic")"
+  done
+  if [[ -f "$ROOT/scripts/uninstall-linux.sh" ]]; then
+    install -Dm755 "$ROOT/scripts/uninstall-linux.sh" /usr/local/share/zhub/uninstall-linux.sh
+  fi
 
   if command -v systemd-tmpfiles >/dev/null 2>&1; then
     systemd-tmpfiles --create /etc/tmpfiles.d/zhub.conf 2>/dev/null || true
@@ -491,8 +489,8 @@ if [[ "$NEED_RUST" -eq 1 ]]; then
 
   log "Собираю Rust-бинарники (zhub, zhub-daemon и tg-ws-proxy) от имени пользователя ${TARGET_USER}..."
   # Build separately because zhub-daemon has no `custom-protocol` Cargo feature.
-  run_as_target_user env CARGO_TARGET_DIR="$BUILD_TARGET_DIR" cargo build --release --manifest-path "$ROOT/Cargo.toml" -p zhub-tauri --features custom-protocol
-  run_as_target_user env CARGO_TARGET_DIR="$BUILD_TARGET_DIR" cargo build --release --manifest-path "$ROOT/Cargo.toml" -p zhub-daemon
+  run_as_target_user env CARGO_TARGET_DIR="$BUILD_TARGET_DIR" cargo build --release --locked --manifest-path "$ROOT/Cargo.toml" -p zhub-tauri --features custom-protocol
+  run_as_target_user env CARGO_TARGET_DIR="$BUILD_TARGET_DIR" cargo build --release --locked --manifest-path "$ROOT/Cargo.toml" -p zhub-daemon
   BIN_DIR="$BUILD_TARGET_DIR/release"
 fi
 

@@ -1,6 +1,7 @@
 """Exercise package() only, never pacman, the installer, systemd, or the real binaries."""
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -14,12 +15,21 @@ NOTICES = ("THIRD_PARTY_NOTICES.md", "assets/zapret2/licenses/Flowseal-LICENSE.t
            "assets/zapret2/licenses/Zapret2-LICENSE.txt")
 
 
+def read_pkgver():
+    text = (ROOT / "packaging/arch/PKGBUILD").read_text(encoding="utf-8")
+    match = re.search(r"^pkgver=([^\s]+)", text, re.MULTILINE)
+    if not match:
+        raise AssertionError("pkgver not found in PKGBUILD")
+    return match.group(1)
+
+
 @unittest.skipUnless(BASH, "requires Bash plus GNU install (Git Bash on Windows)")
 class TestArchNotices(unittest.TestCase):
     def test_package_installs_real_source_notices(self):
+        pkgver = read_pkgver()
         with tempfile.TemporaryDirectory(prefix="zhub package fixture ") as name:
             base = Path(name)
-            source = base / "src/zhub-1.2.4"
+            source = base / f"src/zhub-{pkgver}"
             for rel in ("packaging/arch/PKGBUILD", "packaging/linux/zhub-daemon.socket",
                         "packaging/linux/zhub-daemon.service", "packaging/linux/zhub-sysusers.conf",
                         "packaging/linux/zhub-tmpfiles.conf", "packaging/linux/io.github.othoryel.zhub.policy",
@@ -31,8 +41,8 @@ class TestArchNotices(unittest.TestCase):
             out.mkdir(parents=True)
             for binary in ("zhub", "zhub-daemon", "tg-ws-proxy"):
                 (out / binary).write_text("not executable", encoding="ascii")
-            command = ('set -eu; srcdir="$(pwd)/src"; pkgdir="$(pwd)/pkg"; '
-                       '. "$srcdir/zhub-1.2.4/packaging/arch/PKGBUILD"; package')
+            command = (f'set -eu; srcdir="$(pwd)/src"; pkgdir="$(pwd)/pkg"; '
+                       f'. "$srcdir/zhub-{pkgver}/packaging/arch/PKGBUILD"; package')
             def pack():
                 return subprocess.run([BASH, "--noprofile", "--norc", "-c", command], cwd=base,
                                       capture_output=True, timeout=30, check=False)

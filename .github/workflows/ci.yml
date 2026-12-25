@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, vorflux/latest-zapret1]
+    branches: [main]
   pull_request:
     branches: [main]
 
@@ -64,6 +64,23 @@ jobs:
       - name: Build UI
         run: npm --prefix ui run build
 
+      - name: Test scripts and packaging contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$(command -v python3 || command -v python)"
+          "$PY" scripts/check-windows-contracts.py
+          "$PY" scripts/test_release_checksums.py
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            "$PY" packaging/arch/test_package_notices.py
+            bash -n scripts/install-linux.sh scripts/uninstall-linux.sh scripts/install-arch-rust.sh
+          else
+            "$PY" scripts/test_build_arch_installer.py
+            "$PY" packaging/windows/test_payload_locks.py
+            "$PY" packaging/windows/test_portable_recognition.py
+            "$PY" windows/test_launcher_exit.py
+          fi
+
       - name: Test workspace
         run: cargo test --workspace --locked
 
@@ -121,6 +138,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-on-failure: true

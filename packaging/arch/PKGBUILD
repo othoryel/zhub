@@ -24,7 +24,6 @@ makedepends=(
 )
 optdepends=(
   'sing-box: VPN engine'
-  'openvpn: OpenVPN profiles'
   'amneziawg-tools: AmneziaWG tunnels'
   'iptables-nft: fallback firewall'
   'openresolv: DNS integration for AmneziaWG'

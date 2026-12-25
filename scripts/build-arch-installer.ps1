@@ -241,7 +241,11 @@ for cmd in awk tail sha256sum tar; do
   fi
 done
 
-SELF_PATH="${BASH_SOURCE[0]}"
+SELF_PATH="${BASH_SOURCE[0]:-}"
+if [[ -z "$SELF_PATH" || ! -f "$SELF_PATH" ]]; then
+  echo "[zhub] ОШИБКА: запустите скрипт как файл, а не через stdin." >&2
+  exit 1
+fi
 MARKER_LINE="$(awk '/^__ZHUB_ARCHIVE_BELOW__$/ {print NR + 1; exit}' "$SELF_PATH")"
 if [[ -z "$MARKER_LINE" ]]; then
   echo "[zhub] ОШИБКА: повреждён установщик (не найден маркер архива)." >&2
@@ -269,9 +273,11 @@ echo "[zhub] Контрольная сумма архива проверена. 
 tar -xzf "$ARCHIVE" -C "$WORKDIR"
 rm -f "$ARCHIVE"
 
-# If launched with sudo, let the desktop user own the extracted tree so cargo/npm never run as root.
+# Keep extracted scripts/packaging owned by root:root (read-only for SUDO_USER)
+# so an unprivileged process cannot modify them while install-linux.sh runs as root.
 if [[ "$EUID" -eq 0 && -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
-  chown -R "${SUDO_USER}:" "$WORKDIR"
+  chmod 0755 "$WORKDIR"
+  chmod -R a+rX "$WORKDIR/zhub"
 fi
 
 INSTALLER="$WORKDIR/zhub/scripts/install-linux.sh"

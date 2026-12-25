@@ -36,4 +36,6 @@ def main(archive):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) != 2:
+        raise SystemExit(f'Usage: {sys.argv[0]} <path-to-flowseal-1.10.4.zip>')
     main(Path(sys.argv[1]))

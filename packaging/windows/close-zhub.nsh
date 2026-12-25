@@ -124,6 +124,7 @@ Function CloseInstalledZHub
     ${If} $3 == "zhub.exe"
     ${OrIf} $3 == "zhub-daemon.exe"
     ${OrIf} $3 == "tg-ws-proxy.exe"
+    ${OrIf} $3 == "zhub-startup.exe"
       System::Call 'kernel32::ProcessIdToSessionId(i r2, *i .r4) i.r5'
       ${If} $5 != 0
       ${AndIf} $4 == $R0

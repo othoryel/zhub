@@ -208,11 +208,27 @@ Function .onInit
   ${If} $0 != $INSTDIR
     IfFileExists "$INSTDIR\zhub.exe" check_copy
     ; A directory can contain user data even if no ZHub executable remains.
-    ; Never replace an unrelated README, helper, license or other file as new.
+    ; Allow clean reinstall when ONLY ZHub's own `data` directory is present.
     System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r1'
     ${If} $1 != -1
       System::Call 'shlwapi::PathIsDirectoryEmptyW(w "$INSTDIR") i.r1'
-      StrCmp $1 0 foreign
+      ${If} $1 == 0
+        ${If} ${FileExists} "$INSTDIR\data\*.*"
+          FindFirst $2 $3 "$INSTDIR\*.*"
+          ${DoWhile} $3 != ""
+            ${If} $3 != "."
+            ${AndIf} $3 != ".."
+            ${AndIf} $3 != "data"
+              FindClose $2
+              Goto foreign
+            ${EndIf}
+            FindNext $2 $3
+          ${Loop}
+          FindClose $2
+        ${Else}
+          Goto foreign
+        ${EndIf}
+      ${EndIf}
     ${EndIf}
   ${EndIf}
   Return

@@ -81,8 +81,17 @@ try {
     & $Makensis '/V3' "/DPAYLOAD_DIR=$scratch" "/DSETUP_OUT=$candidate" (Join-Path $PSScriptRoot 'zhub-setup.nsi')
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) { throw 'NSIS failed to build ZHub Setup.' }
     & (Join-Path $PSScriptRoot 'Test-WindowsSetup.ps1') -SetupPath $candidate -PortableZip $zip -Bootstrapper $bootstrap -SevenZip $SevenZip
-    [void](New-Item -ItemType Directory -Path (Split-Path -Parent $out) -Force)
-    [IO.File]::Copy($candidate,$out,$false)
+    $outParent = Split-Path -Parent $out
+    [void](New-Item -ItemType Directory -Path $outParent -Force)
+    $staged = Join-Path $outParent ('.zhub-setup-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::Copy($candidate, $staged, $false)
+        [IO.File]::Move($staged, $out)
+    } finally {
+        if (Test-Path -LiteralPath $staged) {
+            Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+        }
+    }
     Get-FileHash -LiteralPath $out -Algorithm SHA256
 } finally {
     $target = [IO.Path]::GetFullPath($scratch)

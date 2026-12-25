@@ -1,3 +1,4 @@
+#Requires -Version 7.0
 # Rebuild identical inputs twice. Only temp outputs are created; no installer is run.
 [CmdletBinding()]
 param(

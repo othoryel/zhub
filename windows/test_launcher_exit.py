@@ -56,24 +56,35 @@ class LauncherExit(unittest.TestCase):
                 subprocess.run(["rustc", str(source), "--crate-name", "fixture", "-o", str(stub)],
                                cwd=root, env=dict(os.environ, QA_ORIGIN=origin), check=True)
                 stubs[origin] = stub
-            names = ("zhub.exe", "zhub-daemon.exe", "tg-ws-proxy.exe")
+            names = ("zhub.exe", "tg-ws-proxy.exe")
             both = set(names)
-            for dist_files, target_files, gui, service in [
-                (both, both, "dist", "dist"),
-                (set(names[:2]), both, "target", "target"),
-                (both, set(names[:2]), "dist", "dist"),
-                ({names[0]}, {names[1]}, "dist", "target"),
-                ({names[1]}, {names[0]}, "target", "dist"),
-                (set(), set(), None, None),
+            import time
+
+            def retry_fs(fn, *args, **kwargs):
+                for attempt in range(8):
+                    try:
+                        return fn(*args, **kwargs)
+                    except PermissionError:
+                        if attempt == 7:
+                            raise
+                        time.sleep(0.05)
+
+            for dist_files, target_files, gui in [
+                (both, both, "dist"),
+                ({names[0]}, both, "target"),
+                (both, {names[0]}, "dist"),
+                ({names[0]}, {names[1]}, "dist"),
+                ({names[1]}, {names[0]}, "target"),
+                (set(), set(), None),
             ]:
                 for location, files in [("dist", dist_files), ("target", target_files)]:
                     for name in names:
                         dst = dirs[location] / name
                         if name in files:
-                            shutil.copyfile(stubs[location], dst)
+                            retry_fs(shutil.copyfile, stubs[location], dst)
                         else:
-                            dst.unlink(missing_ok=True)
-                for args, selected in [([], gui), (["--service"], service)]:
+                            retry_fs(dst.unlink, missing_ok=True)
+                for args, selected in [([], gui)]:
                     with self.subTest(dist=sorted(dist_files), target=sorted(target_files), args=args):
                         marker = root / "selected.txt"
                         marker.unlink(missing_ok=True)

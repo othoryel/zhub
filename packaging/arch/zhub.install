@@ -51,6 +51,19 @@ pre_remove() {
   if command -v nft >/dev/null 2>&1; then
     nft delete table inet zhub_zapret 2>/dev/null || true
   fi
+  for t in iptables ip6tables; do
+    if command -v "$t" >/dev/null 2>&1; then
+      for c in ZHUB_ZAPRET_OUT ZHUB_ZAPRET_IN ZHUB_ZAPRET_RAW; do
+        "$t" -D OUTPUT -j "$c" 2>/dev/null || true
+        "$t" -D INPUT -j "$c" 2>/dev/null || true
+        "$t" -t raw -D PREROUTING -j "$c" 2>/dev/null || true
+        "$t" -F "$c" 2>/dev/null || true
+        "$t" -X "$c" 2>/dev/null || true
+        "$t" -t raw -F "$c" 2>/dev/null || true
+        "$t" -t raw -X "$c" 2>/dev/null || true
+      done
+    fi
+  done
 }
 
 post_remove() {

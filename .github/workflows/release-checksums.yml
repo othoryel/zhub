@@ -48,6 +48,7 @@ jobs:
           [[ "$id" =~ ^[0-9]+$ ]]
           endpoint="repos/$GH_REPO/releases/$id"
           root="$(mktemp -d)"
+          trap 'rm -rf -- "$root"' EXIT
           mkdir "$root/assets"
           gh api "$endpoint" > "$root/release.json"
           # Download attached files only; GitHub's generated source archives are not release assets.

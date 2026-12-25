@@ -42,8 +42,9 @@ class TestArchSourcePackager(unittest.TestCase):
 
     def build(self):
         return subprocess.run(
-            [POWERSHELL, "-NoProfile", "-File", str(BUILD), "-RepoRoot", str(self.root),
-             "-OutFile", str(self.out)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(BUILD),
+             "-RepoRoot", str(self.root), "-OutFile", str(self.out)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             encoding="utf-8", errors="replace", timeout=60, check=False,
         )
 
@@ -79,6 +80,8 @@ class TestArchSourcePackager(unittest.TestCase):
                 try:
                     run = self.build()
                     self.assertNotEqual(run.returncode, 0, run.stdout)
+                    self.assertNotIn("UnauthorizedAccess", run.stdout)
+                    self.assertNotIn("Execution_Policies", run.stdout)
                     self.assertEqual(self.out.read_bytes(), old)
                     self.assertEqual(set(self.root.parent.iterdir()), {self.root, self.out})
                 finally:
