@@ -16,28 +16,28 @@ SetCompressor /SOLID lzma
 
 !define RUNKEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define PRODUCT "ZHub"
-!define VERSION "1.3.2"
+!define VERSION "1.4.0"
 !define INSTPATH "$LOCALAPPDATA\Programs\ZHub"
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZHub"
 !define WEBVIEW2 "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
 Var BackupDir
 Var StartupCheckbox
-Name "ZHub 1.3.2"
+Name "ZHub 1.4.0"
 OutFile "${SETUP_OUT}"
 InstallDir "${INSTPATH}"
 RequestExecutionLevel user
 ShowInstDetails show
 ShowUninstDetails show
-BrandingText "ZHub 1.3.2"
+BrandingText "ZHub 1.4.0"
 Icon "..\..\src-tauri\icons\icon.ico"
 UninstallIcon "..\..\src-tauri\icons\icon.ico"
 
-VIProductVersion "1.3.2.0"
+VIProductVersion "1.4.0.0"
 VIAddVersionKey /LANG=1033 "ProductName" "ZHub"
-VIAddVersionKey /LANG=1033 "ProductVersion" "1.3.2"
-VIAddVersionKey /LANG=1033 "FileVersion" "1.3.2.0"
-VIAddVersionKey /LANG=1033 "FileDescription" "ZHub 1.3.2 Setup"
+VIAddVersionKey /LANG=1033 "ProductVersion" "1.4.0"
+VIAddVersionKey /LANG=1033 "FileVersion" "1.4.0.0"
+VIAddVersionKey /LANG=1033 "FileDescription" "ZHub 1.4.0 Setup"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "ZHub contributors"
 
 !define MUI_ABORTWARNING
@@ -243,9 +243,9 @@ check_copy:
   GetDLLVersion "$INSTDIR\zhub.exe" $1 $2
   IfErrors foreign
   ; GetDLLVersion returns major and minor packed in the high DWORD.
-  ; Allow 1.0, 1.1, 1.2 and 1.3; the exact README signature is still checked below.
+  ; Allow 1.0, 1.1, 1.2, 1.3 and 1.4; the exact README signature is still checked below.
   IntCmpU $1 65536 0 foreign 0
-  IntCmpU $1 65539 0 0 foreign
+  IntCmpU $1 65540 0 0 foreign
   ; Check the PE's own product identity as well as the surrounding layout.
   ; Read version resources only: do not load or run the candidate image.
   System::Call 'version::GetFileVersionInfoSizeW(w "$INSTDIR\zhub.exe", p 0) i.r3'
@@ -280,6 +280,7 @@ resource_done:
   FileClose $1
   StrCmp $2 "ZHub 1.0.3-preview for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.1.3 for Windows 10/11 x64$\r$\n" confirm
+  StrCmp $2 "ZHub 1.4.0 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.3.2 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.3.1 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.3.0 for Windows 10/11 x64$\r$\n" confirm
@@ -291,6 +292,7 @@ resource_done:
   StrCmp $2 "ZHub 1.1 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.0.3-preview for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.1.3 for Windows 10/11 x64$\n" confirm
+  StrCmp $2 "ZHub 1.4.0 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.3.2 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.3.1 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.3.0 for Windows 10/11 x64$\n" confirm
@@ -409,8 +411,8 @@ install_runtime:
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   Delete "$SMPROGRAMS\Маршрутизация.lnk"
   CreateShortCut "$SMPROGRAMS\ZHub.lnk" "$INSTDIR\zhub.exe"
-  WriteRegStr HKCU "${ARP}" "DisplayName" "ZHub 1.3.2"
-  WriteRegStr HKCU "${ARP}" "DisplayVersion" "1.3.2"
+  WriteRegStr HKCU "${ARP}" "DisplayName" "ZHub 1.4.0"
+  WriteRegStr HKCU "${ARP}" "DisplayVersion" "1.4.0"
   WriteRegStr HKCU "${ARP}" "DisplayIcon" "$INSTDIR\zhub.exe"
   WriteRegStr HKCU "${ARP}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${ARP}" "UninstallString" '"$INSTDIR\Uninstall.exe"'

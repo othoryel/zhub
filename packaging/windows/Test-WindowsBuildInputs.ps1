@@ -74,10 +74,10 @@ OutFile "$wrongMain"
 Name "Foreign fixture"
 RequestExecutionLevel user
 SilentInstall silent
-VIProductVersion "1.3.2.0"
+VIProductVersion "1.4.0.0"
 VIAddVersionKey "ProductName" "Foreign product"
-VIAddVersionKey "ProductVersion" "1.3.2"
-VIAddVersionKey "FileVersion" "1.3.2.0"
+VIAddVersionKey "ProductVersion" "1.4.0"
+VIAddVersionKey "FileVersion" "1.4.0.0"
 VIAddVersionKey "FileDescription" "Fixture"
 VIAddVersionKey "LegalCopyright" "Fixture"
 Section
@@ -87,7 +87,7 @@ SectionEnd
     & $Makensis '/V1' $testNsi
     if ($LASTEXITCODE) { throw 'Could not compile unrelated PE fixture' }
     $wrongInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($wrongMain)
-    if ($wrongInfo.ProductName -cne 'Foreign product' -or $wrongInfo.ProductVersion -cne '1.3.2') {
+    if ($wrongInfo.ProductName -cne 'Foreign product' -or $wrongInfo.ProductVersion -cne '1.4.0') {
         throw 'Wrong-product fixture did not contain the requested PE metadata.'
     }
     $wrongTarget = Join-Path $temp 'unrelated Cargo output'
@@ -97,7 +97,7 @@ SectionEnd
     }
     Copy-Item -LiteralPath $wrongMain -Destination (Join-Path $wrongTarget 'zhub.exe')
     $wrongZip = Join-Path $temp 'wrong-release.zip'
-    Assert-Rejected { & "$PSScriptRoot/Build-WindowsPortable.ps1" -ReleaseDir $wrongTarget -OutputPath $wrongZip -Makensis $Makensis } 'ZHub 1.3.2'
+    Assert-Rejected { & "$PSScriptRoot/Build-WindowsPortable.ps1" -ReleaseDir $wrongTarget -OutputPath $wrongZip -Makensis $Makensis } 'ZHub 1.4.0'
     if (Test-Path -LiteralPath $wrongZip) { throw 'Misidentified binary produced a portable ZIP.' }
     Copy-Item -LiteralPath $zip -Destination $wrongZip
     $edited = [IO.Compression.ZipFile]::Open($wrongZip,'Update')
@@ -105,7 +105,7 @@ SectionEnd
         $edited.GetEntry('zhub.exe').Delete()
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($edited,$wrongMain,'zhub.exe')
     } finally { $edited.Dispose() }
-    Assert-Rejected { & "$PSScriptRoot/Build-WindowsSetup.ps1" -PortableZip $wrongZip -ExpectedPortableSHA256 (Get-FileHash -LiteralPath $wrongZip).Hash -OutputPath (Join-Path $temp 'wrong-setup.exe') -WebView2Bootstrapper $wrongMain -ExpectedWebView2SHA256 ('0' * 64) } 'ZHub 1.3.2'
+    Assert-Rejected { & "$PSScriptRoot/Build-WindowsSetup.ps1" -PortableZip $wrongZip -ExpectedPortableSHA256 (Get-FileHash -LiteralPath $wrongZip).Hash -OutputPath (Join-Path $temp 'wrong-setup.exe') -WebView2Bootstrapper $wrongMain -ExpectedWebView2SHA256 ('0' * 64) } 'ZHub 1.4.0'
 
     # Catch a real, otherwise well-formed 32-bit PE accidentally staged as an x64 helper.
     [IO.File]::Copy((Join-Path $binaries 'zhub.exe'), (Join-Path $wrongTarget 'zhub.exe'), $true)

@@ -46,8 +46,8 @@ try {
         }
     } finally { $portable.Dispose() }
     $ver = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $scratch 'zhub.exe'))
-    if ($ver.ProductName -ine 'zhub' -or $ver.ProductVersion -notin @('1.3.2','1.3.2.0')) {
-        throw 'Expected ZHub 1.3.2 product metadata in zhub.exe.'
+    if ($ver.ProductName -ine 'zhub' -or $ver.ProductVersion -notin @('1.4.0','1.4.0.0')) {
+        throw 'Expected ZHub 1.4.0 product metadata in zhub.exe.'
     }
 
     foreach ($name in 'zhub.exe','tg-ws-proxy.exe') {
@@ -77,7 +77,7 @@ try {
         }
         [IO.File]::SetLastWriteTimeUtc($bootstrap, $epoch.UtcDateTime)
     }
-    $candidate = Join-Path $scratch 'ZHub-1.3.2-Setup-x64.exe'
+    $candidate = Join-Path $scratch 'ZHub-1.4.0-Setup-x64.exe'
     & $Makensis '/V3' "/DPAYLOAD_DIR=$scratch" "/DSETUP_OUT=$candidate" (Join-Path $PSScriptRoot 'zhub-setup.nsi')
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) { throw 'NSIS failed to build ZHub Setup.' }
     & (Join-Path $PSScriptRoot 'Test-WindowsSetup.ps1') -SetupPath $candidate -PortableZip $zip -Bootstrapper $bootstrap -SevenZip $SevenZip
