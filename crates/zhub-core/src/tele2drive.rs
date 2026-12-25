@@ -925,7 +925,8 @@ mod tests {
         repair_entry(&entry, &path).unwrap();
         assert_eq!(std::fs::read_to_string(&entry).unwrap(), "Exec=custom");
         let mut external = std::process::Command::new(&path)
-            .args(["-c", "while :; do sleep 1; done"])
+            .args(["-c", "read _"])
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
@@ -933,7 +934,12 @@ mod tests {
         external.kill().unwrap();
         external.wait().unwrap();
         assert!(detected);
+        std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, "#!/bin/sh\nsleep 1\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         assert_eq!(launch(&path), Err("integrity"));
         std::fs::write(
             path.with_extension("sha256"),
