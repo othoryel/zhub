@@ -2,14 +2,14 @@
 
 # Сборка ZHub
 
-Чтобы установить готовую версию, откройте [релизы](https://github.com/othoryel/zhub/releases). Для работы с кодом потребуется Git, стабильный Rust с Cargo и Node.js с npm. Все команды после клонирования выполняйте из корня проекта.
+Чтобы установить готовую версию, откройте [релизы](https://github.com/othoryel/zhub/releases). Для работы с кодом потребуется Git, стабильный Rust с Cargo и Node.js 24 с npm. Все команды после клонирования выполняйте из корня проекта.
 
 ```bash
 git clone https://github.com/othoryel/zhub.git
 cd zhub
 ```
 
-Для сборки используйте архив исходников ZHub 1.1 из этого комплекта.
+Для сборки используйте актуальные исходники ZHub 1.3.2.
 
 ## Windows x64
 
@@ -20,12 +20,12 @@ npm.cmd --prefix ui ci
 .\windows\build-rust.ps1
 ```
 
-Скрипт собирает интерфейс, запускает тесты Rust и копирует `zhub.exe` и `zhub-daemon.exe` в папку `dist`. Приложение запускается через `dist\zhub.exe`. Инструкция по [сборке установщика NSIS](../packaging/windows/README.md) относится к ветке `main`.
+Скрипт собирает интерфейс, запускает тесты Rust и копирует `zhub.exe` и `tg-ws-proxy.exe` в папку `dist`. Приложение запускается через `dist\zhub.exe`. Инструкция по [сборке установщика NSIS](../packaging/windows/README.md) относится к ветке `main`.
 
-## Arch Linux x86_64
+## Linux x86_64
 
 ```bash
-bash scripts/install-arch-rust.sh
+bash scripts/install-linux.sh
 ```
 
 Запускайте скрипт от обычного пользователя. Он установит зависимости, соберёт интерфейс и Rust, затем запросит права для установки файлов и службы systemd. Программы устанавливаются в `/usr/local/bin`, конфигурация хранится в `/etc/zhub`, данные в `/var/lib/zhub`.
@@ -46,7 +46,7 @@ bash scripts/install-arch-rust.sh
 npm --prefix ui ci
 npm --prefix ui test
 npm --prefix ui run build
-cargo test --locked -p zhub-core -p zhub-daemon
+cargo test --workspace --locked
 ```
 
 Для просмотра интерфейса в браузере выполните `npm --prefix ui run dev` и откройте адрес из терминала. В этом режиме приложение использует тестовые данные. Для проверки реальных маршрутов нужна нативная сборка.

@@ -4,7 +4,7 @@
 
 On the **VPN** page, select **From file**, choose a text profile and check that its contents appear in the form. Change the group name if needed, then select **Import**. Choosing a file fills the form; it does not connect the VPN.
 
-- ZHub reads UTF-8 files and UTF-16 LE/BE files with a byte-order mark (BOM). The extension does not determine the format: a supported text profile can be named `work.conf`, `profile.ovpn`, `export.vpn` or have no extension.
+- ZHub reads UTF-8 files and UTF-16 LE/BE files with a byte-order mark (BOM). The extension does not determine the format: a supported text profile can be named `work.conf`, `export.vpn`, `config.json` or have no extension.
 - The file picker reads up to 16 MiB of source bytes. An empty file or malformed text marked with a BOM will not fill the form. If the export uses another text encoding, save a **copy** as UTF-8 and try again. Renaming a ZIP or another binary file to `.conf` does not convert it.
 - If the dialog opened but you saw an error after choosing the file, check that error **before** selecting Import. A file that cannot be read will not replace text already in the form.
 - If every profile is rejected because of a format error, the text and name stay in the form so you can correct them. If some profiles were accepted, review the rejected entries and do not import the successful ones again.

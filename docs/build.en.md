@@ -2,14 +2,14 @@
 
 # Build ZHub
 
-For a ready-to-use download, see [release 1.0](https://github.com/othoryel/zhub/releases). To work on the code, install Git, stable Rust with Cargo and Node.js with npm. Run the remaining commands from the repository root.
+For a ready-to-use download, see [releases](https://github.com/othoryel/zhub/releases). To work on the code, install Git, stable Rust with Cargo and Node.js 24 with npm. Run the remaining commands from the repository root.
 
 ```bash
 git clone https://github.com/othoryel/zhub.git
 cd zhub
 ```
 
-Use the ZHub 1.1 source archive distributed with this build.
+Use the ZHub 1.3.2 source tree.
 
 ## Windows x64
 
@@ -20,12 +20,12 @@ npm.cmd --prefix ui ci
 .\windows\build-rust.ps1
 ```
 
-The script builds the UI, runs the Rust tests and copies `zhub.exe` and `zhub-daemon.exe` to `dist`. Start the app with `dist\zhub.exe`. The [NSIS installer instructions](../packaging/windows/README.md) apply to the `main` branch.
+The script builds the UI, runs the Rust tests and copies `zhub.exe` and `tg-ws-proxy.exe` to `dist`. Start the app with `dist\zhub.exe`. The [NSIS installer instructions](../packaging/windows/README.md) apply to the `main` branch.
 
-## Arch Linux x86_64
+## Linux x86_64
 
 ```bash
-bash scripts/install-arch-rust.sh
+bash scripts/install-linux.sh
 ```
 
 Run the script as your regular user. It installs dependencies, builds the UI and Rust binaries, then requests elevated permissions to install the files and configure systemd. Binaries go in `/usr/local/bin`, configuration in `/etc/zhub` and data in `/var/lib/zhub`.
@@ -46,7 +46,7 @@ Check the service with `systemctl status zhub-daemon.service`. The `--skip-deps`
 npm --prefix ui ci
 npm --prefix ui test
 npm --prefix ui run build
-cargo test --locked -p zhub-core -p zhub-daemon
+cargo test --workspace --locked
 ```
 
 Run `npm --prefix ui run dev` to preview the interface in a browser. Open the URL printed in your terminal. The preview uses demo data. Use the native build to test real traffic.

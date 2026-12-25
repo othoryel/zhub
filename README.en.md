@@ -18,14 +18,14 @@
 
 </div>
 
-**ZHub (ZapretHub)** brings **Zapret 2**, **VPN** (`sing-box`, AmneziaWG, OpenVPN, WARP/MASQUE), and **Telegram WS Proxy** together in one clean desktop app. Assign routes per app or domain and toggle Zapret, VPN, or combined mode in one click.
+**ZHub (ZapretHub)** brings **Zapret 2**, **VPN** (`sing-box`, AmneziaWG, WARP/MASQUE), and **Telegram WS Proxy** together in one clean desktop app. Assign routes per app or domain and toggle Zapret, VPN, or combined mode in one click.
 
 ## Key features
 
 | Feature | Description |
 | --- | --- |
 | **Zapret 2 + auto-scan** | Quick and full DPI strategy discovery, built-in Flowseal presets, and an interactive config editor. |
-| **Multi-protocol VPN** | Supports `sing-box` (VLESS, VMess, Trojan, Shadowsocks, Hysteria2, WireGuard, AmneziaWG), OpenVPN, and built-in WARP/MASQUE generation. |
+| **Multi-protocol VPN** | Supports `sing-box` (VLESS, VMess, Trojan, Shadowsocks, Hysteria2, WireGuard, AmneziaWG) and built-in WARP/MASQUE generation. |
 | **Per-app & domain routing** | Route apps and domains via VPN, Zapret, or Direct with live rule application and no app restarts. |
 | **Telegram WS Proxy** | Built-in proxy for desktop and phone over local Wi-Fi with QR code and one-click connect. |
 | **Diagnostics & game fixes** | Service checks (DNS, TCP, TLS), Site Doctor, auto-fix, and presets for Discord, games, and Twitch 1080p. |
