@@ -291,15 +291,152 @@ fn apply_linux_pdeathsig(cmd: &mut Command) {
                 return Err(std::io::Error::last_os_error());
             }
             if libc::getppid() != parent_pid {
-                libc::raise(libc::SIGTERM);
+                // `_exit` is async-signal-safe and bypasses any SIGTERM handler
+                // inherited from the parent process (e.g. Tokio's signal-hook).
+                libc::_exit(128 + libc::SIGTERM);
             }
             Ok(())
         });
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+mod persistent_spawner {
+    use std::io;
+    use std::process::{Child, Command};
+    use std::sync::{mpsc, Mutex};
+
+    struct SpawnRequest {
+        cmd: Command,
+        prepare: fn(&mut Command),
+        reply: mpsc::Sender<io::Result<Child>>,
+    }
+
+    type SpawnerSlot = (u64, Option<(u64, mpsc::Sender<SpawnRequest>)>);
+
+    pub(super) struct PersistentSpawner {
+        slot: Mutex<SpawnerSlot>,
+        name: &'static str,
+    }
+
+    pub(super) fn deliver_or_reap(
+        reply: mpsc::Sender<io::Result<Child>>,
+        result: io::Result<Child>,
+    ) {
+        if let Err(mpsc::SendError(Ok(mut orphan))) = reply.send(result) {
+            let _ = orphan.kill();
+            let _ = orphan.wait();
+        }
+    }
+
+    impl PersistentSpawner {
+        pub(super) const fn new(name: &'static str) -> Self {
+            Self {
+                slot: Mutex::new((0, None)),
+                name,
+            }
+        }
+
+        fn ensure_sender(&self) -> io::Result<(u64, mpsc::Sender<SpawnRequest>)> {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((gen_id, tx)) = guard.1.as_ref() {
+                return Ok((*gen_id, tx.clone()));
+            }
+            let (tx, rx) = mpsc::channel::<SpawnRequest>();
+            std::thread::Builder::new()
+                .name(self.name.to_string())
+                .spawn(move || {
+                    while let Ok(req) = rx.recv() {
+                        let SpawnRequest {
+                            mut cmd,
+                            prepare,
+                            reply,
+                        } = req;
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                            move || {
+                                prepare(&mut cmd);
+                                let spawned = cmd.spawn();
+                                // Drop Command (and its parent-side Stdio FDs) before
+                                // waking the caller.
+                                drop(cmd);
+                                spawned
+                            },
+                        ))
+                        .unwrap_or_else(|_| {
+                            Err(io::Error::other("persistent child spawner panicked"))
+                        });
+                        deliver_or_reap(reply, result);
+                    }
+                })?;
+            guard.0 = guard.0.wrapping_add(1);
+            let gen_id = guard.0;
+            guard.1 = Some((gen_id, tx.clone()));
+            Ok((gen_id, tx))
+        }
+
+        fn clear_if_generation(&self, gen_id: u64) {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.1.as_ref().is_some_and(|(g, _)| *g == gen_id) {
+                guard.1 = None;
+            }
+        }
+
+        pub(super) fn spawn(
+            &self,
+            cmd: Command,
+            prepare: fn(&mut Command),
+        ) -> io::Result<Child> {
+            let (gen_id, tx) = self.ensure_sender()?;
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if tx
+                .send(SpawnRequest {
+                    cmd,
+                    prepare,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                self.clear_if_generation(gen_id);
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "persistent child spawner channel closed",
+                ));
+            }
+            match reply_rx.recv() {
+                Ok(res) => res,
+                Err(_) => {
+                    self.clear_if_generation(gen_id);
+                    Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "persistent child spawner disconnected before replying",
+                    ))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_PDEATHSIG_SPAWNER: persistent_spawner::PersistentSpawner =
+    persistent_spawner::PersistentSpawner::new("zhub-spawner");
+
+/// Spawn a long-lived child on Linux with `PR_SET_PDEATHSIG(SIGTERM)` from a
+/// process-lifetime helper thread.
+///
+/// On Linux, `PR_SET_PDEATHSIG` fires when the *spawning thread* exits, not
+/// when the parent process exits. Spawning directly from a Tokio
+/// `spawn_blocking` thread (10s default keep-alive) or any short-lived thread
+/// would therefore send `SIGTERM` to `sing-box`/`nfqws`/`nfqws2` as soon as
+/// that worker thread is reaped.
+#[cfg(target_os = "linux")]
+fn spawn_with_linux_pdeathsig(cmd: Command) -> std::io::Result<std::process::Child> {
+    LINUX_PDEATHSIG_SPAWNER.spawn(cmd, apply_linux_pdeathsig)
+}
+
 #[cfg(all(not(windows), not(target_os = "linux")))]
-fn apply_linux_pdeathsig(_cmd: &mut Command) {}
+fn spawn_with_linux_pdeathsig(mut cmd: Command) -> std::io::Result<std::process::Child> {
+    cmd.spawn()
+}
 
 /// Returns the software loopback adapter alias on Windows (e.g.
 /// `"Loopback Pseudo-Interface 1"`), queried via IP Helper so localized

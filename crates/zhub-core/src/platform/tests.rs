@@ -885,3 +885,383 @@ nameserver invalid-ip
         assert!(!args_use_tcp_timestamps(&[s("--dpi-desync-fooling=badseq")]));
         assert!(!args_use_tcp_timestamps(&[s("--lua-desync=multisplit:pos=1")]));
     }
+
+    struct KillChildOnDrop(Option<std::process::Child>);
+    impl KillChildOnDrop {
+        fn new(child: std::process::Child) -> Self {
+            Self(Some(child))
+        }
+        fn as_mut(&mut self) -> &mut std::process::Child {
+            self.0.as_mut().expect("child still present")
+        }
+        fn take(&mut self) -> std::process::Child {
+            self.0.take().expect("child still present")
+        }
+    }
+    impl Drop for KillChildOnDrop {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_spawner_uses_single_immortal_thread_across_ephemeral_and_tokio_blocking_callers() {
+        const CHILD: &str = "ZHUB_TEST_PERSISTENT_SPAWNER_STDIN_EOF";
+        if std::env::var_os(CHILD).is_some() {
+            std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).unwrap();
+            return;
+        }
+
+        static SPAWNER: persistent_spawner::PersistentSpawner =
+            persistent_spawner::PersistentSpawner::new("zhub-test-spawn");
+        static LAST_SPAWN_TID: std::sync::Mutex<Option<std::thread::ThreadId>> =
+            std::sync::Mutex::new(None);
+
+        fn record_tid(_cmd: &mut Command) {
+            *LAST_SPAWN_TID.lock().unwrap() = Some(std::thread::current().id());
+        }
+
+        let make_cmd = || {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "platform::tests::persistent_spawner_uses_single_immortal_thread_across_ephemeral_and_tokio_blocking_callers",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd
+        };
+
+        // 1. Spawn from a short-lived std::thread and join it.
+        let caller_tid_1 = std::thread::spawn({
+            let cmd = make_cmd();
+            move || {
+                let tid = std::thread::current().id();
+                let child = SPAWNER.spawn(cmd, record_tid).unwrap();
+                (tid, child)
+            }
+        })
+        .join()
+        .unwrap();
+        let mut child_1 = KillChildOnDrop::new(caller_tid_1.1);
+        let spawner_tid_1 = LAST_SPAWN_TID.lock().unwrap().unwrap();
+        assert_ne!(spawner_tid_1, caller_tid_1.0);
+        assert!(child_1.as_mut().try_wait().unwrap().is_none());
+
+        // 2. Spawn from tokio::task::spawn_blocking on a runtime with a short
+        //    keep-alive, wait past keep-alive, and drop the runtime completely.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_keep_alive(Duration::from_millis(50))
+            .enable_all()
+            .build()
+            .unwrap();
+        let (caller_tid_2, child_2_raw) = rt
+            .block_on(async {
+                tokio::task::spawn_blocking(move || {
+                    let tid = std::thread::current().id();
+                    let child = SPAWNER.spawn(make_cmd(), record_tid).unwrap();
+                    (tid, child)
+                })
+                .await
+            })
+            .unwrap();
+        let mut child_2 = KillChildOnDrop::new(child_2_raw);
+        let spawner_tid_2 = LAST_SPAWN_TID.lock().unwrap().unwrap();
+        assert_ne!(spawner_tid_2, caller_tid_2);
+        assert_eq!(spawner_tid_1, spawner_tid_2);
+        std::thread::sleep(Duration::from_millis(150));
+        drop(rt);
+        assert!(child_2.as_mut().try_wait().unwrap().is_none());
+
+        // 3. A panic inside `prepare` must not kill the persistent spawner thread.
+        let panic_res = SPAWNER.spawn(make_cmd(), |_| panic!("simulated prepare panic"));
+        assert!(panic_res.is_err());
+        let mut child_3 = KillChildOnDrop::new(SPAWNER.spawn(make_cmd(), record_tid).unwrap());
+        let spawner_tid_3 = LAST_SPAWN_TID.lock().unwrap().unwrap();
+        assert_eq!(spawner_tid_1, spawner_tid_3);
+        assert!(child_3.as_mut().try_wait().unwrap().is_none());
+
+        for mut guard in [child_1, child_2, child_3] {
+            let mut child = guard.take();
+            drop(child.stdin.take());
+            assert!(child.wait().unwrap().success());
+        }
+    }
+
+    #[test]
+    fn persistent_spawner_reaps_child_when_reply_channel_is_closed() {
+        use std::io::Read;
+
+        const CHILD: &str = "ZHUB_TEST_ORPHAN_REAP_SLEEP";
+        if std::env::var_os(CHILD).is_some() {
+            // Do not read stdin so dropping the handle without kill() cannot exit early.
+            std::thread::sleep(Duration::from_secs(15));
+            std::process::exit(0);
+        }
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "platform::tests::persistent_spawner_reaps_child_when_reply_channel_is_closed",
+        ])
+        .env(CHILD, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut child = cmd.spawn().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(rx);
+        let started = std::time::Instant::now();
+        // Must kill and wait the child promptly without waiting out the 15s sleep.
+        persistent_spawner::deliver_or_reap(tx, Ok(child));
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "deliver_or_reap did not terminate orphan child promptly"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_pdeathsig_child_arms_sigterm_and_survives_caller_and_tokio_blocking_exit() {
+        use std::io::{BufRead, BufReader, Write};
+
+        const CHILD: &str = "ZHUB_TEST_LINUX_PDEATHSIG_ARMED";
+        const SENTINEL: &str = "ZHUB_PDEATHSIG_ARMED";
+        if std::env::var_os(CHILD).is_some() {
+            let mut sig: libc::c_int = 0;
+            let rc = unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, &mut sig as *mut libc::c_int) };
+            if rc != 0 || sig != libc::SIGTERM {
+                std::process::exit(42);
+            }
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "\n{SENTINEL}").unwrap();
+            out.flush().unwrap();
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            // Exit directly so libtest does not write its summary to a closed stdout pipe.
+            std::process::exit(0);
+        }
+
+        let make_cmd = || {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "platform::tests::linux_pdeathsig_child_arms_sigterm_and_survives_caller_and_tokio_blocking_exit",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+            cmd
+        };
+
+        let assert_armed = |child: &mut std::process::Child| {
+            let stdout = child.stdout.take().expect("piped stdout");
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let mut armed = false;
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).unwrap() {
+                    0 => break,
+                    _ if line.trim() == SENTINEL => {
+                        armed = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(armed, "child did not confirm PR_SET_PDEATHSIG == SIGTERM");
+        };
+
+        // Case A: Spawned from a short-lived std::thread that exits immediately.
+        let mut child_thread = KillChildOnDrop::new(
+            std::thread::spawn({
+                let cmd = make_cmd();
+                move || spawn_with_linux_pdeathsig(cmd).unwrap()
+            })
+            .join()
+            .unwrap(),
+        );
+        assert_armed(child_thread.as_mut());
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            child_thread.as_mut().try_wait().unwrap().is_none(),
+            "child died after ephemeral caller thread exited"
+        );
+
+        // Case B: Spawned from tokio::task::spawn_blocking whose worker thread
+        // expires past thread_keep_alive and whose runtime is then dropped.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_keep_alive(Duration::from_millis(50))
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut child_tokio = KillChildOnDrop::new(
+            rt.block_on(async {
+                tokio::task::spawn_blocking(move || {
+                    spawn_with_linux_pdeathsig(make_cmd()).unwrap()
+                })
+                .await
+            })
+            .unwrap(),
+        );
+        assert_armed(child_tokio.as_mut());
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            child_tokio.as_mut().try_wait().unwrap().is_none(),
+            "child died after Tokio blocking thread keep-alive expired"
+        );
+        drop(rt);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            child_tokio.as_mut().try_wait().unwrap().is_none(),
+            "child died after Tokio runtime was dropped"
+        );
+
+        for mut guard in [child_thread, child_tokio] {
+            let mut child = guard.take();
+            drop(child.stdin.take());
+            assert!(child.wait().unwrap().success());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_pdeathsig_terminates_grandchild_when_parent_process_is_sigkilled() {
+        use std::io::{BufRead, BufReader, Write};
+
+        const ROLE: &str = "ZHUB_TEST_LINUX_PDEATHSIG_SIGKILL_ROLE";
+        const PID_PREFIX: &str = "ZHUB_GRANDCHILD_PID=";
+        match std::env::var(ROLE).as_deref() {
+            Ok("grandchild") => {
+                // Do not read stdin so pipe EOF cannot mask PR_SET_PDEATHSIG.
+                std::thread::sleep(Duration::from_secs(15));
+                std::process::exit(0);
+            }
+            Ok("helper") => {
+                let mut cmd = Command::new(std::env::current_exe().unwrap());
+                cmd.args([
+                    "--exact",
+                    "platform::tests::linux_pdeathsig_terminates_grandchild_when_parent_process_is_sigkilled",
+                    "--nocapture",
+                ])
+                .env(ROLE, "grandchild")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+                let grandchild = std::thread::spawn(move || spawn_with_linux_pdeathsig(cmd).unwrap())
+                    .join()
+                    .unwrap();
+                let mut out = std::io::stdout().lock();
+                writeln!(out, "\n{PID_PREFIX}{}", grandchild.id()).unwrap();
+                out.flush().unwrap();
+                std::thread::sleep(Duration::from_secs(15));
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+
+        struct KillPidOnDrop(Option<i32>);
+        impl Drop for KillPidOnDrop {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+
+        let mut helper = KillChildOnDrop::new(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "platform::tests::linux_pdeathsig_terminates_grandchild_when_parent_process_is_sigkilled",
+                    "--nocapture",
+                ])
+                .env(ROLE, "helper")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = helper.as_mut().stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let mut grandchild_pid = None;
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).unwrap() {
+                0 => break,
+                _ => {
+                    if let Some(raw) = line.trim().strip_prefix(PID_PREFIX) {
+                        grandchild_pid = Some(
+                            raw.parse::<i32>()
+                                .expect("helper printed non-numeric grandchild PID"),
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        let grandchild_pid = grandchild_pid.expect("helper did not print grandchild PID");
+        let mut grandchild_guard = KillPidOnDrop(Some(grandchild_pid));
+
+        let is_pid_gone_or_zombie = |pid: i32| -> bool {
+            let gone = unsafe { libc::kill(pid, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            if gone {
+                return true;
+            }
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|stat| {
+                    stat.rsplit(") ")
+                        .next()
+                        .and_then(|rest| rest.chars().next())
+                        == Some('Z')
+                })
+                .unwrap_or(true)
+        };
+
+        // Grandchild must still be alive (not exited or zombie) after helper's spawning thread exited.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !is_pid_gone_or_zombie(grandchild_pid),
+            "grandchild PID {grandchild_pid} exited or became zombie before parent SIGKILL"
+        );
+
+        // SIGKILL the helper parent process; kernel must terminate the grandchild via PR_SET_PDEATHSIG.
+        let mut helper_child = helper.take();
+        let _ = helper_child.kill();
+        let _ = helper_child.wait();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut terminated = false;
+        while std::time::Instant::now() < deadline {
+            if is_pid_gone_or_zombie(grandchild_pid) {
+                terminated = true;
+                grandchild_guard.0 = None;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(
+            terminated,
+            "grandchild PID {grandchild_pid} survived parent process SIGKILL"
+        );
+    }
