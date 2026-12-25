@@ -156,23 +156,6 @@ async fn dispatch_rpc_inner(manager: &Arc<AppManager>, req: RpcRequest) -> RpcRe
             let quick = param_bool(&params, "quick").unwrap_or(false);
             RpcResponse::from_result(id, manager.run_failover(strategy_id, force, quick).await)
         }
-        "apply_strategy" => match param_str(&params, "strategy_id").or_else(|| param_str(&params, "id")) {
-            Some(strategy_id) => {
-                let force = param_bool(&params, "force").unwrap_or(true);
-                RpcResponse::from_result(id, manager.run_failover(Some(strategy_id), force, false).await)
-            }
-            None => RpcResponse::err(id, "missing required string parameter 'strategy_id'"),
-        },
-        "set_zapret_engine" => match param_str(&params, "engine").or_else(|| param_str(&params, "zapret_engine")) {
-            Some(engine) => RpcResponse::from_result(
-                id,
-                manager.update_settings(SettingsPatch {
-                    zapret_engine: Some(engine),
-                    ..Default::default()
-                }),
-            ),
-            None => RpcResponse::err(id, "missing required string parameter 'engine'"),
-        },
         "cancel_scan" => RpcResponse::from_result(id, manager.cancel_scan().await),
         "undo_strategy" => RpcResponse::from_result(id, manager.undo_strategy().await),
         "get_zapret_config" => {
@@ -548,95 +531,6 @@ async fn dispatch_rpc_inner(manager: &Arc<AppManager>, req: RpcRequest) -> RpcRe
                 ),
             }
         }
-        "toggle_favorite_service" => {
-            match param_str(&params, "service_id").or_else(|| param_str(&params, "id")) {
-                Some(service_id) => {
-                    let mut list = manager.get_state().favorite_services;
-                    if let Some(pos) = list.iter().position(|s| s == &service_id) {
-                        list.remove(pos);
-                    } else {
-                        list.push(service_id);
-                    }
-                    RpcResponse::from_result(
-                        id,
-                        manager.update_settings(SettingsPatch {
-                            favorite_services: Some(list),
-                            ..Default::default()
-                        }),
-                    )
-                }
-                None => RpcResponse::err(id, "missing required string parameter 'service_id'"),
-            }
-        }
-        "toggle_favorite_strategy" => {
-            match param_str(&params, "strategy_id").or_else(|| param_str(&params, "id")) {
-                Some(strategy_id) => {
-                    let mut list = manager.get_state().favorite_strategies;
-                    if let Some(pos) = list.iter().position(|s| s == &strategy_id) {
-                        list.remove(pos);
-                    } else {
-                        list.push(strategy_id);
-                    }
-                    RpcResponse::from_result(
-                        id,
-                        manager.update_settings(SettingsPatch {
-                            favorite_strategies: Some(list),
-                            ..Default::default()
-                        }),
-                    )
-                }
-                None => RpcResponse::err(id, "missing required string parameter 'strategy_id'"),
-            }
-        }
-        "add_custom_domain" => match param_str(&params, "domain") {
-            Some(domain) => {
-                let mut list = manager.get_state().custom_domains;
-                let cleaned = domain.trim().to_string();
-                if !cleaned.is_empty() && !list.iter().any(|d| d.eq_ignore_ascii_case(&cleaned)) {
-                    list.push(cleaned);
-                }
-                RpcResponse::from_result(
-                    id,
-                    manager.update_settings(SettingsPatch {
-                        custom_domains: Some(list),
-                        ..Default::default()
-                    }),
-                )
-            }
-            None => RpcResponse::err(id, "missing required string parameter 'domain'"),
-        },
-        "remove_custom_domain" => match param_str(&params, "domain") {
-            Some(domain) => {
-                let cleaned = domain.trim();
-                let mut list = manager.get_state().custom_domains;
-                list.retain(|d| !d.eq_ignore_ascii_case(cleaned));
-                RpcResponse::from_result(
-                    id,
-                    manager.update_settings(SettingsPatch {
-                        custom_domains: Some(list),
-                        ..Default::default()
-                    }),
-                )
-            }
-            None => RpcResponse::err(id, "missing required string parameter 'domain'"),
-        },
-        "set_monitored_services" => {
-            let services_val = params
-                .get("services")
-                .or_else(|| params.get("monitored_services"))
-                .cloned();
-            match services_val.and_then(|v| serde_json::from_value::<Vec<String>>(v).ok()) {
-                Some(services) => RpcResponse::from_result(
-                    id,
-                    manager.update_settings(SettingsPatch {
-                        monitored_services: Some(services),
-                        ..Default::default()
-                    }),
-                ),
-                None => RpcResponse::err(id, "missing required string array parameter 'services'"),
-            }
-        }
-        "clear_history" => RpcResponse::from_result(id, manager.clear_history()),
         "check_strategy_updates" => RpcResponse::from_result(
             id,
             Ok::<_, String>(manager.check_strategy_updates().await),
@@ -1062,9 +956,13 @@ mod transport {
     }
 
     fn read_owner_uid() -> Option<u32> {
-        if let Ok(val) = std::env::var("ZHUB_OWNER_UID") {
-            if let Ok(uid) = val.trim().parse::<u32>() {
-                return Some(uid);
+        // Ignore user-supplied ZHUB_OWNER_UID when running as root.
+        let is_root = unsafe { libc::geteuid() == 0 };
+        if !is_root {
+            if let Ok(val) = std::env::var("ZHUB_OWNER_UID") {
+                if let Ok(uid) = val.trim().parse::<u32>() {
+                    return Some(uid);
+                }
             }
         }
         std::fs::read_to_string(OWNER_UID_FILE)
@@ -1239,7 +1137,7 @@ mod transport {
             return Ok(None);
         }
 
-        // Prevent child processes (nfqws2, sing-box, openvpn, nft) from inheriting
+        // Prevent child processes (nfqws2, sing-box, nft) from inheriting
         // the systemd socket-activation listener FD.
         let fd_flags = unsafe { libc::fcntl(SD_LISTEN_FDS_START, libc::F_GETFD) };
         if fd_flags < 0 {
@@ -1567,38 +1465,29 @@ mod tests {
         assert_eq!(mgr.get_state().combined_rules[0].route, "vpn");
         assert_eq!(mgr.get_state().default_route, "direct");
 
-        let fav = dispatch_rpc(
+        let settings_patch = dispatch_rpc(
             &mgr,
             RpcRequest {
                 id: json!(6),
-                method: "toggle_favorite_service".to_string(),
-                params: json!({"service_id": "steam"}),
+                method: "update_settings".to_string(),
+                params: json!({"patch": {"favorite_services": ["steam"], "custom_domains": ["example.org"]}}),
             },
         )
         .await;
-        assert!(fav.ok);
+        assert!(settings_patch.ok);
 
-        let domain_add = dispatch_rpc(
-            &mgr,
-            RpcRequest {
-                id: json!(7),
-                method: "add_custom_domain".to_string(),
-                params: json!({"domain": "example.org"}),
-            },
-        )
-        .await;
-        assert!(domain_add.ok);
-
-        let cleared = dispatch_rpc(
-            &mgr,
-            RpcRequest {
-                id: json!(8),
-                method: "clear_history".to_string(),
-                params: json!({}),
-            },
-        )
-        .await;
-        assert!(cleared.ok);
+        for removed in ["toggle_favorite_service", "add_custom_domain", "clear_history"] {
+            let resp = dispatch_rpc(
+                &mgr,
+                RpcRequest {
+                    id: json!(7),
+                    method: removed.to_string(),
+                    params: json!({}),
+                },
+            )
+            .await;
+            assert!(!resp.ok, "orphaned RPC {removed} should be removed");
+        }
 
         let sync_missing = dispatch_rpc(
             &mgr,

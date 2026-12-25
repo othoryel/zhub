@@ -59,29 +59,42 @@ async fn run() -> Result<(), Box<dyn Error>> {
         let _ = shutdown_tx.send(());
     });
 
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    let term_sig = terminate_signal();
+    tokio::pin!(term_sig);
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.tick().await;
+
     loop {
         tokio::select! {
             _ = &mut shutdown_rx => break,
-            _ = tokio::signal::ctrl_c() => break,
-            _ = terminate_signal() => break,
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+            _ = &mut ctrl_c => break,
+            _ = &mut term_sig => break,
+            _ = interval.tick() => {
                 let status = runtime.status(&settings);
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "event": "stats",
-                        "running": status.running,
-                        "active_connections": status.active_connections,
-                        "total_connections": status.total_connections,
-                        "ws_connections": status.ws_connections,
-                        "cf_connections": status.cf_connections,
-                        "tcp_connections": status.tcp_connections,
-                        "bytes_up": status.bytes_up,
-                        "bytes_down": status.bytes_down,
-                        "last_error": status.last_error,
-                    })
-                );
-                io::stdout().flush()?;
+                let mut line = serde_json::json!({
+                    "event": "stats",
+                    "running": status.running,
+                    "active_connections": status.active_connections,
+                    "total_connections": status.total_connections,
+                    "ws_connections": status.ws_connections,
+                    "cf_connections": status.cf_connections,
+                    "tcp_connections": status.tcp_connections,
+                    "bytes_up": status.bytes_up,
+                    "bytes_down": status.bytes_down,
+                    "last_error": status.last_error,
+                })
+                .to_string();
+                line.push('\n');
+                let write_res = tokio::task::spawn_blocking(move || -> io::Result<()> {
+                    let mut out = io::stdout().lock();
+                    out.write_all(line.as_bytes())?;
+                    out.flush()
+                })
+                .await
+                .map_err(|e| io::Error::other(format!("stdout task failed: {e}")))?;
+                write_res?;
                 if !status.running {
                     break;
                 }
@@ -95,10 +108,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
 #[cfg(unix)]
 async fn terminate_signal() {
-    if let Ok(mut signal) =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-    {
-        signal.recv().await;
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut signal) => {
+            signal.recv().await;
+        }
+        Err(_) => {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
