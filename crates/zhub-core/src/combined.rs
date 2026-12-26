@@ -432,6 +432,146 @@ async fn resolve_host_direct_udp(host: &str) -> Vec<std::net::IpAddr> {
     Vec::new()
 }
 
+/// Applies pre-resolved VPN peer IPs to a sing-box config:
+/// 1) excludes them from TUN `route_exclude_address` so `strict_route` never traps
+///    UDP/QUIC (Hysteria2/TUIC/WireGuard) packets back into `zh-tun`, and
+/// 2) pins domain names in a `"vpn-peers"` hosts resolver when no `domain_resolver`
+///    is already set, preventing Linux `systemd-resolved` DNS loops at tunnel startup.
+pub(crate) fn apply_pinned_vpn_peers(
+    cfg: &mut Value,
+    peer_ips: &[std::net::IpAddr],
+    predefined: &serde_json::Map<String, Value>,
+) {
+    if !peer_ips.is_empty() {
+        if let Some(inbounds) = cfg.get_mut("inbounds").and_then(Value::as_array_mut) {
+            if let Some(tun) = inbounds
+                .iter_mut()
+                .find(|ib| ib.get("type").and_then(Value::as_str) == Some("tun"))
+                .and_then(Value::as_object_mut)
+            {
+                let arr = tun
+                    .entry("route_exclude_address".to_string())
+                    .or_insert_with(|| json!([]));
+                if let Some(list) = arr.as_array_mut() {
+                    for ip in peer_ips {
+                        let cidr = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
+                        if !list.iter().any(|v| v.as_str() == Some(cidr.as_str())) {
+                            list.push(json!(cidr));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !predefined.is_empty() {
+        let is_endpoint = cfg.pointer("/endpoints/0/peers").is_some();
+        let has_resolver = if is_endpoint {
+            cfg.pointer("/endpoints/0/domain_resolver").is_some()
+        } else {
+            cfg.pointer("/outbounds/1/domain_resolver").is_some()
+        };
+        if !has_resolver {
+            let mut inserted = false;
+            if let Some(servers) = cfg.pointer_mut("/dns/servers").and_then(Value::as_array_mut) {
+                if !servers
+                    .iter()
+                    .any(|s| s.get("tag").and_then(Value::as_str) == Some("vpn-peers"))
+                {
+                    servers.push(json!({
+                        "type": "hosts",
+                        "tag": "vpn-peers",
+                        "predefined": predefined,
+                    }));
+                }
+                inserted = true;
+            }
+            if inserted {
+                if is_endpoint {
+                    cfg["endpoints"][0]["domain_resolver"] = json!("vpn-peers");
+                } else if cfg.pointer("/outbounds/1").is_some() {
+                    cfg["outbounds"][1]["domain_resolver"] = json!("vpn-peers");
+                }
+            }
+        }
+    }
+}
+
+/// Best-effort pre-resolution and TUN exclusion of the VPN server peer(s)
+/// before `sing-box` starts its TUN interface.
+pub(crate) async fn pin_and_exclude_vpn_peers(cfg: &mut Value) -> Vec<std::net::IpAddr> {
+    use std::{collections::BTreeSet, net::IpAddr, time::Duration};
+    let hosts: Vec<String> =
+        if let Some(peers) = cfg.pointer("/endpoints/0/peers").and_then(Value::as_array) {
+            peers
+                .iter()
+                .filter_map(|p| p["address"].as_str().map(str::to_owned))
+                .collect()
+        } else {
+            cfg.pointer("/outbounds/1/server")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .into_iter()
+                .collect()
+        };
+    if hosts.is_empty() || hosts.len() > 16 {
+        return Vec::new();
+    }
+
+    let mut all_ips = BTreeSet::new();
+    let mut predefined = serde_json::Map::new();
+    for raw_host in hosts {
+        let host = raw_host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+        if host.is_empty() {
+            continue;
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if !ip.is_loopback() && !ip.is_unspecified() {
+                all_ips.insert(ip);
+            }
+            continue;
+        }
+        let mut addrs: BTreeSet<IpAddr> = BTreeSet::new();
+        if let Ok(Ok(resolved)) = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::lookup_host((host, 0)),
+        )
+        .await
+        {
+            addrs.extend(
+                resolved
+                    .map(|s| s.ip())
+                    .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+                    .take(8),
+            );
+        }
+        if addrs.is_empty() {
+            addrs.extend(
+                resolve_host_direct_udp(host)
+                    .await
+                    .into_iter()
+                    .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+                    .take(8),
+            );
+        }
+        if addrs.is_empty() {
+            if let Some(cached) = cached_peer_ips(host) {
+                addrs.extend(cached);
+            }
+        } else {
+            store_cached_peer_ips(host, &addrs);
+        }
+        if !addrs.is_empty() {
+            all_ips.extend(&addrs);
+            predefined.insert(host.to_ascii_lowercase(), json!(addrs));
+        }
+    }
+
+    let peer_ips: Vec<IpAddr> = all_ips.into_iter().collect();
+    apply_pinned_vpn_peers(cfg, &peer_ips, &predefined);
+    peer_ips
+}
+
 pub(crate) fn local_profile() -> VpnProfileSecret {
     VpnProfileSecret {
         id: String::new(),
@@ -1347,5 +1487,66 @@ mod tests {
         assert!(!render_nftables_script(&LinuxFirewallSpec::default())
             .unwrap()
             .contains("0x20000000"));
+    }
+
+    #[test]
+    fn apply_pinned_vpn_peers_excludes_tun_and_pins_hosts_resolver_for_hysteria2() {
+        let profile = VpnProfileSecret {
+            id: "hy2-pl".to_string(),
+            name: "Poland Hy2".to_string(),
+            kind: "hysteria2".to_string(),
+            outbound: Some(json!({
+                "type": "hysteria2",
+                "server": "pl.hy2.example.com",
+                "server_port": 443,
+                "password": "secret",
+                "tls": { "enabled": true, "server_name": "pl.hy2.example.com" }
+            })),
+            endpoint: None,
+            awg_config: None,
+            source_url: None,
+            source_group: None,
+            awg_junk: None,
+            dns_server: None,
+            warp_routing: None,
+        };
+        let mut cfg = vpn_only(&profile, vec![], vec![], "vpn").unwrap();
+        let ip: std::net::IpAddr = "198.51.100.42".parse().unwrap();
+        let mut predefined = serde_json::Map::new();
+        predefined.insert("pl.hy2.example.com".to_string(), json!(["198.51.100.42"]));
+        apply_pinned_vpn_peers(&mut cfg, &[ip], &predefined);
+
+        let excluded = cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ib| ib["type"] == "tun")
+            .unwrap()["route_exclude_address"]
+            .as_array()
+            .unwrap();
+        assert!(excluded.iter().any(|v| v.as_str() == Some("198.51.100.42/32")));
+        assert_eq!(cfg["outbounds"][1]["domain_resolver"], "vpn-peers");
+        let hosts_srv = cfg["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["tag"] == "vpn-peers")
+            .expect("vpn-peers hosts server");
+        assert_eq!(hosts_srv["predefined"]["pl.hy2.example.com"], json!(["198.51.100.42"]));
+
+        if let Some(bin) = std::env::var_os("ZHUB_TEST_SING_BOX") {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("hy2-pinned.json");
+            std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+            assert!(
+                std::process::Command::new(bin)
+                    .args(["check", "-c"])
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "sing-box check failed for pinned hysteria2 config"
+            );
+        }
     }
 }

@@ -253,12 +253,18 @@ pub fn build_singbox_config(
         "inbound": ["hub-check"],
         "server": "dns"
     });
+    let bootstrap_dns = if cfg!(target_os = "linux") {
+        // Avoid systemd-resolved D-Bus loops under strict_route TUN on Linux.
+        json!({ "type": "local", "tag": "bootstrap", "prefer_go": true })
+    } else {
+        json!({ "type": "local", "tag": "bootstrap" })
+    };
     cfg.insert(
         "dns".to_string(),
         json!({
             "servers": [
                 primary_dns,
-                { "type": "local", "tag": "bootstrap" }
+                bootstrap_dns
             ],
             "rules": [hub_check_dns_rule],
             "final": dns_final

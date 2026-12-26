@@ -297,6 +297,79 @@ fn starts_with_node_link(text: &str) -> bool {
     SCHEME_START_RE.is_match(text) || text.lines().any(|l| is_http_proxy_uri(l.trim()))
 }
 
+/// Parses Hysteria2 port-hopping specs (`20000-30000`, `20000:30000`, `443,20000-30000`,
+/// or `/`-separated Clash lists) into sing-box `server_ports` strings (`"start:end"`).
+pub(super) fn parse_hysteria2_ports(raw: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for part in raw.split([',', '/']).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((a, b)) = part.split_once('-').or_else(|| part.split_once(':')) {
+            let start: u16 = a.trim().parse().ok()?;
+            let end: u16 = b.trim().parse().ok()?;
+            if start == 0 || end == 0 || start > end {
+                return None;
+            }
+            out.push(format!("{start}:{end}"));
+        } else {
+            let port: u16 = part.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+            out.push(format!("{port}:{port}"));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Normalizes a Hysteria2 hop interval (e.g. `"30"`, `"30s"`, `"1m"`) to a sing-box duration.
+pub(super) fn parse_hop_interval(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = s.parse::<u64>() {
+        return (secs >= 5).then(|| format!("{secs}s"));
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower
+        .strip_suffix('s')
+        .or_else(|| lower.strip_suffix('m'))
+        .and_then(|n| n.parse::<u64>().ok())
+        .is_some_and(|n| n > 0)
+    {
+        return Some(lower);
+    }
+    None
+}
+
+/// Parses a Hysteria2 `pinSHA256` / SHA-256 certificate pin (`sha256/<b64>` or 64-char hex,
+/// optionally colon-separated) into standard base64 for sing-box `certificate_public_key_sha256`.
+pub(super) fn parse_pin_sha256_b64(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let body = s
+        .strip_prefix("sha256/")
+        .or_else(|| s.strip_prefix("SHA256/"))
+        .or_else(|| s.strip_prefix("sha256:"))
+        .or_else(|| s.strip_prefix("SHA256:"))
+        .unwrap_or(s)
+        .trim();
+    let hex_clean: String = body.chars().filter(|&c| c != ':').collect();
+    if hex_clean.len() == 64 && hex_clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let bytes = hex::decode(&hex_clean).ok()?;
+        if bytes.len() == 32 {
+            return Some(STANDARD.encode(bytes));
+        }
+    }
+    if let Ok(bytes) = decode64_bytes(body) {
+        if bytes.len() == 32 {
+            return Some(STANDARD.encode(bytes));
+        }
+    }
+    None
+}
+
 fn parse_mbps_u32(raw: &str) -> Option<u32> {
     let cleaned = raw
         .trim()
@@ -956,6 +1029,26 @@ fn parse_link(raw_link: &str) -> ZhubResult<VpnProfileSecret> {
                         "obfs-password requires obfs=salamander",
                     ));
                 }
+                if let Some(mport) = q_get(&q, &["mport", "ports"]).and_then(parse_hysteria2_ports) {
+                    out.insert("server_ports".to_string(), json!(mport));
+                }
+                if let Some(hop) = q_get(&q, &["hop_interval", "hop-interval", "hopinterval"])
+                    .and_then(parse_hop_interval)
+                {
+                    out.insert("hop_interval".to_string(), json!(hop));
+                }
+                if let Some(up) = q_get(&q, &["upmbps", "up_mbps", "up"])
+                    .and_then(parse_mbps_u32)
+                    .filter(|&v| v > 0)
+                {
+                    out.insert("up_mbps".to_string(), json!(up));
+                }
+                if let Some(down) = q_get(&q, &["downmbps", "down_mbps", "down"])
+                    .and_then(parse_mbps_u32)
+                    .filter(|&v| v > 0)
+                {
+                    out.insert("down_mbps".to_string(), json!(down));
+                }
                 tls = true;
                 name = frag_name;
             }
@@ -1254,6 +1347,11 @@ fn parse_link(raw_link: &str) -> ZhubResult<VpnProfileSecret> {
                 "reality".to_string(),
                 json!({ "enabled": true, "public_key": pbk, "short_id": sid }),
             );
+        }
+        if let Some(pin) = q_get(&q, &["pinsha256", "pin_sha256", "pin-sha256"])
+            .and_then(parse_pin_sha256_b64)
+        {
+            tls_obj.insert("certificate_public_key_sha256".to_string(), json!([pin]));
         }
         out.insert("tls".to_string(), Value::Object(tls_obj));
     }

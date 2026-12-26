@@ -429,6 +429,49 @@ pub(super) fn convert_xray_outbound(ob: &Map<String, Value>, fallback_name: &str
             out.insert("server".to_string(), json!(server));
             out.insert("server_port".to_string(), json!(port));
             out.insert("password".to_string(), json!(pw));
+            if let Some(m) = hs {
+                if let Some(obfs_pw) = m
+                    .get("obfs")
+                    .and_then(|v| v.as_object())
+                    .filter(|o| {
+                        o.get("type")
+                            .and_then(|t| t.as_str())
+                            .is_some_and(|t| t.eq_ignore_ascii_case("salamander"))
+                    })
+                    .and_then(|o| o.get("password"))
+                    .and_then(|p| p.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    out.insert(
+                        "obfs".to_string(),
+                        json!({ "type": "salamander", "password": obfs_pw }),
+                    );
+                }
+                if let Some(up) = m
+                    .get("up")
+                    .or_else(|| m.get("up_mbps"))
+                    .and_then(|v| {
+                        v.as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .or_else(|| v.as_str().and_then(parse_mbps_u32))
+                    })
+                    .filter(|&v| v > 0)
+                {
+                    out.insert("up_mbps".to_string(), json!(up));
+                }
+                if let Some(down) = m
+                    .get("down")
+                    .or_else(|| m.get("down_mbps"))
+                    .and_then(|v| {
+                        v.as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .or_else(|| v.as_str().and_then(parse_mbps_u32))
+                    })
+                    .filter(|&v| v > 0)
+                {
+                    out.insert("down_mbps".to_string(), json!(down));
+                }
+            }
             "hysteria2".to_string()
         }
         other => {
@@ -528,6 +571,74 @@ pub(super) fn convert_xray_outbound(ob: &Map<String, Value>, fallback_name: &str
             out.insert("tls".to_string(), Value::Object(tls_obj));
         }
 
+        // Parse Xray streamSettings.finalmask (e.g. salamander, udphop, xicmp).
+        // Supported Hysteria2 masks map to sing-box fields; unsupported masks
+        // (such as XICMP / XDNS / mKCP masks) are rejected explicitly instead of
+        // silently importing a broken profile that fails with 502 Bad Gateway.
+        if let Some(fm) = stream.get("finalmask").and_then(|v| v.as_object()) {
+            for (layer, items) in [("udp", fm.get("udp")), ("tcp", fm.get("tcp"))] {
+                let Some(arr) = items.and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                for mask in arr {
+                    let Some(mobj) = mask.as_object() else {
+                        continue;
+                    };
+                    let mtype = mobj
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if mtype.is_empty() || mtype == "none" {
+                        continue;
+                    }
+                    let msettings = mobj.get("settings").and_then(|v| v.as_object());
+                    if kind == "hysteria2" && layer == "udp" && mtype == "salamander" {
+                        let pw = msettings
+                            .and_then(|s| s.get("password"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                ZhubError::validation(
+                                    "xray.finalmask",
+                                    "salamander finalmask missing password",
+                                )
+                            })?;
+                        out.insert(
+                            "obfs".to_string(),
+                            json!({ "type": "salamander", "password": pw }),
+                        );
+                    } else if kind == "hysteria2" && layer == "udp" && mtype == "udphop" {
+                        if let Some(ports) = msettings
+                            .and_then(|s| s.get("port").or_else(|| s.get("ports")))
+                            .and_then(|v| v.as_str())
+                            .and_then(super::parse_hysteria2_ports)
+                        {
+                            out.insert("server_ports".to_string(), json!(ports));
+                        }
+                        if let Some(iv) = msettings
+                            .and_then(|s| s.get("interval"))
+                            .and_then(|v| {
+                                v.as_u64()
+                                    .map(|n| format!("{n}s"))
+                                    .or_else(|| v.as_str().and_then(super::parse_hop_interval))
+                            })
+                        {
+                            out.insert("hop_interval".to_string(), json!(iv));
+                        }
+                    } else {
+                        return Err(ZhubError::validation(
+                            "xray.finalmask",
+                            format!(
+                                "unsupported Xray finalmask '{mtype}' (not supported by sing-box)"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
         let net = stream
             .get("network")
             .and_then(|v| v.as_str())
@@ -581,6 +692,13 @@ pub(super) fn convert_xray_outbound(ob: &Map<String, Value>, fallback_name: &str
                 apply_transport(&mut out, &q)?;
             }
         }
+    }
+
+    if kind == "hysteria2" && !out.contains_key("tls") {
+        out.insert(
+            "tls".to_string(),
+            json!({ "enabled": true, "server_name": server }),
+        );
     }
 
     let tag_name = ob
@@ -1496,6 +1614,36 @@ pub(super) fn parse_clash_yaml_proxies(
                     }
                     out.insert("obfs".into(), json!({"type": "salamander", "password": key}));
                 }
+                if let Some(ports) = m
+                    .get("ports")
+                    .or_else(|| m.get("mport"))
+                    .and_then(|v| super::parse_hysteria2_ports(v))
+                {
+                    out.insert("server_ports".to_string(), json!(ports));
+                }
+                if let Some(hop) = m
+                    .get("hop-interval")
+                    .or_else(|| m.get("hop_interval"))
+                    .and_then(|v| super::parse_hop_interval(v))
+                {
+                    out.insert("hop_interval".to_string(), json!(hop));
+                }
+                if let Some(up) = m
+                    .get("up")
+                    .or_else(|| m.get("up-speed"))
+                    .and_then(|v| parse_mbps_u32(v))
+                    .filter(|&v| v > 0)
+                {
+                    out.insert("up_mbps".to_string(), json!(up));
+                }
+                if let Some(down) = m
+                    .get("down")
+                    .or_else(|| m.get("down-speed"))
+                    .and_then(|v| parse_mbps_u32(v))
+                    .filter(|&v| v > 0)
+                {
+                    out.insert("down_mbps".to_string(), json!(down));
+                }
                 kind = "hysteria2";
             }
             "hysteria" => {
@@ -1850,6 +1998,13 @@ pub(super) fn parse_clash_yaml_proxies(
                     "reality".to_string(),
                     json!({ "enabled": true, "public_key": pbk, "short_id": sid }),
                 );
+            }
+            if let Some(pin) = m
+                .get("fingerprint")
+                .or_else(|| m.get("pinsha256"))
+                .and_then(|v| super::parse_pin_sha256_b64(v))
+            {
+                tls_obj.insert("certificate_public_key_sha256".to_string(), json!([pin]));
             }
             out.insert("tls".to_string(), Value::Object(tls_obj));
         }
@@ -2948,5 +3103,81 @@ proxies:
         assert_eq!(profiles.len(), 1);
         let ob = profiles[0].outbound.as_ref().expect("outbound");
         assert_eq!(ob["tls"]["server_name"], "sni.example.com");
+    }
+
+    #[test]
+    fn hysteria2_links_clash_and_xray_preserve_ports_pin_salamander_and_reject_xicmp() {
+        let pin_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let hy2_uri = format!(
+            "hy2://pass123@hy.example.com:443?sni=cdn.example.com&mport=20000-30000,40000&hop_interval=30&upmbps=50&downmbps=100&obfs=salamander&obfs-password=obfpw&pinSHA256={pin_hex}#PL"
+        );
+        let p = super::parse_link(&hy2_uri).expect("hy2 link");
+        let ob = p.outbound.as_ref().expect("outbound");
+        assert_eq!(ob["server_ports"], json!(["20000:30000", "40000:40000"]));
+        assert_eq!(ob["hop_interval"], "30s");
+        assert_eq!(ob["up_mbps"], 50);
+        assert_eq!(ob["down_mbps"], 100);
+        assert_eq!(ob["obfs"]["type"], "salamander");
+        assert_eq!(ob["obfs"]["password"], "obfpw");
+        assert!(ob["tls"]["certificate_public_key_sha256"]
+            .as_array()
+            .is_some_and(|a| a.len() == 1));
+
+        // Clash YAML hysteria2 preserves ports, hop-interval, up/down, and SHA-256 pin
+        let yaml = format!(
+            "proxies:\n  - name: PL-Hy2\n    type: hysteria2\n    server: hy.example.com\n    port: 443\n    ports: 20000-30000\n    hop-interval: 45\n    up: 80 Mbps\n    down: 200 Mbps\n    password: auth\n    obfs: salamander\n    obfs-password: secret\n    fingerprint: {pin_hex}\n"
+        );
+        let (profiles, rejected) = parse_clash_yaml_proxies(&yaml).unwrap();
+        assert!(rejected.is_empty(), "{rejected:?}");
+        let cob = profiles[0].outbound.as_ref().unwrap();
+        assert_eq!(cob["server_ports"], json!(["20000:30000"]));
+        assert_eq!(cob["hop_interval"], "45s");
+        assert_eq!(cob["up_mbps"], 80);
+        assert_eq!(cob["down_mbps"], 200);
+        assert!(cob["tls"]["certificate_public_key_sha256"]
+            .as_array()
+            .is_some_and(|a| a.len() == 1));
+
+        // Xray JSON hysteria2 maps finalmask salamander + udphop and ensures tls.enabled
+        let xray_hy2 = serde_json::json!({
+            "tag": "PL-Xray-Hy2",
+            "protocol": "hysteria",
+            "settings": { "address": "hy.example.com", "port": 443 },
+            "streamSettings": {
+                "hysteriaSettings": { "auth": "pw123", "up": "60 Mbps", "down": "150 Mbps" },
+                "finalmask": {
+                    "udp": [
+                        { "type": "salamander", "settings": { "password": "maskpw" } },
+                        { "type": "udphop", "settings": { "port": "30000-35000", "interval": 30 } }
+                    ]
+                }
+            }
+        });
+        let xprof = convert_xray_outbound(xray_hy2.as_object().unwrap(), "")
+            .expect("xray hy2")
+            .expect("some");
+        let xob = xprof.outbound.as_ref().unwrap();
+        assert_eq!(xob["obfs"]["type"], "salamander");
+        assert_eq!(xob["obfs"]["password"], "maskpw");
+        assert_eq!(xob["server_ports"], json!(["30000:35000"]));
+        assert_eq!(xob["hop_interval"], "30s");
+        assert_eq!(xob["up_mbps"], 60);
+        assert_eq!(xob["down_mbps"], 150);
+        assert_eq!(xob["tls"]["enabled"], true);
+
+        // Xray JSON with unsupported XICMP finalmask must be rejected explicitly
+        let xray_xicmp = serde_json::json!({
+            "tag": "PL | XICMP",
+            "protocol": "hysteria",
+            "settings": { "address": "hy.example.com", "port": 443 },
+            "streamSettings": {
+                "hysteriaSettings": { "auth": "pw123" },
+                "finalmask": {
+                    "udp": [{ "type": "xicmp", "settings": {} }]
+                }
+            }
+        });
+        let err = convert_xray_outbound(xray_xicmp.as_object().unwrap(), "").unwrap_err();
+        assert!(err.to_string().contains("xicmp"), "unexpected err: {err}");
     }
 }

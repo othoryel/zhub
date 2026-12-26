@@ -1551,6 +1551,11 @@ impl AppManager {
                 if let Some(ref mut sc) = scope {
                     sc.add_peers(tunnel.peer_ips());
                 }
+            } else if profile.kind != "local-split" && awg_obf.is_none() && profile.awg_junk.is_none() && !cfg!(test) {
+                // Pre-resolve and exclude VPN server IPs from TUN route table + pin
+                // hostnames in sing-box's hosts resolver so Linux strict_route /
+                // systemd-resolved never loops Hysteria2/QUIC/VPN peer traffic.
+                let _ = crate::combined::pin_and_exclude_vpn_peers(&mut cfg).await;
             }
             #[cfg(test)]
             let use_native_awg = false;
@@ -1744,7 +1749,8 @@ impl AppManager {
                 Err(_) => break if ru { "тайм-аут" } else { "timeout" }.to_owned(),
             };
             // A fast 502 during QUIC setup must not exhaust the probe window in 300 ms.
-            if (!wireguard && kind != "hysteria2" && attempts >= 2) || Instant::now() + delay >= deadline {
+            let quic = matches!(kind, "hysteria2" | "hysteria" | "tuic");
+            if (!wireguard && !quic && attempts >= 2) || Instant::now() + delay >= deadline {
                 break error;
             }
             sleep(delay).await;
