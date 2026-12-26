@@ -1,5 +1,11 @@
 # История изменений
 
+## 1.4.5 — Windows и Linux
+
+- **Windows (без мигающих консолей).** Фоновые проверки конфликтующих процессов, служб и системного прокси переведены с `tasklist.exe`, `sc.exe` и `reg.exe` на нативные Win32 API (`CreateToolhelp32Snapshot`, `EnumServicesStatusExW`, `winreg`), без спавна дочерних процессов и окон `conhost.exe`. Проверка `netsh interface tcp show global` кэшируется на 60 секунд.
+- **Hysteria2 и DNS (Linux и Windows).** Предрезолв и исключение IP серверов VPN из маршрутов TUN (`route_exclude_address`) с закреплением в `vpn-peers` hosts DNS; в Windows combined-режиме повторно используются уже закреплённые адреса `combined-peers`. Опция `prefer_go: true` для `local` DNS на Linux включается только для `sing-box >= 1.13`, сохраняя совместимость с `1.12.x`.
+- **Импорт Hysteria2 / Xray / Clash.** Сохраняются `server_ports`, `hop_interval`, `up_mbps`/`down_mbps`, `salamander` и `udphop`; неподдерживаемые типы Xray `finalmask` (например, `xicmp`) отклоняются с понятной ошибкой. Убрано ошибочное сопоставление полного SHA-256 отпечатка сертификата (`pinSHA256` / `fingerprint`) с SPKI-полем `certificate_public_key_sha256`.
+
 ## 1.4.4 — Windows и Linux
 
 - **Linux.** Исправлено завершение sing-box и Zapret при выходе временного потока. Это могло обрывать подключение VLESS и WARP через 10–15 секунд. При неудачной проверке туннеля демон сохраняет последние 8 КБ журнала в `/var/lib/zhub/sing-box-failed.log` до отката.

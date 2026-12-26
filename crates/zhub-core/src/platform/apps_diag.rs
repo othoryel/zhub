@@ -117,13 +117,11 @@ pub(super) fn derive_display_name_from_exe_path(path: &Path) -> String {
 
 #[cfg(windows)]
 pub(super) fn list_running_user_processes_win() -> Vec<(String, String)> {
-    use std::os::windows::process::CommandExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const SYSTEM_SKIP: &[&str] = &[
         "system",
         "registry",
@@ -159,33 +157,14 @@ pub(super) fn list_running_user_processes_win() -> Vec<(String, String)> {
         "sing-box.exe",
     ];
 
-    let tasklist = std::env::var_os("SystemRoot")
-        .map(|root| PathBuf::from(root).join("System32").join("tasklist.exe"))
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\tasklist.exe"));
-    let Ok(output) = Command::new(tasklist)
-        .args(["/FO", "CSV", "/NH"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
+    let Some(snapshot) = enumerate_windows_processes() else {
         return Vec::new();
     };
-    let text = String::from_utf8_lossy(&output.stdout);
     let mut results = Vec::new();
     let mut seen_paths = HashSet::new();
 
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut fields = trimmed.split("\",\"");
-        let Some(img_raw) = fields.next() else {
-            continue;
-        };
-        let Some(pid_raw) = fields.next() else {
-            continue;
-        };
-        let img = img_raw.trim_matches('"').trim();
+    for (img, pid) in snapshot {
+        let img = img.trim();
         let img_lower = img.to_ascii_lowercase();
         if img.is_empty()
             || SYSTEM_SKIP.contains(&img_lower.as_str())
@@ -193,9 +172,6 @@ pub(super) fn list_running_user_processes_win() -> Vec<(String, String)> {
         {
             continue;
         }
-        let Ok(pid) = pid_raw.trim_matches('"').trim().parse::<u32>() else {
-            continue;
-        };
         if pid <= 4 {
             continue;
         }

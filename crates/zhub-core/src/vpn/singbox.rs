@@ -130,6 +130,24 @@ fn allocate_hub_check_credentials() -> ZhubResult<(u16, String, String)> {
     Ok((port, "zhub-check".to_string(), hex::encode(secret)))
 }
 
+/// On Linux with sing-box >= 1.13, opt the `bootstrap` local DNS server into
+/// Go's resolver (`prefer_go: true`) to avoid `systemd-resolved` D-Bus loops
+/// under `strict_route: true` TUN. Must not be emitted for sing-box 1.12.x.
+#[allow(dead_code)]
+pub(crate) fn enable_linux_bootstrap_prefer_go(cfg: &mut Value) {
+    if let Some(servers) = cfg.pointer_mut("/dns/servers").and_then(Value::as_array_mut) {
+        for srv in servers {
+            if srv.get("tag").and_then(Value::as_str) == Some("bootstrap")
+                && srv.get("type").and_then(Value::as_str) == Some("local")
+            {
+                if let Some(obj) = srv.as_object_mut() {
+                    obj.insert("prefer_go".to_string(), json!(true));
+                }
+            }
+        }
+    }
+}
+
 pub fn build_singbox_config(
     profile: &VpnProfileSecret,
     rules: &[AppRouteRule],
@@ -253,12 +271,7 @@ pub fn build_singbox_config(
         "inbound": ["hub-check"],
         "server": "dns"
     });
-    let bootstrap_dns = if cfg!(target_os = "linux") {
-        // Avoid systemd-resolved D-Bus loops under strict_route TUN on Linux.
-        json!({ "type": "local", "tag": "bootstrap", "prefer_go": true })
-    } else {
-        json!({ "type": "local", "tag": "bootstrap" })
-    };
+    let bootstrap_dns = json!({ "type": "local", "tag": "bootstrap" });
     cfg.insert(
         "dns".to_string(),
         json!({
@@ -482,6 +495,24 @@ mod tests {
         assert_eq!(v4_route_rules[0]["inbound"], json!(["hub-check"]));
         assert_eq!(v4_route_rules[0]["action"], "resolve");
         assert_eq!(v4_route_rules[0]["strategy"], "ipv4_only");
+    }
+
+    #[test]
+    fn bootstrap_local_dns_omits_prefer_go_until_enabled_for_1_13_plus() {
+        let mut cfg =
+            build_singbox_config(&make_profile("p1", "vless"), &[], None, "vpn").unwrap();
+        let find_bootstrap = |c: &Value| {
+            c["dns"]["servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["tag"] == "bootstrap")
+                .cloned()
+                .unwrap()
+        };
+        assert!(find_bootstrap(&cfg).get("prefer_go").is_none());
+        enable_linux_bootstrap_prefer_go(&mut cfg);
+        assert_eq!(find_bootstrap(&cfg)["prefer_go"], json!(true));
     }
 }
 

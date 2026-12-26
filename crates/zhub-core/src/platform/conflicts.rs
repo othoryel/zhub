@@ -242,36 +242,16 @@ pub fn check_network_conflicts(
 
     // 4. Windows TCP Timestamps check when active strategy relies on ts fooling
     #[cfg(windows)]
-    if active_uses_ts {
-        let netsh = std::env::var_os("SystemRoot")
-            .map(|root| PathBuf::from(root).join("System32").join("netsh.exe"))
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\netsh.exe"));
-        if let Ok(out) = Command::new(netsh)
-            .args(["interface", "tcp", "show", "global"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            let text = decode_windows_oem(&out.stdout).to_lowercase();
-            let has_disabled_ts = text.lines().any(|l| {
-                (l.contains("timestamp")
-                    || l.contains("отметки времени")
-                    || l.contains("метки времени"))
-                    && (l.contains("disabled") || l.contains("отключ"))
-            });
-            if has_disabled_ts {
-                items.push(crate::types::DiagnosticItem {
-                    id: "tcp_timestamps_disabled".to_string(),
-                    label: "RFC 1323 Timestamps disabled".to_string(),
-                    ok: false,
-                    detail: "Active strategy uses ts fooling. ZHub will auto-enable timestamps on Zapret start."
-                        .to_string(),
-                    severity: "warn".to_string(),
-                    targets: Vec::new(),
-                });
-            }
-        }
+    if active_uses_ts && windows_tcp_timestamps_disabled() {
+        items.push(crate::types::DiagnosticItem {
+            id: "tcp_timestamps_disabled".to_string(),
+            label: "RFC 1323 Timestamps disabled".to_string(),
+            ok: false,
+            detail: "Active strategy uses ts fooling. ZHub will auto-enable timestamps on Zapret start."
+                .to_string(),
+            severity: "warn".to_string(),
+            targets: Vec::new(),
+        });
     }
     #[cfg(not(windows))]
     let _ = active_uses_ts;
@@ -638,33 +618,10 @@ pub(super) fn detect_conflicting_processes(
     let mut procs: Vec<(String, Option<u32>)> = Vec::new();
     #[cfg(windows)]
     {
-        let tasklist = std::env::var_os("SystemRoot")
-            .map(|root| PathBuf::from(root).join("System32").join("tasklist.exe"))
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\tasklist.exe"));
-        let out = Command::new(tasklist)
-            .args(["/FO", "CSV", "/NH"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .output().map_err(|_| ZhubError::Platform("Unable to query processes".into()))?;
-        if !out.status.success() {
-            return Err(ZhubError::Platform("Process query did not succeed".into()));
-        }
-        {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let mut cols = line.split(',');
-                let name = cols.next().unwrap_or("").trim().trim_matches('"');
-                let pid = cols
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_matches('"')
-                    .parse::<u32>()
-                    .ok();
-                if !name.is_empty() {
-                    procs.push((name.to_string(), pid));
-                }
-            }
+        let snapshot = enumerate_windows_processes()
+            .ok_or_else(|| ZhubError::Platform("Unable to query processes".into()))?;
+        for (name, pid) in snapshot {
+            procs.push((name, Some(pid)));
         }
     }
     #[cfg(target_os = "linux")]
@@ -693,6 +650,53 @@ pub(super) fn detect_conflicting_processes(
 }
 
 #[cfg(windows)]
+static TCP_TIMESTAMPS_DISABLED_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<Option<(std::time::Instant, bool)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+#[cfg(windows)]
+pub(super) fn mark_windows_tcp_timestamps_enabled_in_cache() {
+    if let Ok(mut guard) = TCP_TIMESTAMPS_DISABLED_CACHE.lock() {
+        *guard = Some((std::time::Instant::now(), false));
+    }
+}
+
+#[cfg(windows)]
+fn windows_tcp_timestamps_disabled() -> bool {
+    const CACHE_TTL: Duration = Duration::from_secs(60);
+    if let Ok(guard) = TCP_TIMESTAMPS_DISABLED_CACHE.lock() {
+        if let Some((checked_at, disabled)) = *guard {
+            if checked_at.elapsed() < CACHE_TTL {
+                return disabled;
+            }
+        }
+    }
+    let netsh = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join("netsh.exe"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\netsh.exe"));
+    let disabled = Command::new(netsh)
+        .args(["interface", "tcp", "show", "global"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .is_some_and(|out| {
+            let text = decode_windows_oem(&out.stdout).to_lowercase();
+            text.lines().any(|l| {
+                (l.contains("timestamp")
+                    || l.contains("отметки времени")
+                    || l.contains("метки времени"))
+                    && (l.contains("disabled") || l.contains("отключ"))
+            })
+        });
+    if let Ok(mut guard) = TCP_TIMESTAMPS_DISABLED_CACHE.lock() {
+        *guard = Some((std::time::Instant::now(), disabled));
+    }
+    disabled
+}
+
+#[cfg(windows)]
 pub(super) type ConflictingWindowsServices = (
     Vec<(String, String)>,
     Vec<(String, String)>,
@@ -700,7 +704,9 @@ pub(super) type ConflictingWindowsServices = (
 );
 
 #[cfg(windows)]
-pub(super) fn detect_conflicting_windows_services() -> ConflictingWindowsServices {
+fn classify_conflicting_windows_services<'a>(
+    service_names: impl IntoIterator<Item = &'a str>,
+) -> ConflictingWindowsServices {
     let mut dpi: Vec<(String, String)> = Vec::new();
     let mut vpn: Vec<(String, String)> = Vec::new();
     let mut accel: Vec<(String, String)> = Vec::new();
@@ -709,75 +715,160 @@ pub(super) fn detect_conflicting_windows_services() -> ConflictingWindowsService
             list.push((label.to_string(), svc.to_string()));
         }
     };
-    let sc = std::env::var_os("SystemRoot")
-        .map(|root| PathBuf::from(root).join("System32").join("sc.exe"))
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\sc.exe"));
-    if let Ok(out) = Command::new(sc)
-        .args(["query", "state=", "active"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        for line in decode_windows_oem(&out.stdout).lines() {
-            let trimmed = line.trim();
-            let Some(rest) = trimmed
-                .strip_prefix("SERVICE_NAME:")
-                .or_else(|| trimmed.strip_prefix("ИМЯ_СЛУЖБЫ:"))
-            else {
-                continue;
-            };
-            let svc = rest.trim();
-            let lower = svc.to_ascii_lowercase();
-            // ZHub runs winws/winws2 as child processes, never as Windows services.
-            if matches!(
-                lower.as_str(),
-                "zapret" | "zapret1" | "zapret2" | "winws" | "winws1" | "winws2"
-            ) {
-                push_unique(&mut dpi, "Zapret service", svc);
-            } else if matches!(lower.as_str(), "goodbyedpi" | "byedpi") {
-                push_unique(&mut dpi, "GoodbyeDPI / ByeDPI", svc);
-            } else if lower.starts_with("amneziawgtunnel$") && lower != "amneziawgtunnel$zhub-awg" {
-                push_unique(&mut vpn, "AmneziaWG Tunnel Service", svc);
-            } else if lower.starts_with("wireguardtunnel$") || lower == "wireguardmanager" {
-                push_unique(&mut vpn, "WireGuard Tunnel Service", svc);
-            } else if matches!(
-                lower.as_str(),
-                "cloudflarewarp"
-                    | "amneziavpn-service"
-                    | "openvpnservice"
-                    | "openvpnserviceinteractive"
-                    | "nordvpn-service"
-                    | "protonvpnservice"
-                    | "mullvad-daemon"
-                    | "windscribeservice"
-                    | "radminvpn"
-                    | "tailscale"
-                    | "zerotieroneservice"
-            ) {
-                push_unique(&mut vpn, svc, svc);
-            } else if matches!(
-                lower.as_str(),
-                "killernetworkservice"
-                    | "killer network service"
-                    | "kndbwm"
-                    | "kapsservice"
-                    | "killer analytics service"
-                    | "xtendutilityservice"
-            ) {
-                push_unique(&mut accel, "Killer Network", svc);
-            } else if lower == "cfosspeeds" {
-                push_unique(&mut accel, "cFosSpeed / LAN Manager", svc);
-            } else if lower == "gamefirstservice" {
-                push_unique(&mut accel, "ASUS GameFirst", svc);
-            } else if lower == "smartbyte network service" {
-                push_unique(&mut accel, "SmartByte", svc);
-            } else if lower == "nlsvc" {
-                push_unique(&mut accel, "NetLimiter", svc);
-            }
+    for raw in service_names {
+        let svc = raw.trim();
+        if svc.is_empty() {
+            continue;
+        }
+        let lower = svc.to_ascii_lowercase();
+        // ZHub runs winws/winws2 as child processes, never as Windows services.
+        if matches!(
+            lower.as_str(),
+            "zapret" | "zapret1" | "zapret2" | "winws" | "winws1" | "winws2"
+        ) {
+            push_unique(&mut dpi, "Zapret service", svc);
+        } else if matches!(lower.as_str(), "goodbyedpi" | "byedpi") {
+            push_unique(&mut dpi, "GoodbyeDPI / ByeDPI", svc);
+        } else if lower.starts_with("amneziawgtunnel$") && lower != "amneziawgtunnel$zhub-awg" {
+            push_unique(&mut vpn, "AmneziaWG Tunnel Service", svc);
+        } else if lower.starts_with("wireguardtunnel$") || lower == "wireguardmanager" {
+            push_unique(&mut vpn, "WireGuard Tunnel Service", svc);
+        } else if matches!(
+            lower.as_str(),
+            "cloudflarewarp"
+                | "amneziavpn-service"
+                | "openvpnservice"
+                | "openvpnserviceinteractive"
+                | "nordvpn-service"
+                | "protonvpnservice"
+                | "mullvad-daemon"
+                | "windscribeservice"
+                | "radminvpn"
+                | "tailscale"
+                | "zerotieroneservice"
+        ) {
+            push_unique(&mut vpn, svc, svc);
+        } else if matches!(
+            lower.as_str(),
+            "killernetworkservice"
+                | "killer network service"
+                | "kndbwm"
+                | "kapsservice"
+                | "killer analytics service"
+                | "xtendutilityservice"
+        ) {
+            push_unique(&mut accel, "Killer Network", svc);
+        } else if lower == "cfosspeeds" {
+            push_unique(&mut accel, "cFosSpeed / LAN Manager", svc);
+        } else if lower == "gamefirstservice" {
+            push_unique(&mut accel, "ASUS GameFirst", svc);
+        } else if lower == "smartbyte network service" {
+            push_unique(&mut accel, "SmartByte", svc);
+        } else if lower == "nlsvc" {
+            push_unique(&mut accel, "NetLimiter", svc);
         }
     }
     (dpi, vpn, accel)
+}
+
+#[cfg(windows)]
+fn enumerate_active_windows_services() -> Vec<String> {
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW, ENUM_SERVICE_STATUS_PROCESSW,
+        SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACTIVE,
+        SERVICE_WIN32,
+    };
+
+    struct ScmHandle(SC_HANDLE);
+    impl Drop for ScmHandle {
+        fn drop(&mut self) {
+            unsafe { CloseServiceHandle(self.0) };
+        }
+    }
+
+    let manager = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_ENUMERATE_SERVICE) };
+    if manager.is_null() {
+        return Vec::new();
+    }
+    let manager = ScmHandle(manager);
+
+    let mut names = Vec::new();
+    let mut resume_handle: u32 = 0;
+    let word_size = std::mem::size_of::<usize>();
+    let entry_size = std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+    let mut buf_bytes: usize = 64 * 1024;
+    let mut buf: Vec<usize> = vec![0; buf_bytes.div_ceil(word_size)];
+
+    for _ in 0..16 {
+        let mut bytes_needed: u32 = 0;
+        let mut services_returned: u32 = 0;
+        let cap_bytes = (buf.len() * word_size) as u32;
+        let ok = unsafe {
+            EnumServicesStatusExW(
+                manager.0,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_ACTIVE,
+                buf.as_mut_ptr().cast::<u8>(),
+                cap_bytes,
+                &mut bytes_needed,
+                &mut services_returned,
+                &mut resume_handle,
+                null(),
+            )
+        };
+        let last_err = if ok == 0 {
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        } else {
+            0
+        };
+        let count = services_returned as usize;
+        if count > 0
+            && count
+                .checked_mul(entry_size)
+                .is_some_and(|used| used <= cap_bytes as usize)
+        {
+            let entries = buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>();
+            for i in 0..count {
+                let ptr = unsafe { (*entries.add(i)).lpServiceName };
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    unsafe {
+                        while len < 512 && *ptr.add(len) != 0 {
+                            len += 1;
+                        }
+                        if len > 0 {
+                            names.push(String::from_utf16_lossy(std::slice::from_raw_parts(
+                                ptr, len,
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        if ok != 0 {
+            break;
+        }
+        if last_err != ERROR_MORE_DATA as i32 {
+            break;
+        }
+        let next_bytes = (bytes_needed as usize)
+            .saturating_add(16 * 1024)
+            .min(256 * 1024);
+        if next_bytes > buf_bytes {
+            buf_bytes = next_bytes;
+            buf.resize(buf_bytes.div_ceil(word_size), 0);
+        }
+    }
+    names
+}
+
+#[cfg(windows)]
+pub(super) fn detect_conflicting_windows_services() -> ConflictingWindowsServices {
+    let active = enumerate_active_windows_services();
+    classify_conflicting_windows_services(active.iter().map(String::as_str))
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1053,38 +1144,24 @@ pub fn stop_conflict_target(target: &crate::types::ConflictTarget) -> ZhubResult
 
 #[cfg(windows)]
 pub(super) fn detect_windows_system_proxy() -> Option<String> {
-    let reg = std::env::var_os("SystemRoot")
-        .map(|root| PathBuf::from(root).join("System32").join("reg.exe"))
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\reg.exe"));
-    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-    let enable_out = Command::new(&reg)
-        .args(["query", key, "/v", "ProxyEnable"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
         .ok()?;
-    let enable_text = String::from_utf8_lossy(&enable_out.stdout);
-    let enabled = enable_text
-        .lines()
-        .any(|l| l.contains("ProxyEnable") && l.contains("0x1"));
-    if !enabled {
+    let enabled: u32 = key.get_value("ProxyEnable").ok()?;
+    if enabled != 1 {
         return None;
     }
-    let srv_out = Command::new(&reg)
-        .args(["query", key, "/v", "ProxyServer"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    let srv_text = String::from_utf8_lossy(&srv_out.stdout);
-    srv_text
-        .lines()
-        .find(|l| l.contains("ProxyServer"))
-        .and_then(|l| l.split_whitespace().last())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let server: String = key.get_value("ProxyServer").ok()?;
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -1481,6 +1558,41 @@ mod process_detection_tests {
         fs::write(dir3.path().join("AppName.exe"), vec![0u8; 2048]).unwrap();
         let picked3 = pick_exe_from_install_location(&dir3.path().to_string_lossy(), "AppName");
         assert!(picked3.as_deref().unwrap_or("").ends_with("AppName.exe"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_native_conflict_queries_work_without_cli_helpers() {
+        let my_pid = std::process::id();
+        let procs = super::super::enumerate_windows_processes()
+            .expect("ToolHelp snapshot should succeed");
+        assert!(
+            procs.iter().any(|(_, pid)| *pid == my_pid),
+            "process snapshot should include current test process"
+        );
+
+        let active_svcs = super::enumerate_active_windows_services();
+        assert!(
+            !active_svcs.is_empty(),
+            "SCM should enumerate at least one active Windows service"
+        );
+
+        let (dpi, vpn, accel) = super::classify_conflicting_windows_services([
+            "zapret",
+            "GoodbyeDPI",
+            "AmneziaWGTunnel$zhub-awg",
+            "AmneziaWGTunnel$other",
+            "CloudflareWARP",
+            "nlsvc",
+        ]);
+        assert!(dpi.iter().any(|(_, s)| s == "zapret"));
+        assert!(dpi.iter().any(|(_, s)| s == "GoodbyeDPI"));
+        assert!(vpn.iter().any(|(_, s)| s == "AmneziaWGTunnel$other"));
+        assert!(!vpn.iter().any(|(_, s)| s == "AmneziaWGTunnel$zhub-awg"));
+        assert!(vpn.iter().any(|(_, s)| s == "CloudflareWARP"));
+        assert!(accel.iter().any(|(_, s)| s == "nlsvc"));
+
+        let _ = super::detect_windows_system_proxy();
     }
 }
 

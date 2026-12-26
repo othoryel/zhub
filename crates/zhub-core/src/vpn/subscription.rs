@@ -1999,13 +1999,8 @@ pub(super) fn parse_clash_yaml_proxies(
                     json!({ "enabled": true, "public_key": pbk, "short_id": sid }),
                 );
             }
-            if let Some(pin) = m
-                .get("fingerprint")
-                .or_else(|| m.get("pinsha256"))
-                .and_then(|v| super::parse_pin_sha256_b64(v))
-            {
-                tls_obj.insert("certificate_public_key_sha256".to_string(), json!([pin]));
-            }
+            // Clash `fingerprint` / `pinsha256` hashes the full DER certificate, not SPKI,
+            // so do not map it into sing-box `certificate_public_key_sha256`.
             out.insert("tls".to_string(), Value::Object(tls_obj));
         }
 
@@ -3106,7 +3101,7 @@ proxies:
     }
 
     #[test]
-    fn hysteria2_links_clash_and_xray_preserve_ports_pin_salamander_and_reject_xicmp() {
+    fn hysteria2_links_clash_and_xray_preserve_ports_salamander_and_reject_xicmp() {
         let pin_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let hy2_uri = format!(
             "hy2://pass123@hy.example.com:443?sni=cdn.example.com&mport=20000-30000,40000&hop_interval=30&upmbps=50&downmbps=100&obfs=salamander&obfs-password=obfpw&pinSHA256={pin_hex}#PL"
@@ -3119,11 +3114,10 @@ proxies:
         assert_eq!(ob["down_mbps"], 100);
         assert_eq!(ob["obfs"]["type"], "salamander");
         assert_eq!(ob["obfs"]["password"], "obfpw");
-        assert!(ob["tls"]["certificate_public_key_sha256"]
-            .as_array()
-            .is_some_and(|a| a.len() == 1));
+        // Leaf-cert pinSHA256 must NOT be placed into SPKI-only certificate_public_key_sha256.
+        assert!(ob["tls"].get("certificate_public_key_sha256").is_none());
 
-        // Clash YAML hysteria2 preserves ports, hop-interval, up/down, and SHA-256 pin
+        // Clash YAML hysteria2 preserves ports, hop-interval, up/down without corrupting TLS pin
         let yaml = format!(
             "proxies:\n  - name: PL-Hy2\n    type: hysteria2\n    server: hy.example.com\n    port: 443\n    ports: 20000-30000\n    hop-interval: 45\n    up: 80 Mbps\n    down: 200 Mbps\n    password: auth\n    obfs: salamander\n    obfs-password: secret\n    fingerprint: {pin_hex}\n"
         );
@@ -3134,9 +3128,7 @@ proxies:
         assert_eq!(cob["hop_interval"], "45s");
         assert_eq!(cob["up_mbps"], 80);
         assert_eq!(cob["down_mbps"], 200);
-        assert!(cob["tls"]["certificate_public_key_sha256"]
-            .as_array()
-            .is_some_and(|a| a.len() == 1));
+        assert!(cob["tls"].get("certificate_public_key_sha256").is_none());
 
         // Xray JSON hysteria2 maps finalmask salamander + udphop and ensures tls.enabled
         let xray_hy2 = serde_json::json!({

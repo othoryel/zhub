@@ -1557,6 +1557,12 @@ impl AppManager {
                 // systemd-resolved never loops Hysteria2/QUIC/VPN peer traffic.
                 let _ = crate::combined::pin_and_exclude_vpn_peers(&mut cfg).await;
             }
+            #[cfg(all(target_os = "linux", not(test)))]
+            if platform::find_singbox(&self.paths)
+                .is_some_and(|bin| platform::singbox_supports_local_prefer_go(&bin))
+            {
+                vpn::enable_linux_bootstrap_prefer_go(&mut cfg);
+            }
             #[cfg(test)]
             let use_native_awg = false;
             #[cfg(not(test))]
@@ -2111,7 +2117,16 @@ impl AppManager {
             let path = self.paths.config_dir.join("zhub-awg.conf");
             Ok((path, cfg.as_bytes().to_vec()))
         } else {
+            #[cfg(all(target_os = "linux", not(test)))]
+            let mut sb = vpn::build_singbox_config(profile, rules, None, default_route)?;
+            #[cfg(not(all(target_os = "linux", not(test))))]
             let sb = vpn::build_singbox_config(profile, rules, None, default_route)?;
+            #[cfg(all(target_os = "linux", not(test)))]
+            if platform::find_singbox(&self.paths)
+                .is_some_and(|bin| platform::singbox_supports_local_prefer_go(&bin))
+            {
+                vpn::enable_linux_bootstrap_prefer_go(&mut sb);
+            }
             let bytes = serde_json::to_vec_pretty(&sb)?;
             let path = self.paths.config_dir.join("sing-box.json");
             Ok((path, bytes))

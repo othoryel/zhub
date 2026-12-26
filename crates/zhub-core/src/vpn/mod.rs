@@ -341,35 +341,6 @@ pub(super) fn parse_hop_interval(raw: &str) -> Option<String> {
     None
 }
 
-/// Parses a Hysteria2 `pinSHA256` / SHA-256 certificate pin (`sha256/<b64>` or 64-char hex,
-/// optionally colon-separated) into standard base64 for sing-box `certificate_public_key_sha256`.
-pub(super) fn parse_pin_sha256_b64(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let body = s
-        .strip_prefix("sha256/")
-        .or_else(|| s.strip_prefix("SHA256/"))
-        .or_else(|| s.strip_prefix("sha256:"))
-        .or_else(|| s.strip_prefix("SHA256:"))
-        .unwrap_or(s)
-        .trim();
-    let hex_clean: String = body.chars().filter(|&c| c != ':').collect();
-    if hex_clean.len() == 64 && hex_clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let bytes = hex::decode(&hex_clean).ok()?;
-        if bytes.len() == 32 {
-            return Some(STANDARD.encode(bytes));
-        }
-    }
-    if let Ok(bytes) = decode64_bytes(body) {
-        if bytes.len() == 32 {
-            return Some(STANDARD.encode(bytes));
-        }
-    }
-    None
-}
-
 fn parse_mbps_u32(raw: &str) -> Option<u32> {
     let cleaned = raw
         .trim()
@@ -1348,11 +1319,9 @@ fn parse_link(raw_link: &str) -> ZhubResult<VpnProfileSecret> {
                 json!({ "enabled": true, "public_key": pbk, "short_id": sid }),
             );
         }
-        if let Some(pin) = q_get(&q, &["pinsha256", "pin_sha256", "pin-sha256"])
-            .and_then(parse_pin_sha256_b64)
-        {
-            tls_obj.insert("certificate_public_key_sha256".to_string(), json!([pin]));
-        }
+        // Note: Hysteria2 `pinSHA256` hashes the full DER leaf certificate, whereas
+        // sing-box `certificate_public_key_sha256` hashes only SPKI (and fails on 1.12.x),
+        // so do not map `pinSHA256` into `certificate_public_key_sha256`.
         out.insert("tls".to_string(), Value::Object(tls_obj));
     }
 
@@ -2591,6 +2560,8 @@ pub(crate) use subscription::{fetch_subscription_with_meta_scoped, import_smart_
 pub use singbox::*;
 pub use backup::*;
 pub(crate) use singbox::{is_windows_abs_path, normalize_rule_process_for_platform};
+#[cfg(all(target_os = "linux", not(test)))]
+pub(crate) use singbox::enable_linux_bootstrap_prefer_go;
 
 #[cfg(test)]
 mod tests;

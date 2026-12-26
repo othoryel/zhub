@@ -579,6 +579,15 @@ Exec=/usr/bin/should-ignore
         assert!(parse_singbox_version_is_supported(
             "sing-box version 1.12.0\n"
         ));
+        assert!(!parse_singbox_supports_local_prefer_go(
+            "sing-box version 1.12.14\n"
+        ));
+        assert!(parse_singbox_supports_local_prefer_go(
+            "sing-box version 1.13.0\n"
+        ));
+        assert!(parse_singbox_supports_local_prefer_go(
+            "sing-box version 1.14.10-beta.1\n"
+        ));
         assert!(parse_singbox_version_is_supported(
             "sing-box version 1.14.10-beta.1\n"
         ));

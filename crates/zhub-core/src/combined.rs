@@ -497,6 +497,40 @@ pub(crate) fn apply_pinned_vpn_peers(
     }
 }
 
+/// When Windows combined mode already pinned `host` inside the `"combined-peers"`
+/// hosts DNS server, reuse those exact IPs instead of re-resolving (which could
+/// diverge on round-robin / GeoDNS hostnames).
+fn existing_combined_peer_ips(cfg: &Value, host: &str) -> Option<Vec<std::net::IpAddr>> {
+    let uses_combined = cfg
+        .pointer("/endpoints/0/domain_resolver")
+        .and_then(Value::as_str)
+        == Some("combined-peers")
+        || cfg
+            .pointer("/outbounds/1/domain_resolver")
+            .and_then(Value::as_str)
+            == Some("combined-peers");
+    if !uses_combined {
+        return None;
+    }
+    let key_norm = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+    let servers = cfg.pointer("/dns/servers").and_then(Value::as_array)?;
+    let combined = servers
+        .iter()
+        .find(|s| s.get("tag").and_then(Value::as_str) == Some("combined-peers"))?;
+    let predefined = combined.get("predefined").and_then(Value::as_object)?;
+    let list = predefined
+        .iter()
+        .find(|(k, _)| k.trim_end_matches('.').eq_ignore_ascii_case(key_norm))
+        .and_then(|(_, v)| v.as_array())?;
+    let ips: Vec<std::net::IpAddr> = list
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .collect();
+    (!ips.is_empty()).then_some(ips)
+}
+
 /// Best-effort pre-resolution and TUN exclusion of the VPN server peer(s)
 /// before `sing-box` starts its TUN interface.
 pub(crate) async fn pin_and_exclude_vpn_peers(cfg: &mut Value) -> Vec<std::net::IpAddr> {
@@ -529,6 +563,10 @@ pub(crate) async fn pin_and_exclude_vpn_peers(cfg: &mut Value) -> Vec<std::net::
             if !ip.is_loopback() && !ip.is_unspecified() {
                 all_ips.insert(ip);
             }
+            continue;
+        }
+        if let Some(pinned) = existing_combined_peer_ips(cfg, host) {
+            all_ips.extend(pinned);
             continue;
         }
         let mut addrs: BTreeSet<IpAddr> = BTreeSet::new();
@@ -1548,5 +1586,56 @@ mod tests {
                 "sing-box check failed for pinned hysteria2 config"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pin_and_exclude_vpn_peers_reuses_combined_peers_without_reresolving() {
+        let profile = VpnProfileSecret {
+            id: "hy2-comb".to_string(),
+            name: "Combined Hy2".to_string(),
+            kind: "hysteria2".to_string(),
+            outbound: Some(json!({
+                "type": "hysteria2",
+                "server": "nonexistent.invalid",
+                "server_port": 443,
+                "password": "secret",
+                "domain_resolver": "combined-peers",
+                "tls": { "enabled": true, "server_name": "nonexistent.invalid" }
+            })),
+            endpoint: None,
+            awg_config: None,
+            source_url: None,
+            source_group: None,
+            awg_junk: None,
+            dns_server: None,
+            warp_routing: None,
+        };
+        let mut cfg = vpn_only(&profile, vec![], vec![], "vpn").unwrap();
+        cfg["dns"]["servers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "type": "hosts",
+                "tag": "combined-peers",
+                "predefined": {
+                    "nonexistent.invalid": ["203.0.113.77"]
+                }
+            }));
+
+        let excluded_ips = pin_and_exclude_vpn_peers(&mut cfg).await;
+        assert_eq!(
+            excluded_ips,
+            vec!["203.0.113.77".parse::<std::net::IpAddr>().unwrap()]
+        );
+        let excluded = cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ib| ib["type"] == "tun")
+            .unwrap()["route_exclude_address"]
+            .as_array()
+            .unwrap();
+        assert!(excluded.iter().any(|v| v.as_str() == Some("203.0.113.77/32")));
+        assert_eq!(cfg["outbounds"][1]["domain_resolver"], "combined-peers");
     }
 }

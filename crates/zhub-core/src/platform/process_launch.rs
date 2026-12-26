@@ -617,6 +617,7 @@ pub(super) fn ensure_windows_tcp_timestamps_enabled() {
     {
         Ok(out) if out.status.success() => {
             TCP_TIMESTAMPS_ENSURED.store(true, Ordering::Relaxed);
+            mark_windows_tcp_timestamps_enabled_in_cache();
         }
         Ok(out) => {
             let err_text = decode_windows_oem(&out.stderr);

@@ -77,19 +77,11 @@ pub(super) fn check_lua_ready_with_system(
 #[cfg(windows)]
 #[allow(dead_code)]
 pub(super) fn is_image_running(image_name: &str) -> bool {
-    let filter = format!("IMAGENAME eq {image_name}");
-    let output = Command::new("tasklist")
-        .args(["/FI", &filter, "/NH"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .output();
-    match output {
-        Ok(out) if out.status.success() => {
-            let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-            stdout.contains(&image_name.to_ascii_lowercase())
-        }
-        _ => false,
-    }
+    enumerate_windows_processes().is_some_and(|procs| {
+        procs
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(image_name))
+    })
 }
 
 #[cfg(windows)]
@@ -427,7 +419,7 @@ pub(super) fn find_in_path(binary: &str) -> Option<PathBuf> {
     None
 }
 
-pub fn parse_singbox_version_is_supported(version_output: &str) -> bool {
+fn parse_singbox_version_major_minor(version_output: &str) -> Option<(u32, u32)> {
     for line in version_output.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("sing-box version ") {
@@ -437,11 +429,64 @@ pub fn parse_singbox_version_is_supported(version_output: &str) -> bool {
             let major = parts.next().and_then(|s| s.parse::<u32>().ok());
             let minor = parts.next().and_then(|s| s.parse::<u32>().ok());
             if let (Some(maj), Some(min)) = (major, minor) {
-                return maj > 1 || (maj == 1 && min >= 12);
+                return Some((maj, min));
             }
         }
     }
-    false
+    None
+}
+
+pub fn parse_singbox_version_is_supported(version_output: &str) -> bool {
+    parse_singbox_version_major_minor(version_output)
+        .is_some_and(|(maj, min)| maj > 1 || (maj == 1 && min >= 12))
+}
+
+/// `local` DNS `prefer_go` (to bypass Linux systemd-resolved D-Bus) was added in sing-box 1.13.0.
+pub fn parse_singbox_supports_local_prefer_go(version_output: &str) -> bool {
+    parse_singbox_version_major_minor(version_output)
+        .is_some_and(|(maj, min)| maj > 1 || (maj == 1 && min >= 13))
+}
+
+pub fn singbox_supports_local_prefer_go(bin: &Path) -> bool {
+    type CacheKey = (PathBuf, u64, Option<std::time::SystemTime>);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<CacheKey, bool>>> =
+        std::sync::OnceLock::new();
+    let meta = fs::metadata(bin).ok();
+    let key = meta
+        .as_ref()
+        .map(|m| (bin.to_path_buf(), m.len(), m.modified().ok()));
+    if let Some(ref k) = key {
+        if let Ok(guard) = CACHE
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+        {
+            if let Some(&cached) = guard.get(k) {
+                return cached;
+            }
+        }
+    }
+    let mut cmd = Command::new(bin);
+    cmd.arg("version").stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let supported = cmd
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| parse_singbox_supports_local_prefer_go(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or(false);
+    if let Some(k) = key {
+        if let Ok(mut guard) = CACHE
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+        {
+            guard.insert(k, supported);
+        }
+    }
+    supported
 }
 
 pub fn parse_singbox_has_native_awg(version_output: &str) -> bool {
