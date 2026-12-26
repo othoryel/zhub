@@ -15,21 +15,43 @@ pub(crate) async fn tele2drive_version_info(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
 pub(crate) async fn discord_rpc_status(
     rpc: State<'_, Arc<DiscordRpcManager>>,
     mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
 ) -> Result<DiscordRpcStatus, String> {
+    #[cfg(unix)]
+    let state = if daemon.is_connected() {
+        daemon_call_state(&daemon, &mgr, "get_state", serde_json::json!({}))
+            .await
+            .unwrap_or_else(|_| mgr.get_state())
+    } else {
+        mgr.get_state()
+    };
+    #[cfg(not(unix))]
     let state = mgr.get_state();
     Ok(rpc.status(Some(&state)))
 }
 
 #[tauri::command(rename_all = "snake_case")]
+#[cfg_attr(windows, allow(unused_variables))]
 pub(crate) async fn discord_rpc_update(
     rpc: State<'_, Arc<DiscordRpcManager>>,
     mgr: State<'_, Arc<AppManager>>,
+    daemon: State<'_, Arc<LinuxDaemonClient>>,
     config: DiscordRpcConfig,
 ) -> Result<DiscordRpcStatus, String> {
     let rpc = rpc.inner().clone();
+    #[cfg(unix)]
+    let state = if daemon.is_connected() {
+        daemon_call_state(&daemon, &mgr, "get_state", serde_json::json!({}))
+            .await
+            .unwrap_or_else(|_| mgr.get_state())
+    } else {
+        mgr.get_state()
+    };
+    #[cfg(not(unix))]
     let state = mgr.get_state();
     tokio::task::spawn_blocking(move || rpc.update_config(config, Some(&state)))
         .await
@@ -1293,16 +1315,88 @@ pub(crate) fn phone_proxy_rule_exists() -> Result<bool, String> {
     Ok(out.status.success())
 }
 
+#[cfg(windows)]
+pub(crate) fn phone_proxy_rule_matches_output(
+    stdout: &str,
+    port: u16,
+    local_ip: Option<&str>,
+    exe_path: &str,
+) -> bool {
+    let port_str = port.to_string();
+    let exe_lower = exe_path.to_ascii_lowercase();
+    let mut has_port = false;
+    let mut has_ip = local_ip.is_none();
+    let mut has_program = false;
+    for line in stdout.lines() {
+        let Some((_, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let val = raw_val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        if val == port_str {
+            has_port = true;
+        }
+        if let Some(ip) = local_ip {
+            if val == ip
+                || val.starts_with(&format!("{ip}/"))
+                || val.starts_with(&format!("{ip}-"))
+            {
+                has_ip = true;
+            }
+        }
+        if val.to_ascii_lowercase() == exe_lower {
+            has_program = true;
+        }
+    }
+    has_port && has_ip && has_program
+}
+
+#[cfg(windows)]
+fn phone_proxy_rule_matches_current(
+    port: u16,
+    local_ip: Option<String>,
+    exe_path: String,
+) -> Result<bool, String> {
+    let rule = format!("name={PHONE_PROXY_RULE_NAME}");
+    let out = phone_proxy_netsh()
+        .args(["show", "rule", &rule, "verbose"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Ok(false);
+    }
+    let decoded = zhub_core::platform::decode_windows_oem(&out.stdout);
+    Ok(phone_proxy_rule_matches_output(
+        &decoded,
+        port,
+        local_ip.as_deref(),
+        &exe_path,
+    ))
+}
+
 #[tauri::command]
-pub(crate) async fn phone_proxy_rule_status() -> Result<bool, String> {
+pub(crate) async fn phone_proxy_rule_status(mgr: State<'_, Arc<AppManager>>) -> Result<bool, String> {
     #[cfg(windows)]
     {
-        tauri::async_runtime::spawn_blocking(phone_proxy_rule_exists)
-            .await
-            .map_err(|e| e.to_string())?
+        let tg = mgr.get_state().tg_proxy;
+        let port = tg.port;
+        let local_ip = tg.lan_ip.clone();
+        let mut exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        if tg.helper_running {
+            exe.set_file_name("tg-ws-proxy.exe");
+        }
+        let exe_path = exe.to_string_lossy().into_owned();
+        tauri::async_runtime::spawn_blocking(move || {
+            phone_proxy_rule_matches_current(port, local_ip, exe_path)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
     #[cfg(not(windows))]
     {
+        let _ = mgr;
         Ok(false)
     }
 }
@@ -2252,13 +2346,23 @@ pub(crate) async fn import_encrypted_backup(
 ) -> Result<AppState, String> {
     #[cfg(unix)]
     if daemon.is_connected() {
-        return daemon_call_state(
-            &daemon,
-            &mgr,
-            "import_encrypted_backup",
-            serde_json::json!({"base64_blob": base64_blob, "passphrase": passphrase}),
-        )
-        .await;
+        let mut st: AppState = daemon
+            .call(
+                "import_encrypted_backup",
+                serde_json::json!({"base64_blob": base64_blob, "passphrase": passphrase}),
+            )
+            .await?;
+        let restored_prefs = st.ui_prefs.clone();
+        let _ = mgr.update_ui_prefs(zhub_core::UiPrefsPatch {
+            language: Some(restored_prefs.language),
+            theme_mode: Some(restored_prefs.theme_mode),
+            accent_source: Some(restored_prefs.accent_source),
+            custom_accent: Some(restored_prefs.custom_accent),
+            effect_mode: Some(restored_prefs.effect_mode),
+        });
+        daemon_client::overlay_local_gui_state(&mut st, &mgr, true);
+        refresh_tray(&app, Some(&st));
+        return Ok(st);
     }
     let mgr = mgr.inner().clone();
     let mut st = tauri::async_runtime::spawn_blocking(move || {

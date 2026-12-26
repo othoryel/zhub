@@ -794,6 +794,44 @@ impl VpnProcessGuard {
     }
 }
 
+impl VpnProcessGuard {
+    pub fn stop_awg(&mut self) -> ZhubResult<()> {
+        let (Some(bin), Some(tunnel)) = (self.awg_binary.as_ref(), self.awg_tunnel.as_ref()) else {
+            return Ok(());
+        };
+        #[cfg(windows)]
+        let status = Command::new(bin)
+            .args(["/uninstalltunnelservice", tunnel])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        #[cfg(not(windows))]
+        let status = Command::new(bin)
+            .args(["down", tunnel])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        match status {
+            Ok(st) if st.success() => {
+                self.awg_binary = None;
+                self.awg_tunnel = None;
+                Ok(())
+            }
+            Ok(st) => Err(ZhubError::Platform(format!(
+                "Failed to stop native AmneziaWG tunnel '{tunnel}' (exit code {:?})",
+                st.code()
+            ))),
+            Err(err) => Err(ZhubError::Platform(format!(
+                "Failed to stop native AmneziaWG tunnel '{tunnel}': {err}"
+            ))),
+        }
+    }
+}
+
 impl Drop for VpnProcessGuard {
     fn drop(&mut self) {
         #[cfg(windows)]

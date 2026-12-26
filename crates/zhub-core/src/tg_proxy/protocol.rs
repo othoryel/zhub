@@ -581,7 +581,10 @@ impl RawWebSocket {
                 ZhubError::validation("sni", format!("Invalid TLS SNI domain: {sni_and_host:?}"))
             })?;
             if dpi_split {
-                let split_tcp = crate::warp::SplitHelloStream::new(tcp);
+                let split_tcp = crate::warp::SplitHelloStream::with_chunk_delay(
+                    tcp,
+                    Duration::from_millis(15),
+                );
                 let tls = tokio::time::timeout(timeout, tg_tls_connector().connect(server_name, split_tcp))
                     .await
                     .map_err(|_| ZhubError::Network(format!("TLS handshake timeout ({sni_and_host})")))?

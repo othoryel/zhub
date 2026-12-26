@@ -30,7 +30,7 @@ import { Button, PageHeader, StatusBadge, Tooltip } from '../components/ui';
 import { VpnComponents } from '../components/VpnComponents';
 import { WarpGeneratorModal } from '../components/WarpGeneratorModal';
 import { SubProxyModal } from '../components/SubProxyModal';
-import { api } from '../api';
+import { api, openExternalUrl } from '../api';
 import { formatBytes } from '../utils/format';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import type { AppState } from '../types';
@@ -742,14 +742,43 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
       {Array.from(new Set(state.profiles.map(p => missingComponent(p.kind, state.capabilities, p.native_only))))
         .filter(Boolean).map(name => (
           <div key={name} role="status" className="surface-card flex items-center justify-between gap-3 bg-[var(--status-warn-soft)] px-4 py-3 text-[var(--status-warn)]">
-            <span className="text-[13px]">
-              {lang === 'ru'
-                ? `Для подключения некоторых профилей требуется ${name}. Установите его в разделе «Компоненты VPN».`
-                : `Install ${name} under VPN components to connect the affected profiles.`}
-            </span>
-            {!componentsOpen && <button type="button" className="btn-secondary" onClick={() => setComponentsOpen(true)}>
-              {lang === 'ru' ? 'Показать компоненты' : 'Show components'}
-            </button>}
+            {name === 'AmneziaWG' ? (
+              <>
+                <span className="text-[13px]">
+                  {lang === 'ru'
+                    ? isLinux
+                      ? 'Для подключения некоторых профилей требуется системный клиент AmneziaWG (amneziawg-tools). Установите его отдельно в системе.'
+                      : 'Для подключения некоторых профилей требуется отдельный клиент AmneziaWG. Установите официальный клиент AmneziaWG для Windows.'
+                    : isLinux
+                      ? 'Some profiles require the native AmneziaWG client (amneziawg-tools). Install it on your system.'
+                      : 'Some profiles require the standalone AmneziaWG client. Install the official AmneziaWG client for Windows.'}
+                </span>
+                <button
+                  type="button"
+                  className="btn-secondary shrink-0"
+                  onClick={() =>
+                    void openExternalUrl(
+                      isLinux
+                        ? 'https://github.com/amnezia-vpn/amneziawg-tools'
+                        : 'https://github.com/amnezia-vpn/amneziawg-windows-client/releases',
+                    )
+                  }
+                >
+                  {lang === 'ru' ? 'Скачать AmneziaWG' : 'Get AmneziaWG'}
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="text-[13px]">
+                  {lang === 'ru'
+                    ? `Для подключения некоторых профилей требуется ${name}. Установите его в разделе «Компоненты VPN».`
+                    : `Install ${name} under VPN components to connect the affected profiles.`}
+                </span>
+                {!componentsOpen && <button type="button" className="btn-secondary" onClick={() => setComponentsOpen(true)}>
+                  {lang === 'ru' ? 'Показать компоненты' : 'Show components'}
+                </button>}
+              </>
+            )}
           </div>
         ))}
       {componentsOpen && <VpnComponents/>}

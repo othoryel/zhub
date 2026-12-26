@@ -665,18 +665,63 @@ pub fn compile_zapret2_plan(
                         normalized_token = Some(format!("{flag_name}={path_part}"));
                     }
                 }
+                ("--blob", None) => {
+                    return Err(ZhubError::Security(
+                        "empty --blob argument is forbidden".to_string(),
+                    ));
+                }
                 ("--blob", Some(v)) => {
-                    if let Some((blob_name, spec)) = v.split_once(':') {
-                        if let Some(raw_path_part) = spec.strip_prefix('@') {
-                            let path_part = if !for_windows {
-                                raw_path_part.replace('\\', "/")
+                    let Some((blob_name, spec)) = v.split_once(':') else {
+                        return Err(ZhubError::Security(format!(
+                            "malformed --blob argument (expected name:spec): {v:?}"
+                        )));
+                    };
+                    if blob_name.is_empty()
+                        || !blob_name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    {
+                        return Err(ZhubError::Security(format!(
+                            "invalid --blob name: {blob_name:?}"
+                        )));
+                    }
+                    let is_hex_literal = spec
+                        .strip_prefix("0x")
+                        .or_else(|| spec.strip_prefix("0X"))
+                        .is_some_and(|hex| {
+                            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                        });
+                    if !is_hex_literal {
+                        let (offset_prefix, raw_path_part) =
+                            if let Some(raw_path) = spec.strip_prefix('@') {
+                                ("", raw_path)
+                            } else if let Some(after_plus) = spec.strip_prefix('+') {
+                                let Some((ofs, raw_path)) = after_plus.split_once('@') else {
+                                    return Err(ZhubError::Security(format!(
+                                        "invalid --blob specification: {spec:?}"
+                                    )));
+                                };
+                                if ofs.is_empty() || !ofs.bytes().all(|b| b.is_ascii_digit()) {
+                                    return Err(ZhubError::Security(format!(
+                                        "invalid --blob offset: {spec:?}"
+                                    )));
+                                }
+                                (&spec[..1 + ofs.len()], raw_path)
                             } else {
-                                raw_path_part.to_string()
+                                return Err(ZhubError::Security(format!(
+                                    "unsupported --blob specification (only 0xHEX or [+offset]@<file> inside fake_dir is allowed): {spec:?}"
+                                )));
                             };
-                            validate_path_inside_dir(&path_part, fake_dir, "--blob")?;
-                            if !for_windows {
-                                normalized_token = Some(format!("--blob={blob_name}:@{path_part}"));
-                            }
+                        let path_part = if !for_windows {
+                            raw_path_part.replace('\\', "/")
+                        } else {
+                            raw_path_part.to_string()
+                        };
+                        validate_path_inside_dir(&path_part, fake_dir, "--blob")?;
+                        if !for_windows {
+                            normalized_token = Some(format!(
+                                "--blob={blob_name}:{offset_prefix}@{path_part}"
+                            ));
                         }
                     }
                 }

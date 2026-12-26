@@ -805,9 +805,9 @@ impl AppManager {
         };
 
         let identity = self.sub_proxy.active_spoof_identity().await;
-        let local_port = self.sub_proxy.active_port().await;
-        let (mut imported, rejected, meta) =
-            vpn::fetch_subscription_with_meta_scoped(&source_url, identity.as_ref(), local_port)
+        let (fetch_url, local_port) = self.sub_proxy.resolve_local_sub_url(&source_url).await;
+        let (mut imported, rejected, mut meta) =
+            vpn::fetch_subscription_with_meta_scoped(&fetch_url, identity.as_ref(), local_port)
                 .await?;
         if imported.is_empty() {
             return Err(ZhubError::validation(
@@ -815,8 +815,14 @@ impl AppManager {
                 "Подписка вернула 0 профилей — прежние серверы сохранены.",
             ));
         }
-        // Preserve previous group title if fetch returned empty source_group.
+        if fetch_url != source_url {
+            meta.subscription_id = target_id.clone();
+        }
+        // Preserve previous group title and canonical source_url if local proxy port changed.
         for item in &mut imported {
+            if fetch_url != source_url {
+                item.source_url = Some(source_url.clone());
+            }
             if item
                 .source_group
                 .as_deref()
@@ -1073,7 +1079,7 @@ impl AppManager {
     pub(super) fn commit_profile_delete(&self, ids: &HashSet<String>, detail: String) -> ZhubResult<AppState> {
         let kept: Vec<_> = self.secrets.read().expect("secrets lock").iter()
             .filter(|p| !ids.contains(&p.id)).cloned().collect();
-        self.commit_profile_update(Some(kept), |next| {
+        let state = self.commit_profile_update(Some(kept), |next| {
             next.profiles.retain(|p| !ids.contains(&p.id));
             next.favorite_profiles.retain(|id| !ids.contains(id));
             let live: HashSet<_> = next.profiles.iter().filter_map(|p| p.subscription_id.clone()).collect();
@@ -1085,7 +1091,11 @@ impl AppManager {
                 next.combined_profile = None;
             }
             push_history(next, "vpn", detail, true);
-        })
+        })?;
+        if self.running_vpn.read().expect("runtime lock").is_none() {
+            self.cleanup_runtime_vpn_configs();
+        }
+        Ok(state)
     }
 
     // Caller holds op_lock. Persist the projected profile list and its settings together;
@@ -1458,6 +1468,10 @@ impl AppManager {
             }
             if let Some(v) = domain_rules {
                 st.domain_rules = v;
+                if st.game_settings.twitch_1080p_mode != "vpn" {
+                    st.domain_rules
+                        .retain(|r| r.source != crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE);
+                }
             }
             if let Some(v) = rules {
                 st.rules = v;

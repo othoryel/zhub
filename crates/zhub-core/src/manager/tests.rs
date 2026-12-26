@@ -2254,8 +2254,8 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         assert_eq!(config()["route"]["final"], "vpn");
         assert_eq!(mgr.set_mode("zapret".into()).await.unwrap().mode, "zapret");
         assert!(mgr.running_vpn.read().unwrap().is_none());
+        assert!(!file.exists(), "runtime sing-box.json should be cleaned up on disconnect");
         // Force a write failure after Zapret starts, without touching any real processes.
-        std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
         assert!(mgr.connect_combined(id.clone()).await.is_err());
         assert_eq!(mgr.get_state().mode, "zapret");
@@ -4477,4 +4477,348 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
             .import_encrypted_backup(backup, "test-passphrase-123".to_string())
             .expect("import backup");
         assert_eq!(restored.favorite_profiles, vec!["p1", "p2"]);
+    }
+
+    #[tokio::test]
+    async fn imported_amneziawg_preserves_profile_dns_and_routes_hub_check_dns_through_tunnel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        assert!(mgr.test_singbox_for_native_awg);
+
+        let priv_key = base64::engine::general_purpose::STANDARD.encode([3u8; 32]);
+        let pub_key = base64::engine::general_purpose::STANDARD.encode([4u8; 32]);
+        let ini = format!(
+            "[Interface]\n\
+             PrivateKey = {priv_key}\n\
+             Address = 10.8.1.2/32\n\
+             DNS = search.internal, 2606:4700:4700::1111, 10.8.0.1, 1.1.1.1\n\
+             MTU = 1320\n\
+             Jc = 4\n\
+             Jmin = 10\n\
+             Jmax = 50\n\
+             S1 = 15\n\
+             S2 = 25\n\
+             H1 = 1000\n\
+             H2 = 2000\n\
+             H3 = 3000\n\
+             H4 = 4000\n\
+             \n\
+             [Peer]\n\
+             PublicKey = {pub_key}\n\
+             AllowedIPs = 0.0.0.0/0\n\
+             Endpoint = 127.0.0.1:51820\n\
+             PersistentKeepalive = 25\n"
+        );
+        let (mut profiles, _) = vpn::import_profiles_report(&ini, Some("Polyandia")).unwrap();
+        let profile = profiles.remove(0);
+        let id = profile.id.clone();
+        {
+            let mut st = mgr.state.write().unwrap();
+            st.profiles = vec![profile.to_summary(None)];
+            st.combined_default_route = "direct".to_string();
+            st.combined_rules = vec![AppRouteRule {
+                process: "zhub.exe".to_string(),
+                route: "direct".to_string(),
+            }];
+            st.domain_rules = vec![DomainRouteRule {
+                domain_suffix: "gstatic.com".to_string(),
+                route: "direct".to_string(),
+                source: "manual".to_string(),
+            }];
+        }
+        *mgr.secrets.write().unwrap() = vec![profile];
+
+        for mode in ["vpn", "combined"] {
+            let start = mgr
+                .prepare_vpn(Some(&id), mode)
+                .await
+                .unwrap_or_else(|e| panic!("prepare_vpn({mode}) failed: {e}"));
+            let cfg: serde_json::Value = serde_json::from_slice(&start.bytes).unwrap();
+            let dns_server = cfg["dns"]["servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["tag"] == "dns")
+                .expect("primary tunnel dns server");
+            assert_eq!(dns_server["server"], "10.8.0.1", "mode={mode}");
+            assert_eq!(dns_server["detour"], "vpn", "mode={mode}");
+
+            let dns_rules = cfg["dns"]["rules"].as_array().expect("dns.rules");
+            let hub_dns = if mode == "combined" {
+                assert_eq!(dns_rules[0]["inbound"], serde_json::json!(["strategy-check"]), "mode={mode}");
+                assert_eq!(dns_rules[0]["server"], "bootstrap", "mode={mode}");
+                &dns_rules[1]
+            } else {
+                &dns_rules[0]
+            };
+            assert_eq!(hub_dns["inbound"], serde_json::json!(["hub-check"]), "mode={mode}");
+            assert_eq!(hub_dns["server"], "dns", "mode={mode}");
+            assert!(hub_dns.get("strategy").is_none(), "deprecated dns.rules strategy in mode={mode}");
+            let route_rules = cfg["route"]["rules"].as_array().expect("route.rules");
+            let hub_route = if mode == "combined" {
+                assert_eq!(route_rules[0]["inbound"], serde_json::json!(["strategy-check"]), "mode={mode}");
+                assert_eq!(route_rules[0]["outbound"], "direct", "mode={mode}");
+                &route_rules[1]
+            } else {
+                &route_rules[0]
+            };
+            assert_eq!(hub_route["inbound"], serde_json::json!(["hub-check"]), "mode={mode}");
+            assert_eq!(hub_route["action"], "resolve", "mode={mode}");
+            assert_eq!(hub_route["strategy"], "ipv4_only", "mode={mode}");
+
+            if let Some(bin) = std::env::var_os("ZHUB_TEST_SING_BOX") {
+                let path = dir.path().join(format!("awg-dns-{mode}.json"));
+                std::fs::write(&path, &*start.bytes).unwrap();
+                assert!(
+                    std::process::Command::new(bin)
+                        .args(["check", "-c"])
+                        .arg(&path)
+                        .status()
+                        .unwrap()
+                        .success(),
+                    "sing-box check failed for mode={mode}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn warp_generation_retries_with_ephemeral_zapret_when_off_and_always_stops_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Case A: mode=off, no Zapret running -> starts ephemeral Zapret, retries, succeeds, stops it.
+        let starts = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let s1 = starts.clone();
+        let st1 = stops.clone();
+        let a1 = attempts.clone();
+        let res = super::games_tg::run_warp_with_ephemeral_zapret(
+            "off",
+            false,
+            false,
+            true,
+            true,
+            || {
+                let a = a1.clone();
+                async move {
+                    if a.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err(ZhubError::Network("Cloudflare WARP TLS handshake timed out".into()))
+                    } else {
+                        Ok("warp-ok")
+                    }
+                }
+            },
+            || {
+                s1.fetch_add(1, Ordering::SeqCst);
+                let stop_counter = st1.clone();
+                Ok(super::games_tg::EphemeralGuard::new(move || {
+                    stop_counter.fetch_add(1, Ordering::SeqCst);
+                }))
+            },
+            Duration::from_millis(0),
+        )
+        .await;
+        assert_eq!(res.unwrap(), "warp-ok");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+
+        // Case B: retry also fails -> ephemeral Zapret is STILL stopped and error guides user.
+        let starts = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let s2 = starts.clone();
+        let st2 = stops.clone();
+        let err = super::games_tg::run_warp_with_ephemeral_zapret(
+            "off",
+            false,
+            false,
+            true,
+            true,
+            || async { Err::<&str, _>(ZhubError::Network("Cloudflare WARP TLS handshake timed out".into())) },
+            || {
+                s2.fetch_add(1, Ordering::SeqCst);
+                let stop_counter = st2.clone();
+                Ok(super::games_tg::EphemeralGuard::new(move || {
+                    stop_counter.fetch_add(1, Ordering::SeqCst);
+                }))
+            },
+            Duration::from_millis(0),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        let msg = err.to_string();
+        assert!(msg.contains("api.cloudflareclient.com") && msg.contains("Zapret"), "{msg}");
+
+        // Case C: mode=vpn or Zapret already running or foreign Zapret -> never spawns ephemeral Zapret.
+        for (mode, winws_running, foreign) in [
+            ("vpn", false, false),
+            ("off", true, false),
+            ("off", false, true),
+        ] {
+            let starts = Arc::new(AtomicUsize::new(0));
+            let s3 = starts.clone();
+            let err = super::games_tg::run_warp_with_ephemeral_zapret(
+                mode,
+                winws_running,
+                foreign,
+                true,
+                false,
+                || async { Err::<&str, _>(ZhubError::Network("Cloudflare WARP TLS handshake timed out".into())) },
+                || {
+                    s3.fetch_add(1, Ordering::SeqCst);
+                    Ok(super::games_tg::EphemeralGuard::new(|| {}))
+                },
+                Duration::from_millis(0),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(starts.load(Ordering::SeqCst), 0, "mode={mode} winws={winws_running} foreign={foreign}");
+            assert!(err.to_string().contains("api.cloudflareclient.com"), "{err}");
+        }
+
+        // Case D: Zapret not installed -> returns helpful Russian hint telling user to install/enable Zapret or VPN.
+        let starts = Arc::new(AtomicUsize::new(0));
+        let err = super::games_tg::run_warp_with_ephemeral_zapret(
+            "off",
+            false,
+            false,
+            false,
+            true,
+            || async { Err::<&str, _>(ZhubError::Network("Cloudflare WARP TLS handshake timed out".into())) },
+            || Err(ZhubError::NotFound("Install zapret2 before enabling Zapret".into())),
+            Duration::from_millis(0),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        let msg = err.to_string();
+        assert!(msg.contains("ТСПУ") && msg.contains("Zapret") && msg.contains("VPN"), "{msg}");
+
+        // Case E: non-network error -> never spawns ephemeral Zapret and returns error unchanged.
+        let starts = Arc::new(AtomicUsize::new(0));
+        let s5 = starts.clone();
+        let err = super::games_tg::run_warp_with_ephemeral_zapret(
+            "off",
+            false,
+            false,
+            true,
+            true,
+            || async { Err::<&str, _>(ZhubError::validation("server", "Unknown WARP server")) },
+            || {
+                s5.fetch_add(1, Ordering::SeqCst);
+                Ok(super::games_tg::EphemeralGuard::new(|| {}))
+            },
+            Duration::from_millis(0),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert!(err.to_string().contains("Unknown WARP server"), "{err}");
+
+        // Case F: HTTP 429 from Cloudflare -> never spawns ephemeral Zapret.
+        let starts = Arc::new(AtomicUsize::new(0));
+        let s6 = starts.clone();
+        let err = super::games_tg::run_warp_with_ephemeral_zapret(
+            "off",
+            false,
+            false,
+            true,
+            true,
+            || async { Err::<&str, _>(ZhubError::Network("Cloudflare WARP registration: HTTP 429".into())) },
+            || {
+                s6.fetch_add(1, Ordering::SeqCst);
+                Ok(super::games_tg::EphemeralGuard::new(|| {}))
+            },
+            Duration::from_millis(0),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert!(err.to_string().contains("HTTP 429"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn warp_generation_falls_back_to_mirror_only_after_direct_and_ephemeral_zapret_fail() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Case 1: primary succeeds -> mirror never called.
+        let mirror_calls = Arc::new(AtomicUsize::new(0));
+        let mc = mirror_calls.clone();
+        let res = super::games_tg::run_warp_with_mirror_fallback(
+            || async { Ok::<_, ZhubError>("primary-ok") },
+            true,
+            || async move {
+                mc.fetch_add(1, Ordering::SeqCst);
+                Ok("mirror-ok")
+            },
+        )
+        .await;
+        assert_eq!(res.unwrap(), "primary-ok");
+        assert_eq!(mirror_calls.load(Ordering::SeqCst), 0);
+
+        // Case 2: primary fails with Network error and allow_mirror=true -> mirror called once.
+        let mirror_calls = Arc::new(AtomicUsize::new(0));
+        let mc = mirror_calls.clone();
+        let res = super::games_tg::run_warp_with_mirror_fallback(
+            || async { Err::<&str, _>(ZhubError::Network("api.cloudflareclient.com timeout".into())) },
+            true,
+            || async move {
+                mc.fetch_add(1, Ordering::SeqCst);
+                Ok("mirror-ok")
+            },
+        )
+        .await;
+        assert_eq!(res.unwrap(), "mirror-ok");
+        assert_eq!(mirror_calls.load(Ordering::SeqCst), 1);
+
+        // Case 3: allow_mirror=false (MASQUE) -> mirror never called, returns primary error.
+        let mirror_calls = Arc::new(AtomicUsize::new(0));
+        let mc = mirror_calls.clone();
+        let err = super::games_tg::run_warp_with_mirror_fallback(
+            || async { Err::<&str, _>(ZhubError::Network("primary-tsup-err".into())) },
+            false,
+            || async move {
+                mc.fetch_add(1, Ordering::SeqCst);
+                Ok("mirror-ok")
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(mirror_calls.load(Ordering::SeqCst), 0);
+        assert!(err.to_string().contains("primary-tsup-err"), "{err}");
+
+        // Case 4: validation error -> mirror never called, returns validation error unchanged.
+        let mirror_calls = Arc::new(AtomicUsize::new(0));
+        let mc = mirror_calls.clone();
+        let err = super::games_tg::run_warp_with_mirror_fallback(
+            || async { Err::<&str, _>(ZhubError::validation("server", "Unknown WARP server")) },
+            true,
+            || async move {
+                mc.fetch_add(1, Ordering::SeqCst);
+                Ok("mirror-ok")
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(mirror_calls.load(Ordering::SeqCst), 0);
+        assert!(err.to_string().contains("Unknown WARP server"), "{err}");
+
+        // Case 5: both primary and mirror fail -> returns primary user-friendly error.
+        let mirror_calls = Arc::new(AtomicUsize::new(0));
+        let mc = mirror_calls.clone();
+        let err = super::games_tg::run_warp_with_mirror_fallback(
+            || async { Err::<&str, _>(ZhubError::Network("primary-friendly-hint".into())) },
+            true,
+            || async move {
+                mc.fetch_add(1, Ordering::SeqCst);
+                Err(ZhubError::Network("mirror-down".into()))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(mirror_calls.load(Ordering::SeqCst), 1);
+        assert!(err.to_string().contains("primary-friendly-hint"), "{err}");
     }

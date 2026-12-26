@@ -6,6 +6,7 @@ use reqwest::redirect::Policy;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde::Deserialize;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
@@ -508,6 +509,56 @@ pub(crate) fn compute_tls_record_split_plan(
 /// TLSPlaintext records right in the middle of the SNI (`cloudflare`) so
 /// stateful DPI engines that do not reassemble across TLS record boundaries
 /// cannot match the SNI.
+/// Walk a TLS 1.x Handshake ClientHello payload to locate the midpoint of the
+/// first `server_name` (extension `0x0000`) hostname so any domain can be split
+/// across two TLSPlaintext records without a hardcoded suffix list.
+fn find_client_hello_sni_midpoint(payload: &[u8]) -> Option<usize> {
+    if payload.len() < 38 || payload[0] != 0x01 {
+        return None;
+    }
+    // 1 byte handshake type + 3 byte length + 2 byte legacy_version + 32 byte random
+    let mut pos = 38usize;
+    let sid_len = *payload.get(pos)? as usize;
+    pos = pos.checked_add(1 + sid_len)?;
+    let cs_len = u16::from_be_bytes([*payload.get(pos)?, *payload.get(pos + 1)?]) as usize;
+    pos = pos.checked_add(2 + cs_len)?;
+    let comp_len = *payload.get(pos)? as usize;
+    pos = pos.checked_add(1 + comp_len)?;
+    let exts_len = u16::from_be_bytes([*payload.get(pos)?, *payload.get(pos + 1)?]) as usize;
+    pos = pos.checked_add(2)?;
+    let exts_end = pos.checked_add(exts_len)?.min(payload.len());
+
+    while pos + 4 <= exts_end {
+        let ext_type = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
+        let ext_len = u16::from_be_bytes([payload[pos + 2], payload[pos + 3]]) as usize;
+        pos += 4;
+        let ext_end = pos.checked_add(ext_len)?;
+        if ext_end > exts_end {
+            return None;
+        }
+        if ext_type == 0x0000 && ext_len >= 5 {
+            let list_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
+            let mut p = pos + 2;
+            let list_end = (p + list_len).min(ext_end);
+            while p + 3 <= list_end {
+                let name_type = payload[p];
+                let name_len = u16::from_be_bytes([payload[p + 1], payload[p + 2]]) as usize;
+                p += 3;
+                if p + name_len > list_end {
+                    return None;
+                }
+                if name_type == 0x00 && name_len >= 2 {
+                    return Some(p + name_len / 2);
+                }
+                p += name_len;
+            }
+            return None;
+        }
+        pos = ext_end;
+    }
+    None
+}
+
 pub(crate) fn fragment_client_hello_tls_records(buf: &[u8]) -> Option<(Vec<u8>, Vec<usize>)> {
     if buf.len() < 22 || buf[0] != 0x16 || buf[1] != 0x03 {
         return None;
@@ -518,14 +569,23 @@ pub(crate) fn fragment_client_hello_tls_records(buf: &[u8]) -> Option<(Vec<u8>, 
     }
     let payload = &buf[5..5 + rec_len];
     let trailing = &buf[5 + rec_len..];
-    let sni_needles: [&[u8]; 5] = [b"cloudflare", b"vk.com", b"ozon.ru", b"ya.ru", b"max.ru"];
-    let raw_split = sni_needles
-        .iter()
-        .find_map(|needle| {
-            payload
-                .windows(needle.len())
-                .position(|w| w == *needle)
-                .map(|idx| idx + (needle.len() / 2).max(1))
+    let sni_needles: [&[u8]; 7] = [
+        b"cloudflare",
+        b"telegram",
+        b".co.uk",
+        b"vk.com",
+        b"ozon.ru",
+        b"ya.ru",
+        b"max.ru",
+    ];
+    let raw_split = find_client_hello_sni_midpoint(payload)
+        .or_else(|| {
+            sni_needles.iter().find_map(|needle| {
+                payload
+                    .windows(needle.len())
+                    .position(|w| w == *needle)
+                    .map(|idx| idx + (needle.len() / 2).max(1))
+            })
         })
         .unwrap_or(rec_len / 2);
     let (split_at, _part2_len, rebuilt_len) =
@@ -556,6 +616,8 @@ pub(crate) struct SplitHelloStream<S> {
     cut_idx: usize,
     orig_len: usize,
     split_done: bool,
+    chunk_delay: Option<Duration>,
+    delay: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl<S> SplitHelloStream<S> {
@@ -567,7 +629,17 @@ impl<S> SplitHelloStream<S> {
             cut_idx: 0,
             orig_len: 0,
             split_done: false,
+            chunk_delay: None,
+            delay: None,
         }
+    }
+
+    pub(crate) fn with_chunk_delay(inner: S, chunk_delay: Duration) -> Self {
+        let mut s = Self::new(inner);
+        if !chunk_delay.is_zero() {
+            s.chunk_delay = Some(chunk_delay);
+        }
+        s
     }
 }
 
@@ -590,6 +662,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SplitHelloStream<S> {
         let this = self.get_mut();
         if !this.pending.is_empty() {
             while this.cut_idx < this.cuts.len().saturating_sub(1) {
+                if let Some(sleep) = this.delay.as_mut() {
+                    match sleep.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(()) => this.delay = None,
+                    }
+                }
                 let idx = this.cut_idx;
                 let start = this.cuts[idx];
                 let end = this.cuts[idx + 1];
@@ -605,17 +683,27 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SplitHelloStream<S> {
                         this.cuts[idx] += n;
                         if this.cuts[idx] >= end {
                             this.cut_idx += 1;
+                            if this.cut_idx < this.cuts.len().saturating_sub(1) {
+                                if let Some(d) = this.chunk_delay {
+                                    let mut sleep = Box::pin(tokio::time::sleep(d));
+                                    if sleep.as_mut().poll(cx).is_pending() {
+                                        this.delay = Some(sleep);
+                                        return Poll::Pending;
+                                    }
+                                }
+                            }
                         }
                     }
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => return Poll::Pending,
                 }
             }
-            let reported = this.orig_len;
+            let reported = this.orig_len.min(buf.len());
             this.pending.clear();
             this.cuts.clear();
             this.cut_idx = 0;
             this.orig_len = 0;
+            this.delay = None;
             return Poll::Ready(Ok(reported));
         }
         if !this.split_done && buf.len() >= 22 && buf[0] == 0x16 && buf[1] == 0x03 {
@@ -729,7 +817,7 @@ async fn cf_api_request_single_split_tls(
     req_head: Arc<String>,
     payload: Arc<Vec<u8>>,
 ) -> ZhubResult<(u16, Vec<u8>)> {
-    let tcp = tokio::time::timeout(Duration::from_millis(3500), TcpStream::connect(target))
+    let tcp = tokio::time::timeout(Duration::from_millis(2500), TcpStream::connect(target))
         .await
         .map_err(|_| ZhubError::Network("Cloudflare WARP TCP connection timed out".into()))?
         .map_err(|e| ZhubError::Network(format!("Cloudflare WARP TCP connect failed: {e}")))?;
@@ -738,8 +826,11 @@ async fn cf_api_request_single_split_tls(
     let server_name = ServerName::try_from(WARP_REG_HOST)
         .map_err(|_| ZhubError::Config("Invalid Cloudflare WARP server name".into()))?;
     let mut tls = tokio::time::timeout(
-        Duration::from_millis(4500),
-        cf_api_tls_connector().connect(server_name, SplitHelloStream::new(tcp)),
+        Duration::from_millis(4000),
+        cf_api_tls_connector().connect(
+            server_name,
+            SplitHelloStream::with_chunk_delay(tcp, Duration::from_millis(20)),
+        ),
     )
     .await
     .map_err(|_| ZhubError::Network("Cloudflare WARP TLS handshake timed out".into()))?
@@ -765,33 +856,63 @@ async fn cf_api_request_single_split_tls(
     decode_http_response(&raw)
 }
 
+pub(crate) fn is_usable_cf_api_status(status: u16) -> bool {
+    status < 500 && status != 429
+}
+
+fn build_cf_api_split_targets(dns_ipv4s: &[Ipv4Addr]) -> Vec<std::net::SocketAddr> {
+    let mut targets: Vec<std::net::SocketAddr> = Vec::with_capacity(6);
+    let mut push_unique = |ip: Ipv4Addr, port: u16| {
+        if targets.len() >= 6 {
+            return;
+        }
+        let sa = std::net::SocketAddr::new(IpAddr::V4(ip), port);
+        if !targets.contains(&sa) {
+            targets.push(sa);
+        }
+    };
+
+    if let Some(&first) = dns_ipv4s.first() {
+        push_unique(first, 443);
+        push_unique(first, 8443);
+    }
+    push_unique(Ipv4Addr::new(162, 159, 198, 1), 8443);
+    push_unique(Ipv4Addr::new(162, 159, 198, 1), 443);
+    if let Some(&second) = dns_ipv4s.get(1) {
+        push_unique(second, 8443);
+    } else {
+        push_unique(Ipv4Addr::new(162, 159, 197, 1), 8443);
+    }
+    push_unique(Ipv4Addr::new(188, 114, 96, 1), 443);
+    // Fallback slots when DNS returned fewer than 2 IPv4 addresses.
+    push_unique(Ipv4Addr::new(162, 159, 197, 1), 443);
+    push_unique(Ipv4Addr::new(162, 159, 192, 1), 443);
+    push_unique(Ipv4Addr::new(162, 159, 193, 1), 443);
+    targets
+}
+
 pub(crate) async fn cf_api_request_split_tls(
     method: &str,
     path: &str,
     extra_headers: &[(&str, &str)],
     payload_bytes: &[u8],
 ) -> ZhubResult<(u16, Vec<u8>)> {
-    let mut targets: Vec<std::net::SocketAddr> = Vec::new();
+    let mut dns_ipv4s: Vec<Ipv4Addr> = Vec::new();
     if let Ok(Ok(addrs)) = tokio::time::timeout(
         Duration::from_secs(2),
         tokio::net::lookup_host((WARP_REG_HOST, 443)),
     )
     .await
     {
-        for sa in addrs.filter(|sa| sa.is_ipv4()) {
-            if !targets.contains(&sa) {
-                targets.push(sa);
+        for sa in addrs {
+            if let IpAddr::V4(ip) = sa.ip() {
+                if !dns_ipv4s.contains(&ip) {
+                    dns_ipv4s.push(ip);
+                }
             }
         }
     }
-    for raw in ["162.159.198.1", "162.159.197.1", "162.159.192.1", "162.159.193.1"] {
-        if let Ok(ip) = raw.parse::<Ipv4Addr>() {
-            let sa = std::net::SocketAddr::new(IpAddr::V4(ip), 443);
-            if !targets.contains(&sa) {
-                targets.push(sa);
-            }
-        }
-    }
+    let targets = build_cf_api_split_targets(&dns_ipv4s);
 
     let mut req_head = format!(
         "{method} {path} HTTP/1.1\r\n\
@@ -809,22 +930,27 @@ pub(crate) async fn cf_api_request_split_tls(
     let req_head = Arc::new(req_head);
     let payload = Arc::new(payload_bytes.to_vec());
     let mut set = tokio::task::JoinSet::new();
-    for target in targets.into_iter().take(4) {
+    for target in targets {
         let head = Arc::clone(&req_head);
         let body = Arc::clone(&payload);
         set.spawn(async move { cf_api_request_single_split_tls(target, head, body).await });
     }
 
     let mut last_err = ZhubError::Network("Cloudflare WARP IPv4 address not found".into());
+    let mut fallback_resp: Option<(u16, Vec<u8>)> = None;
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok(Ok(resp)) => {
+            Ok(Ok((status, body))) if is_usable_cf_api_status(status) => {
                 set.abort_all();
-                return Ok(resp);
+                return Ok((status, body));
             }
+            Ok(Ok(resp)) => fallback_resp = Some(resp),
             Ok(Err(e)) => last_err = e,
             Err(_) => {}
         }
+    }
+    if let Some(resp) = fallback_resp {
+        return Ok(resp);
     }
     Err(last_err)
 }
@@ -858,7 +984,7 @@ pub async fn register_warp_profile(format: Option<&str>) -> ZhubResult<VpnProfil
     let client = reqwest::Client::builder()
         .user_agent("okhttp/3.12.1")
         .local_address(Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)))
-        .timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(3))
         .redirect(Policy::none())
         .build()
         .map_err(|e| ZhubError::Network(format!("HTTP client error: {e}")))?;
@@ -883,7 +1009,7 @@ pub async fn register_warp_profile(format: Option<&str>) -> ZhubResult<VpnProfil
         .await;
 
     let (status, body) = match direct_res {
-        Ok(resp) if resp.status().as_u16() < 500 => {
+        Ok(resp) if is_usable_cf_api_status(resp.status().as_u16()) => {
             let status = resp.status().as_u16();
             let body = crate::updater::read_bounded_bytes(resp, WARP_MAX_RESPONSE_BYTES, "Cloudflare WARP API").await?;
             (status, body)
@@ -935,29 +1061,199 @@ pub async fn register_warp_profile(format: Option<&str>) -> ZhubResult<VpnProfil
     );
     let best_endpoint = api_endpoint_v4;
 
+    Ok(build_warp_profile_for_format(
+        format,
+        priv_b64,
+        peer_pub,
+        addresses,
+        reserved,
+        &best_endpoint,
+    ))
+}
+
+const CLOUDFLARE_WARP_PINNED_PEER_PUB: &str = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
+const WARP_MIRROR_ENDPOINTS: &[&str] = &[
+    "https://warp-vercel-murex.warp-api.cfd",
+    "https://warp-netlify.warp-api.cfd",
+    "https://warp-workers.warp-api.cfd",
+    "https://warp-sub.warp-api.cfd",
+];
+
+#[derive(Deserialize)]
+struct WarpMirrorResponse {
+    #[serde(rename = "privKey")]
+    priv_key: String,
+    peer_pub: String,
+    client_ipv4: String,
+    #[serde(default)]
+    client_ipv6: Option<String>,
+}
+
+fn build_warp_profile_for_format(
+    format: Option<&str>,
+    priv_b64: String,
+    peer_pub: String,
+    addresses: Vec<String>,
+    reserved: Option<Vec<u8>>,
+    best_endpoint: &str,
+) -> VpnProfileSecret {
     let fmt_lower = format.map(|s| s.trim().to_ascii_lowercase());
     match fmt_lower.as_deref() {
-        Some("wireguard") => Ok(build_warp_wireguard_profile(
+        Some("wireguard") => build_warp_wireguard_profile(
             priv_b64,
             peer_pub,
             addresses,
             reserved,
-            Some(&best_endpoint),
-        )),
-        Some("amneziawg_native") => Ok(build_warp_amneziawg_profile(
+            Some(best_endpoint),
+        ),
+        Some("amneziawg_native") => build_warp_amneziawg_profile(
             priv_b64,
             peer_pub,
             addresses,
-            &best_endpoint,
-        )),
-        _ => Ok(build_warp_amneziawg_singbox_profile(
+            best_endpoint,
+        ),
+        _ => build_warp_amneziawg_singbox_profile(
             priv_b64,
             peer_pub,
             addresses,
             reserved,
-            &best_endpoint,
-        )),
+            best_endpoint,
+        ),
     }
+}
+
+pub(crate) fn parse_warp_mirror_registration(
+    body: &[u8],
+) -> ZhubResult<(String, String, Vec<String>)> {
+    let parsed: WarpMirrorResponse = serde_json::from_slice(body)
+        .map_err(|_| ZhubError::Network("Invalid WARP mirror registration payload".into()))?;
+
+    let priv_b64 = parsed.priv_key.trim();
+    let priv_bytes = BASE64
+        .decode(priv_b64)
+        .map_err(|_| ZhubError::Security("WARP mirror returned invalid private key encoding".into()))?;
+    if priv_bytes.len() != 32 || !priv_bytes.iter().any(|&b| b != 0) {
+        return Err(ZhubError::Security(
+            "WARP mirror returned invalid private key material".into(),
+        ));
+    }
+
+    if parsed.peer_pub.trim() != CLOUDFLARE_WARP_PINNED_PEER_PUB {
+        return Err(ZhubError::Security(
+            "WARP mirror returned unexpected peer public key".into(),
+        ));
+    }
+
+    let v4_raw = parsed.client_ipv4.trim();
+    let v4_str = v4_raw.strip_suffix("/32").unwrap_or(v4_raw);
+    let v4: Ipv4Addr = v4_str
+        .parse()
+        .map_err(|_| ZhubError::Network("WARP mirror returned invalid IPv4 address".into()))?;
+    let oct = v4.octets();
+    let is_warp_v4 = oct[0] == 172 && (16..=31).contains(&oct[1]);
+    let collides_zh_tun = oct[0] == 172 && oct[1] == 29 && oct[2] == 209 && oct[3] <= 3;
+    if !is_warp_v4 || collides_zh_tun {
+        return Err(ZhubError::Security(
+            "WARP mirror returned unexpected IPv4 address range".into(),
+        ));
+    }
+    let mut addresses = vec![format!("{v4}/32")];
+
+    if let Some(v6_raw) = parsed
+        .client_ipv6
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let v6_str = v6_raw.strip_suffix("/128").unwrap_or(v6_raw);
+        let v6: std::net::Ipv6Addr = v6_str
+            .parse()
+            .map_err(|_| ZhubError::Network("WARP mirror returned invalid IPv6 address".into()))?;
+        let segs = v6.segments();
+        let is_warp_v6 = (segs[0] == 0x2606 && segs[1] == 0x4700) || segs[0] == 0xfd01;
+        if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || !is_warp_v6 {
+            return Err(ZhubError::Security(
+                "WARP mirror returned unexpected IPv6 address range".into(),
+            ));
+        }
+        addresses.push(format!("{v6}/128"));
+    }
+
+    Ok((
+        priv_b64.to_string(),
+        CLOUDFLARE_WARP_PINNED_PEER_PUB.to_string(),
+        addresses,
+    ))
+}
+
+/// Fallback registration via public `warp-api.cfd` mirrors (Vercel/Netlify/Workers)
+/// used by `warp-generation-config.github.io`, with strict pinning of Cloudflare's
+/// official peer public key and key/IP validation.
+pub async fn register_warp_profile_via_mirror(format: Option<&str>) -> ZhubResult<VpnProfileSecret> {
+    crate::init_crypto_provider();
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("zhub/", env!("CARGO_PKG_VERSION")))
+        .local_address(Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)))
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(4))
+        .build()
+        .map_err(|e| ZhubError::Network(format!("HTTP client error: {e}")))?;
+
+    // Stagger mirrors slightly so Vercel/Netlify win first while bounding
+    // worst-case wall-clock latency to ~4.8s instead of 16s sequential.
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, url) in WARP_MIRROR_ENDPOINTS.iter().copied().enumerate() {
+        let client = client.clone();
+        set.spawn(async move {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis(250 * idx as u64)).await;
+            }
+            let resp = client
+                .get(url)
+                .header("X-Client", "WARP")
+                .send()
+                .await
+                .map_err(|e| (url, ZhubError::Network(format!("WARP mirror request failed: {e}"))))?;
+            if !resp.status().is_success() {
+                let code = resp.status().as_u16();
+                return Err((
+                    url,
+                    ZhubError::Network(format!("WARP mirror returned HTTP {code}")),
+                ));
+            }
+            let body = crate::updater::read_bounded_bytes(
+                resp,
+                WARP_MAX_RESPONSE_BYTES,
+                "WARP mirror",
+            )
+            .await
+            .map_err(|e| (url, e))?;
+            parse_warp_mirror_registration(&body).map_err(|e| (url, e))
+        });
+    }
+
+    let mut last_err = ZhubError::Network("No WARP mirror endpoints configured".into());
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok((priv_b64, peer_pub, addresses))) => {
+                set.abort_all();
+                return Ok(build_warp_profile_for_format(
+                    format,
+                    priv_b64,
+                    peer_pub,
+                    addresses,
+                    None,
+                    WARP_FALLBACK_IPV4_ENDPOINT,
+                ));
+            }
+            Ok(Err((url, e))) => {
+                tracing::warn!("WARP mirror {url} failed: {e}");
+                last_err = e;
+            }
+            Err(_) => {}
+        }
+    }
+    Err(last_err)
 }
 
 const AWG_SIP_I1: &str = "<b 0x494e56495445207369703a626f624062696c6f78692e636f6d205349502f322e300d0a5669613a205349502f322e302f55445020706333332e61746c616e74612e636f6d3b6272616e63683d7a39684734624b3737366173646864730d0a4d61782d466f7277617264733a2037300d0a546f3a20426f62203c7369703a626f624062696c6f78692e636f6d3e0d0a46726f6d3a20416c696365203c7369703a616c6963654061746c616e74612e636f6d3e3b7461673d313932383330313737340d0a43616c6c2d49443a20613834623463373665363637313040706333332e61746c616e74612e636f6d0d0a435365713a2033313431353920494e564954450d0a436f6e746163743a203c7369703a616c69636540706333332e61746c616e74612e636f6d3e0d0a436f6e74656e742d547970653a206170706c69636174696f6e2f7364700d0a436f6e74656e742d4c656e6774683a20300d0a0d0a>";
@@ -1137,10 +1433,27 @@ fn dns_preset_primary_ip(dns: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// Registers a Cloudflare WARP profile using explicit generator options (variant, server, DNS, MTU, IPv6, SNI/I1).
-pub async fn register_warp_profile_with_options(
+struct ValidatedWarpOptions {
+    variant: String,
+    dns: &'static str,
+    ep_host: String,
+    ep_port: u16,
+    server_label: Option<String>,
+}
+
+impl ValidatedWarpOptions {
+    fn base_format(&self) -> Option<&'static str> {
+        if self.variant == "wireguard" {
+            Some("wireguard")
+        } else {
+            Some("amneziawg")
+        }
+    }
+}
+
+fn validate_warp_generator_options(
     opts: &crate::types::WarpGeneratorOptions,
-) -> ZhubResult<VpnProfileSecret> {
+) -> ZhubResult<ValidatedWarpOptions> {
     let variant = opts
         .variant
         .as_deref()
@@ -1156,13 +1469,27 @@ pub async fn register_warp_profile_with_options(
         opts.server.as_deref(),
         opts.custom_endpoint.as_deref(),
     )?;
+    Ok(ValidatedWarpOptions {
+        variant,
+        dns,
+        ep_host,
+        ep_port,
+        server_label,
+    })
+}
 
-    let base_fmt = if variant == "wireguard" {
-        Some("wireguard")
-    } else {
-        Some("amneziawg")
-    };
-    let mut profile = register_warp_profile(base_fmt).await?;
+fn apply_validated_warp_options(
+    mut profile: VpnProfileSecret,
+    opts: &crate::types::WarpGeneratorOptions,
+    validated: ValidatedWarpOptions,
+) -> VpnProfileSecret {
+    let ValidatedWarpOptions {
+        variant,
+        dns,
+        ep_host,
+        ep_port,
+        server_label,
+    } = validated;
 
     // Apply chosen endpoint, MTU, IPv6, keepalive, and DNS.
     if let Some(ep) = profile.endpoint.as_mut() {
@@ -1264,7 +1591,25 @@ pub async fn register_warp_profile_with_options(
         profile.name = format!("Cloudflare WARP (WireGuard · {srv})");
     }
 
-    Ok(profile)
+    profile
+}
+
+/// Registers a Cloudflare WARP profile using explicit generator options (variant, server, DNS, MTU, IPv6, SNI/I1).
+pub async fn register_warp_profile_with_options(
+    opts: &crate::types::WarpGeneratorOptions,
+) -> ZhubResult<VpnProfileSecret> {
+    let validated = validate_warp_generator_options(opts)?;
+    let profile = register_warp_profile(validated.base_format()).await?;
+    Ok(apply_validated_warp_options(profile, opts, validated))
+}
+
+/// Registers a Cloudflare WARP profile via `warp-api.cfd` mirrors using explicit generator options.
+pub async fn register_warp_profile_with_options_via_mirror(
+    opts: &crate::types::WarpGeneratorOptions,
+) -> ZhubResult<VpnProfileSecret> {
+    let validated = validate_warp_generator_options(opts)?;
+    let profile = register_warp_profile_via_mirror(validated.base_format()).await?;
+    Ok(apply_validated_warp_options(profile, opts, validated))
 }
 
 #[cfg(test)]
@@ -1326,6 +1671,85 @@ mod tests {
             assert_eq!(stream.inner.0.len(), 4);
             assert_eq!(stream.inner.0[3], plain);
         });
+    }
+
+    #[tokio::test]
+    async fn split_hello_stream_with_chunk_delay_paces_writes_and_preserves_records() {
+        struct TimedWriter(Vec<(std::time::Instant, Vec<u8>)>);
+        impl AsyncWrite for TimedWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.0.push((std::time::Instant::now(), buf.to_vec()));
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut payload = vec![0x01u8; 20];
+        payload.extend_from_slice(b"api.cloudflareclient.com");
+        payload.extend_from_slice(&[0x02u8; 16]);
+        let mut hello = vec![0x16u8, 0x03, 0x01];
+        hello.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        hello.extend_from_slice(&payload);
+
+        let mut stream = SplitHelloStream::with_chunk_delay(
+            TimedWriter(Vec::new()),
+            Duration::from_millis(20),
+        );
+        let written = stream.write(&hello).await.unwrap();
+        assert_eq!(written, hello.len());
+        assert_eq!(stream.inner.0.len(), 3);
+        let gap1 = stream.inner.0[1].0.duration_since(stream.inner.0[0].0);
+        let gap2 = stream.inner.0[2].0.duration_since(stream.inner.0[1].0);
+        assert!(gap1 >= Duration::from_millis(12), "expected paced gap1, got {gap1:?}");
+        assert!(gap2 >= Duration::from_millis(12), "expected paced gap2, got {gap2:?}");
+        let reassembled: Vec<u8> = stream
+            .inner
+            .0
+            .iter()
+            .flat_map(|(_, b)| b.iter().copied())
+            .collect();
+        assert_eq!(reassembled.len(), hello.len() + 5);
+    }
+
+    #[test]
+    fn cf_api_split_targets_interleave_ports_443_and_8443_with_fallback_ips() {
+        let dns = [
+            "162.159.143.174".parse::<Ipv4Addr>().unwrap(),
+            "172.66.3.170".parse::<Ipv4Addr>().unwrap(),
+        ];
+        let targets = build_cf_api_split_targets(&dns);
+        assert_eq!(targets.len(), 6);
+        assert!(targets.contains(&"162.159.143.174:443".parse().unwrap()));
+        assert!(targets.contains(&"162.159.143.174:8443".parse().unwrap()));
+        assert!(targets.contains(&"162.159.198.1:8443".parse().unwrap()));
+        assert!(targets.contains(&"172.66.3.170:8443".parse().unwrap()));
+        assert!(targets.contains(&"188.114.96.1:443".parse().unwrap()));
+        assert!(!targets.contains(&"188.114.96.1:8443".parse().unwrap()));
+
+        // Without DNS results, fallback list still provides both 443 and 8443 targets.
+        let no_dns = build_cf_api_split_targets(&[]);
+        assert_eq!(no_dns.len(), 6);
+        assert!(no_dns.iter().any(|sa| sa.port() == 8443));
+        assert!(no_dns.iter().any(|sa| sa.port() == 443));
+    }
+
+    #[test]
+    fn cf_api_race_status_classifies_rate_limit_and_5xx_as_retryable() {
+        assert!(is_usable_cf_api_status(200));
+        assert!(is_usable_cf_api_status(201));
+        assert!(is_usable_cf_api_status(400));
+        assert!(!is_usable_cf_api_status(429));
+        assert!(!is_usable_cf_api_status(502));
+        assert!(!is_usable_cf_api_status(503));
     }
 
     #[test]
@@ -1491,6 +1915,112 @@ mod tests {
             "Endpoint = 162.159.192.1:2408",
         ] {
             assert!(cfg.contains(needle), "missing {needle} in:\n{cfg}");
+        }
+    }
+
+    #[test]
+    fn warp_mirror_registration_pins_cloudflare_peer_and_validates_keys_without_echoing_secrets() {
+        let valid_priv = BASE64.encode([7u8; 32]);
+        let rogue_pub = BASE64.encode([9u8; 32]);
+        let pinned_pub = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
+
+        // Valid dual-stack response
+        let ok_body = serde_json::json!({
+            "success": true,
+            "privKey": valid_priv,
+            "peer_pub": pinned_pub,
+            "client_ipv4": "172.16.0.2",
+            "client_ipv6": "2606:4700:110:873d::1"
+        })
+        .to_string();
+        let (priv_b64, peer_pub, addrs) = parse_warp_mirror_registration(ok_body.as_bytes()).unwrap();
+        assert_eq!(priv_b64, valid_priv);
+        assert_eq!(peer_pub, pinned_pub);
+        assert_eq!(addrs, vec!["172.16.0.2/32", "2606:4700:110:873d::1/128"]);
+
+        // Rogue peer_pub rejected without echoing secrets
+        let rogue_body = serde_json::json!({
+            "privKey": valid_priv,
+            "peer_pub": rogue_pub,
+            "client_ipv4": "172.16.0.2"
+        })
+        .to_string();
+        let err = parse_warp_mirror_registration(rogue_body.as_bytes()).unwrap_err().to_string();
+        assert!(!err.contains(&valid_priv) && !err.contains(&rogue_pub), "{err}");
+        assert!(err.contains("peer"), "{err}");
+
+        // Invalid / wrong-length / all-zero privKey rejected without echoing raw value
+        for bad_priv in ["not-base64!!!".to_string(), BASE64.encode([0u8; 32]), BASE64.encode([1u8; 16])] {
+            let body = serde_json::json!({
+                "privKey": bad_priv,
+                "peer_pub": pinned_pub,
+                "client_ipv4": "172.16.0.2"
+            })
+            .to_string();
+            let err = parse_warp_mirror_registration(body.as_bytes()).unwrap_err().to_string();
+            assert!(!err.contains(&bad_priv), "leaked bad privKey: {err}");
+        }
+
+        // Invalid client_ipv4 / out-of-range IPs rejected
+        for bad_ip in ["not-an-ip", "127.0.0.1", "0.0.0.0", "172.29.209.1", "1.1.1.1"] {
+            let body = serde_json::json!({
+                "privKey": valid_priv,
+                "peer_pub": pinned_pub,
+                "client_ipv4": bad_ip
+            })
+            .to_string();
+            assert!(parse_warp_mirror_registration(body.as_bytes()).is_err(), "expected err for {bad_ip}");
+        }
+
+        // Out-of-range IPv6 rejected
+        for bad_v6 in ["::1", "fe80::1", "fd77:7a68:7562::1"] {
+            let body = serde_json::json!({
+                "privKey": valid_priv,
+                "peer_pub": pinned_pub,
+                "client_ipv4": "172.16.0.2",
+                "client_ipv6": bad_v6
+            })
+            .to_string();
+            assert!(parse_warp_mirror_registration(body.as_bytes()).is_err(), "expected err for {bad_v6}");
+        }
+
+        // Missing client_ipv6 still succeeds with IPv4 only
+        let no_v6 = serde_json::json!({
+            "privKey": valid_priv,
+            "peer_pub": pinned_pub,
+            "client_ipv4": "172.16.0.2/32"
+        })
+        .to_string();
+        let (_, _, addrs_v4) = parse_warp_mirror_registration(no_v6.as_bytes()).unwrap();
+        assert_eq!(addrs_v4, vec!["172.16.0.2/32"]);
+    }
+
+    #[test]
+    fn fragment_client_hello_splits_telegram_and_cf_proxy_sni() {
+        for (host, needle) in [
+            ("kws2.web.telegram.org", b"telegram".as_slice()),
+            ("kws2.pclead.co.uk", b".co.uk".as_slice()),
+        ] {
+            let mut payload = vec![0x01u8; 20];
+            payload.extend_from_slice(host.as_bytes());
+            payload.extend_from_slice(&[0x02u8; 16]);
+            let mut hello = vec![0x16u8, 0x03, 0x01];
+            hello.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            hello.extend_from_slice(&payload);
+
+            let (rebuilt, _cuts) = fragment_client_hello_tls_records(&hello).expect("split ok");
+            let len1 = u16::from_be_bytes([rebuilt[3], rebuilt[4]]) as usize;
+            let rec1 = &rebuilt[5..5 + len1];
+            let rec2_start = 5 + len1;
+            let len2 = u16::from_be_bytes([rebuilt[rec2_start + 3], rebuilt[rec2_start + 4]]) as usize;
+            let rec2 = &rebuilt[rec2_start + 5..rec2_start + 5 + len2];
+
+            assert!(!rec1.windows(needle.len()).any(|w| w == needle), "rec1 still contains {host}");
+            assert!(!rec2.windows(needle.len()).any(|w| w == needle), "rec2 still contains {host}");
+            let mut joined = Vec::with_capacity(len1 + len2);
+            joined.extend_from_slice(rec1);
+            joined.extend_from_slice(rec2);
+            assert_eq!(joined, payload);
         }
     }
 }

@@ -554,6 +554,15 @@ fn parse_amneziawg_uri(
         .filter(|&p| p > 0)
         .ok_or_else(|| ZhubError::validation("amneziawg", "missing server port"))?;
 
+    let reject_ini_ctrl = |field: &str, val: &str| -> ZhubResult<()> {
+        if val.contains('\r') || val.contains('\n') || val.contains('\0') {
+            return Err(ZhubError::validation(
+                field,
+                "parameter contains forbidden newline or control character",
+            ));
+        }
+        Ok(())
+    };
     let priv_raw = if !u.username().is_empty() {
         percent_decode(u.username())
     } else {
@@ -564,10 +573,12 @@ fn parse_amneziawg_uri(
     let priv_key = priv_raw
         .trim_matches(|c| c == '\r' || c == '\n' || c == '\t')
         .replace(' ', "+");
+    reject_ini_ctrl("amneziawg.private_key", &priv_key)?;
     let pub_key = q_get(q, &["publickey", "public_key", "peer_public_key"])
         .ok_or_else(|| ZhubError::validation("amneziawg", "missing publickey parameter"))?
         .trim_matches(|c| c == '\r' || c == '\n' || c == '\t')
         .replace(' ', "+");
+    reject_ini_ctrl("amneziawg.public_key", &pub_key)?;
     let address_policy = wg_uri_policy_value(u, &["address", "ip", "local_address"], "amneziawg.address")?;
     let allowed_policy = wg_uri_policy_value(u, &["allowedips", "allowed_ips"], "amneziawg.allowed_ips")?;
     let addr = address_policy.as_deref().unwrap_or("10.0.0.2/32");
@@ -578,9 +589,11 @@ fn parse_amneziawg_uri(
     ini.push_str(&format!("PrivateKey = {priv_key}\n"));
     ini.push_str(&format!("Address = {addr}\n"));
     if let Some(dns) = q_get(q, &["dns"]) {
+        reject_ini_ctrl("amneziawg.dns", dns)?;
         ini.push_str(&format!("DNS = {dns}\n"));
     }
     if let Some(mtu) = q_get(q, &["mtu"]) {
+        reject_ini_ctrl("amneziawg.mtu", mtu)?;
         ini.push_str(&format!("MTU = {mtu}\n"));
     }
     for (lower_key, canon_key) in [
@@ -602,6 +615,7 @@ fn parse_amneziawg_uri(
         ("i5", "I5"),
     ] {
         if let Some(val) = q_get(q, &[lower_key]) {
+            reject_ini_ctrl("amneziawg.obfuscation", val)?;
             ini.push_str(&format!("{canon_key} = {val}\n"));
         }
     }
@@ -612,6 +626,7 @@ fn parse_amneziawg_uri(
         let psk = psk_raw
             .trim_matches(|c| c == '\r' || c == '\n' || c == '\t')
             .replace(' ', "+");
+        reject_ini_ctrl("amneziawg.preshared_key", &psk)?;
         ini.push_str(&format!("PresharedKey = {psk}\n"));
     }
     ini.push_str(&format!("AllowedIPs = {allowed}\n"));
@@ -622,6 +637,7 @@ fn parse_amneziawg_uri(
     };
     ini.push_str(&format!("Endpoint = {endpoint_str}\n"));
     if let Some(ka) = q_get(q, &["keepalive", "persistent_keepalive", "persistentkeepalive"]) {
+        reject_ini_ctrl("amneziawg.keepalive", ka)?;
         ini.push_str(&format!("PersistentKeepalive = {ka}\n"));
     }
 
@@ -2183,12 +2199,18 @@ const ALLOWED_SINGBOX_OUTBOUND_TYPES: &[&str] = &[
     "masque",
 ];
 
-fn has_insecure_tls_flag(val: &Value) -> bool {
+pub(super) fn has_insecure_tls_flag(val: &Value) -> bool {
     match val {
         Value::Object(map) => {
-            if let Some(tls) = map.get("tls").and_then(|v| v.as_object()) {
-                if tls.get("insecure").and_then(|v| v.as_bool()) == Some(true) {
-                    return true;
+            for (k, v) in map {
+                if k.eq_ignore_ascii_case("tls") {
+                    if let Some(tls) = v.as_object() {
+                        if tls.iter().any(|(tk, tv)| {
+                            tk.eq_ignore_ascii_case("insecure") && tv.as_bool() == Some(true)
+                        }) {
+                            return true;
+                        }
+                    }
                 }
             }
             map.values().any(has_insecure_tls_flag)
@@ -2255,11 +2277,33 @@ pub(crate) fn validate_backup_profile_security(profile: &VpnProfileSecret) -> Zh
             ));
         }
         if out_type == "shadowsocks" {
-            if let Some(plugin_val) = obj.get("plugin") {
+            let plugin_vals: Vec<&Value> = obj
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("plugin"))
+                .map(|(_, v)| v)
+                .collect();
+            let opts_vals: Vec<&Value> = obj
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("plugin_opts"))
+                .map(|(_, v)| v)
+                .collect();
+            for opts_val in &opts_vals {
+                if !opts_val.is_string() && !opts_val.is_null() {
+                    return Err(ZhubError::Security(
+                        "Shadowsocks plugin_opts must be a string".to_string(),
+                    ));
+                }
+            }
+            for plugin_val in plugin_vals {
                 if let Some(plugin_str) = plugin_val.as_str() {
                     if !plugin_str.trim().is_empty() {
-                        let opts = obj.get("plugin_opts").and_then(|v| v.as_str());
-                        validate_and_normalize_ss_plugin(plugin_str, opts)?;
+                        if opts_vals.is_empty() {
+                            validate_and_normalize_ss_plugin(plugin_str, None)?;
+                        } else {
+                            for opts_val in &opts_vals {
+                                validate_and_normalize_ss_plugin(plugin_str, opts_val.as_str())?;
+                            }
+                        }
                     }
                 } else if !plugin_val.is_null() {
                     return Err(ZhubError::Security(

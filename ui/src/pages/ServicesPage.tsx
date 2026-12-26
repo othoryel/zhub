@@ -535,13 +535,17 @@ export function ServicesPage() {
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [customSitesOpen, setCustomSitesOpen] = useState(false);
 
-  const reveal = (host: string) => {
+  const markSaved = (host: string) => {
     setSearch('');
     setFilterTab('all');
     setAddedHost(host);
     setCustomSitesOpen(false);
     const item = useZhubStore.getState().state?.catalog.find((c) => c.domains.includes(host));
     setExpanded(item?.id ?? '');
+  };
+
+  const reveal = (host: string) => {
+    markSaved(host);
     setServicesTab('catalog');
   };
 
@@ -726,7 +730,7 @@ export function ServicesPage() {
           <AddressCheck onSaved={reveal} onWatch={() => setServicesTab('watch')} />
         </SectionCard>
       ) : servicesTab === 'watch' ? (
-        <WatchlistSection onSaved={reveal} />
+        <WatchlistSection onSaved={markSaved} />
       ) : (
         <div className="space-y-3">
           <div className="space-y-2.5">

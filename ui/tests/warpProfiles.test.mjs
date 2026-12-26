@@ -15,6 +15,9 @@ test('WARP generator offers all regional and LTE servers, updated DNS and no dup
       'Свой адрес', 'FRA #1']) assert.ok(ru.includes(label), label);
     const en = modal('en');
     assert.ok(en.includes('Finland') && en.includes('Netherlands'));
+    assert.ok(ru.includes('ZHub не аффилирован с llimonix') && ru.includes('@warp_generator_bot'));
+    assert.ok(en.includes('ZHub is not affiliated with llimonix') && en.includes('@warp_generator_bot'));
+    assert.ok(ru.includes('text-[var(--text-primary)]') && !ru.includes('text-amber-100'));
     assert.doesNotMatch(ru, /Раздельное туннелирование|Исключить LAN|Сервисы через WARP|HDrezka/);
     assert.doesNotMatch(en, /Split tunneling|Exclude LAN|Services via WARP/);
   } finally {

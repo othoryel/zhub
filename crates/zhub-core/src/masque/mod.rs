@@ -254,7 +254,7 @@ async fn cf_api_request(
     }
 
     match builder.send().await {
-        Ok(resp) if resp.status().as_u16() < 500 => {
+        Ok(resp) if crate::warp::is_usable_cf_api_status(resp.status().as_u16()) => {
             let status = resp.status().as_u16();
             let bytes = crate::updater::read_bounded_bytes(resp, 256 * 1024, "Cloudflare MASQUE API").await?;
             Ok((status, bytes))

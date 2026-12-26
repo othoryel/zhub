@@ -12,7 +12,7 @@ $setup = (Resolve-Path -LiteralPath $SetupPath).Path
 $zip = (Resolve-Path -LiteralPath $PortableZip).Path
 $bootstrap = (Resolve-Path -LiteralPath $Bootstrapper).Path
 $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($setup)
-if ($info.ProductVersion -ne '1.4.2' -or $info.ProductName -ne 'ZHub') { throw 'Wrong Setup product metadata.' }
+if ($info.ProductVersion -ne '1.4.3' -or $info.ProductName -ne 'ZHub') { throw 'Wrong Setup product metadata.' }
 & $SevenZip t -bso0 -bsp0 $setup
 if ($LASTEXITCODE -ne 0) { throw '7-Zip failed to test the installer payload.' }
 

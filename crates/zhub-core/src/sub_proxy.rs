@@ -204,6 +204,7 @@ struct RunningCapture {
 pub struct SubProxyManager {
     config_path: PathBuf,
     config: Arc<RwLock<SubProxyConfig>>,
+    load_error: Arc<RwLock<Option<String>>>,
     save_lock: Arc<AsyncMutex<()>>,
     cache: ResponseCache,
     listener: AsyncMutex<Option<RunningListener>>,
@@ -283,13 +284,26 @@ fn normalize_hwid(custom: Option<String>) -> ZhubResult<String> {
 
 impl SubProxyManager {
     pub fn new(config_path: PathBuf) -> Arc<Self> {
-        let loaded = std::fs::read_to_string(&config_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<SubProxyConfig>(&raw).ok())
-            .unwrap_or_default();
+        let (loaded, load_error) = match std::fs::read_to_string(&config_path) {
+            Ok(raw) => match serde_json::from_str::<SubProxyConfig>(&raw) {
+                Ok(cfg) => (cfg, None),
+                Err(err) => (
+                    SubProxyConfig::default(),
+                    Some(format!("Failed to parse sub_proxies.json: {err}")),
+                ),
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                (SubProxyConfig::default(), None)
+            }
+            Err(err) => (
+                SubProxyConfig::default(),
+                Some(format!("Failed to read sub_proxies.json: {err}")),
+            ),
+        };
         Arc::new(Self {
             config_path,
             config: Arc::new(RwLock::new(loaded)),
+            load_error: Arc::new(RwLock::new(load_error)),
             save_lock: Arc::new(AsyncMutex::new(())),
             cache: Arc::new(RwLock::new(HashMap::new())),
             listener: AsyncMutex::new(None),
@@ -301,11 +315,54 @@ impl SubProxyManager {
         !self.config.read().await.entries.is_empty()
     }
 
+    pub async fn resolve_local_sub_url(&self, raw_url: &str) -> (String, Option<u16>) {
+        if let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) {
+            let is_local_sub = parsed.scheme() == "http"
+                && parsed.host_str() == Some("127.0.0.1")
+                && parsed.path().starts_with("/sub/");
+            if is_local_sub {
+                let entry_id = parsed.path().trim_start_matches("/sub/").trim_end_matches('/');
+                let has_entry = !entry_id.is_empty()
+                    && self
+                        .config
+                        .read()
+                        .await
+                        .entries
+                        .iter()
+                        .any(|e| e.id == entry_id);
+                if has_entry {
+                    if let Ok(port) = self.ensure_running().await {
+                        return (format!("http://127.0.0.1:{port}/sub/{entry_id}"), Some(port));
+                    }
+                }
+            }
+        }
+        (raw_url.to_string(), self.active_port().await)
+    }
+
     async fn mutate_and_save_config<F>(&self, mutate: F) -> ZhubResult<()>
     where
         F: FnOnce(&mut SubProxyConfig) -> ZhubResult<()>,
     {
         let _save_guard = self.save_lock.lock().await;
+        if self.load_error.read().await.is_some() {
+            let path = self.config_path.clone();
+            let reload = tokio::task::spawn_blocking(move || match std::fs::read_to_string(&path) {
+                Ok(raw) => serde_json::from_str::<SubProxyConfig>(&raw)
+                    .map(Some)
+                    .map_err(|e| ZhubError::Config(format!("Failed to parse sub_proxies.json: {e}"))),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(ZhubError::Config(format!(
+                    "Cannot read sub_proxies.json (refusing to overwrite): {err}"
+                ))),
+            })
+            .await
+            .map_err(|e| ZhubError::Platform(format!("sub_proxy reload task failed: {e}")))??;
+            if let Some(cfg) = reload {
+                *self.config.write().await = cfg;
+            }
+            *self.load_error.write().await = None;
+        }
         let mut next = self.config.read().await.clone();
         mutate(&mut next)?;
         let save_path = self.config_path.clone();
@@ -1729,7 +1786,7 @@ async fn fetch_upstream(
         let r = req
             .send()
             .await
-            .map_err(|e| format!("upstream fetch failed: {e}"))?;
+            .map_err(|e| format!("upstream fetch failed: {}", e.without_url()))?;
 
         if r.status().is_redirection() {
             if hop == MAX_REDIRECTS {
@@ -1788,7 +1845,7 @@ async fn fetch_upstream(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("failed to read upstream body: {e}"))?
+        .map_err(|e| format!("failed to read upstream body: {}", e.without_url()))?
     {
         if body.len() + chunk.len() > MAX_BODY_BYTES {
             return Err("upstream subscription exceeds 4 MiB limit".to_string());

@@ -140,7 +140,7 @@ struct TcpEntry {
     rx_from_app: mpsc::Receiver<Vec<u8>>,
     pending_write: Vec<u8>,
     write_off: usize,
-    tx_to_app: mpsc::Sender<Vec<u8>>,
+    tx_to_app: Option<mpsc::Sender<Vec<u8>>>,
     connect_reply: Option<oneshot::Sender<io::Result<()>>>,
     created_at: StdInstant,
     closed_at: Option<StdInstant>,
@@ -308,7 +308,7 @@ pub(crate) fn spawn_stack(
                 }
 
                 // Read from app -> smoltcp send buffer.
-                if !entry.app_closed && entry.tx_to_app.is_closed() {
+                if !entry.app_closed && entry.tx_to_app.as_ref().is_some_and(|tx| tx.is_closed()) {
                     entry.app_closed = true;
                     entry.closed_at.get_or_insert_with(StdInstant::now);
                     sock.close();
@@ -348,17 +348,34 @@ pub(crate) fn spawn_stack(
                 }
 
                 // Read from smoltcp recv buffer -> app.
-                while sock.can_recv() && entry.tx_to_app.capacity() > 0 {
-                    let want = sock.recv_queue().clamp(1, 16 * 1024);
-                    let mut chunk = vec![0u8; want];
-                    match sock.recv_slice(&mut chunk) {
-                        Ok(n) if n > 0 => {
-                            chunk.truncate(n);
-                            if entry.tx_to_app.try_send(chunk).is_err() {
-                                break;
+                if let Some(tx) = entry.tx_to_app.as_ref() {
+                    while sock.can_recv() && tx.capacity() > 0 {
+                        let want = sock.recv_queue().clamp(1, 16 * 1024);
+                        let mut chunk = vec![0u8; want];
+                        match sock.recv_slice(&mut chunk) {
+                            Ok(n) if n > 0 => {
+                                chunk.truncate(n);
+                                if tx.try_send(chunk).is_err() {
+                                    break;
+                                }
                             }
+                            _ => break,
                         }
-                        _ => break,
+                    }
+                    // Deliver EOF to VirtualTcpStream once remote has sent FIN/RST and
+                    // all buffered inbound bytes have been drained. Do not trigger during
+                    // pre-established states (SynSent/SynReceived/Listen) where may_recv() is false.
+                    if !sock.can_recv()
+                        && matches!(
+                            sock.state(),
+                            TcpState::CloseWait
+                                | TcpState::Closing
+                                | TcpState::LastAck
+                                | TcpState::TimeWait
+                                | TcpState::Closed
+                        )
+                    {
+                        entry.tx_to_app = None;
                     }
                 }
 
@@ -369,10 +386,12 @@ pub(crate) fn spawn_stack(
                 if timed_out_close {
                     sock.abort();
                 }
+                // Re-read state after any sock.close()/sock.abort() so we do not
+                // prematurely remove a CloseWait socket before its FIN is transmitted.
+                let state = sock.state();
                 let remove = state == TcpState::Closed
                     || timed_out_close
-                    || (entry.app_closed && matches!(state, TcpState::TimeWait | TcpState::Closed))
-                    || (matches!(state, TcpState::CloseWait) && !sock.can_recv() && entry.app_closed);
+                    || (entry.app_closed && matches!(state, TcpState::TimeWait | TcpState::Closed));
                 if remove {
                     let e = tcp_entries.swap_remove(tcp_idx);
                     sockets.remove(e.handle);
@@ -514,7 +533,7 @@ pub(crate) fn spawn_stack(
                                 rx_from_app,
                                 pending_write: Vec::new(),
                                 write_off: 0,
-                                tx_to_app,
+                                tx_to_app: Some(tx_to_app),
                                 connect_reply: Some(conn_tx),
                                 created_at: StdInstant::now(),
                                 closed_at: None,

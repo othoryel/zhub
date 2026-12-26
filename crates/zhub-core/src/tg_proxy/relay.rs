@@ -28,7 +28,7 @@ pub(super) struct CfRouteConfig {
 
 pub(super) enum UpstreamRoute {
     DirectWs(RawWebSocket),
-    CfWs(RawWebSocket),
+    CfWs(RawWebSocket, Option<String>),
     DirectTcp(TcpStream),
 }
 
@@ -94,20 +94,19 @@ pub(super) async fn cf_connect_ws(
         .ok()
         .and_then(|r| r.ok())
     };
-    if no_secure {
+    let race = if no_secure {
         first_available(vec![
             dial(false, false, Duration::ZERO),
             dial(true, true, Duration::from_millis(450)),
             dial(true, false, Duration::from_millis(800)),
         ])
-        .await
     } else {
         first_available(vec![
             dial(true, true, Duration::ZERO),
             dial(true, false, Duration::from_millis(250)),
         ])
-        .await
-    }
+    };
+    tokio::time::timeout(timeout, race).await.ok().flatten()
 }
 
 pub(super) async fn connect_upstream_route(
@@ -167,7 +166,7 @@ pub(super) async fn connect_upstream_route(
                         }
                         cf_connect_ws(&worker, &wpath, no_secure, cf_attempt_timeout)
                             .await
-                            .map(UpstreamRoute::CfWs)
+                            .map(|ws| UpstreamRoute::CfWs(ws, None))
                     }.boxed());
                 }
             }
@@ -203,8 +202,9 @@ pub(super) async fn connect_upstream_route(
                 };
                 if let Some(ws) = ws {
                     stats.remember_good_cf(&base);
-                    return Some(UpstreamRoute::CfWs(ws));
+                    return Some(UpstreamRoute::CfWs(ws, Some(base)));
                 }
+                stats.mark_cf_failed(&base);
                 None
             }.boxed());
         }
@@ -294,11 +294,11 @@ pub(super) async fn handle_client_connection(
     match route {
         UpstreamRoute::DirectWs(ws) => {
             stats.ws_connections.fetch_add(1, Ordering::Relaxed);
-            let _ = relay_ws(client, ws, relay_init, &info, crypto, stats, cancel).await;
+            let _ = relay_ws(client, ws, relay_init, &info, crypto, stats, None, cancel).await;
         }
-        UpstreamRoute::CfWs(ws) => {
+        UpstreamRoute::CfWs(ws, cf_domain) => {
             stats.cf_connections.fetch_add(1, Ordering::Relaxed);
-            let _ = relay_ws(client, ws, relay_init, &info, crypto, stats, cancel).await;
+            let _ = relay_ws(client, ws, relay_init, &info, crypto, stats, cf_domain, cancel).await;
         }
         UpstreamRoute::DirectTcp(upstream) => {
             stats.tcp_connections.fetch_add(1, Ordering::Relaxed);
@@ -314,12 +314,16 @@ pub(super) async fn relay_ws(
     info: &HandshakeInfo,
     crypto: CryptoCtx,
     stats: Arc<TgProxyStats>,
+    cf_domain: Option<String>,
     cancel: CancellationToken,
 ) -> ZhubResult<()> {
     // First binary frame carries the 64-byte MTProto obfuscated2 relay_init header
     let dc = info.dc_idx;
     let proto_tag = info.proto_tag;
     if let Err(e) = ws.send_binary(&relay_init).await {
+        if let Some(ref d) = cf_domain {
+            stats.mark_cf_failed(d);
+        }
         stats.ws_silent(dc);
         return Err(e);
     }
@@ -386,13 +390,21 @@ pub(super) async fn relay_ws(
         _ = cancel.cancelled() => {}
         _ = up_fut => {}
         _ = down_fut => {
-            if !answered.load(Ordering::Relaxed) { stats.ws_silent(dc); }
+            if !answered.load(Ordering::Relaxed) {
+                if let Some(ref d) = cf_domain {
+                    stats.mark_cf_failed(d);
+                }
+                stats.ws_silent(dc);
+            }
         }
         _ = async {
             sent.notified().await;
             tokio::time::sleep(Duration::from_secs(8)).await;
             if answered.load(Ordering::Relaxed) { std::future::pending::<()>().await; }
         } => {
+            if let Some(ref d) = cf_domain {
+                stats.mark_cf_failed(d);
+            }
             stats.ws_silent(dc);
             return Err(ZhubError::Network("Telegram did not answer the initial request".into()));
         }

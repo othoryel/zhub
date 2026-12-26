@@ -1633,6 +1633,9 @@ pub fn start_vpn_process(
 }
 
 pub fn stop_vpn_process(guard: &mut Option<VpnProcessGuard>) -> ZhubResult<()> {
+    if let Some(g) = guard.as_mut() {
+        g.stop_awg()?;
+    }
     *guard = None;
     Ok(())
 }

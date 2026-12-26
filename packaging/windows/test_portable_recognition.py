@@ -53,6 +53,7 @@ class PortableRecognition(unittest.TestCase):
             ("1.1.3.1", "1.1.3", "zhub", "zhub-daemon.exe", RECOGNIZED),
             ("1.3.1.0", "1.3.1", "zhub", "zhub-daemon.exe", RECOGNIZED),
             ("1.4.0.0", "1.4.0", "zhub", "tg-ws-proxy.exe", RECOGNIZED),
+            ("1.4.3.0", "1.4.3", "zhub", "tg-ws-proxy.exe", RECOGNIZED),
             ("1.4.2.0", "1.4.2", "zhub", "tg-ws-proxy.exe", RECOGNIZED),
             ("1.4.1.0", "1.4.1", "zhub", "tg-ws-proxy.exe", RECOGNIZED),
             ("2.0.0.0", "1.3.1", "zhub", "zhub-daemon.exe", FOREIGN),

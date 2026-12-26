@@ -207,7 +207,7 @@ export function TelegramPage() {
     return () => {
       cancelled = true;
     };
-  }, [state?.platform, isLanModeEarly, tg?.running, tg?.port]);
+  }, [state?.platform, isLanModeEarly, tg?.running, tg?.port, tg?.lan_ip, tg?.helper_running]);
 
   useEffect(() => {
     if (!isTauri()) return;

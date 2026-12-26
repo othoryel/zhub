@@ -47,6 +47,8 @@ const VALID_PAGES: ReadonlySet<PageId> = new Set<PageId>([
 let navCurrentIdx = 0;
 let navMaxIdx = 0;
 let navHistoryInitialized = false;
+let settingsSeq = 0;
+let settingsQueue: Promise<void> = Promise.resolve();
 
 export function isValidPageId(value: unknown): value is PageId {
   return typeof value === 'string' && VALID_PAGES.has(value as PageId);
@@ -540,13 +542,37 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
   },
 
   async updateSettings(patch: SettingsPatch) {
-    try {
-      const next = await api.updateSettings(patch);
-      get().applyState(next);
-    } catch (err) {
-      const msg = extractErrorMessage(err);
-      get().showToast(t(get().lang, 'toast.errorPrefix', { msg }), 'error');
+    const seq = ++settingsSeq;
+    const optimistic: Partial<AppState> = {};
+    if (patch.monitored_services !== undefined) optimistic.monitored_services = patch.monitored_services;
+    if (patch.favorite_services !== undefined) optimistic.favorite_services = patch.favorite_services;
+    if (patch.favorite_strategies !== undefined) optimistic.favorite_strategies = patch.favorite_strategies;
+    if (patch.favorite_profiles !== undefined) optimistic.favorite_profiles = patch.favorite_profiles;
+    if (Object.keys(optimistic).length > 0) {
+      set((s) => (s.state ? { state: { ...s.state, ...optimistic } } : s));
     }
+    const run = async () => {
+      try {
+        const next = await api.updateSettings(patch);
+        if (seq === settingsSeq) {
+          get().applyState(next);
+        }
+      } catch (err) {
+        const msg = extractErrorMessage(err);
+        get().showToast(t(get().lang, 'toast.errorPrefix', { msg }), 'error');
+        if (seq === settingsSeq) {
+          try {
+            const latest = await api.getState();
+            get().applyState(latest);
+          } catch {
+            // ignore fallback refresh error
+          }
+        }
+      }
+    };
+    const nextTask = settingsQueue.then(run, run);
+    settingsQueue = nextTask;
+    await nextTask;
   },
 
   async updateGameSettings(patch: GameSettingsPatch) {

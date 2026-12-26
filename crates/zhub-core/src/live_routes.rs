@@ -93,12 +93,21 @@ impl LiveRoutes {
                 cfg["dns"]["rules"] = json!([]);
             }
             if let Some(dns_rules) = cfg["dns"]["rules"].as_array_mut() {
-                // Insert explicit process DNS rules ahead of domain DNS rules,
-                // and catch-all default DNS rules after domain DNS rules.
-                let mut combined_dns = process_dns_rules;
-                combined_dns.append(dns_rules);
-                combined_dns.append(&mut default_dns_rules);
-                *dns_rules = combined_dns;
+                // Keep inbound-scoped rules (such as hub-check) ahead of process
+                // DNS rules, followed by domain DNS rules and catch-all defaults.
+                let mut inbound_dns = Vec::new();
+                let mut domain_dns = Vec::new();
+                for rule in dns_rules.drain(..) {
+                    if rule.get("inbound").is_some() {
+                        inbound_dns.push(rule);
+                    } else {
+                        domain_dns.push(rule);
+                    }
+                }
+                inbound_dns.append(&mut process_dns_rules);
+                inbound_dns.append(&mut domain_dns);
+                inbound_dns.append(&mut default_dns_rules);
+                *dns_rules = inbound_dns;
             }
         }
         // Local-only Clash API with ephemeral port + random secret so live

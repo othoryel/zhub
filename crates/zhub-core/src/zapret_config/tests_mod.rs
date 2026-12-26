@@ -1009,5 +1009,34 @@ mod verus_spots {
             &settings,
         )
         .is_err());
+        // --blob with +offset@<outside-path> must not bypass fake_dir containment
+        assert!(compile_zapret2_plan(
+            "--blob=leak:+0@/etc/shadow\n--filter-tcp=443",
+            lua_dir,
+            lists_dir,
+            fake_dir,
+            false,
+            &settings,
+        )
+        .is_err());
+        assert!(compile_zapret2_plan(
+            "--blob=leak:+16@C:\\Windows\\win.ini\n--filter-tcp=443",
+            Path::new(r"C:\zhub\zapret2\lua"),
+            Path::new(r"C:\zhub\lists"),
+            Path::new(r"C:\zhub\fake"),
+            true,
+            &settings,
+        )
+        .is_err());
+        // Valid +offset@<inside-fake-dir> and 0xHEX blobs remain allowed
+        assert!(compile_zapret2_plan(
+            "--blob=quic:+0@%BIN%quic_initial_www_google_com.bin\n--blob=hex:0xdeadbeef\n--filter-tcp=443",
+            lua_dir,
+            lists_dir,
+            fake_dir,
+            false,
+            &settings,
+        )
+        .is_ok());
     }
 }

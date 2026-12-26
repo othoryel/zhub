@@ -726,11 +726,24 @@ pub(crate) async fn prepare(
         if let Some(arr) = cfg["inbounds"].as_array_mut().filter(|a| !a.is_empty()) {
             arr.remove(0);
         }
-        if let Some(arr) = cfg["route"]["rules"].as_array_mut().filter(|a| !a.is_empty()) {
-            arr.remove(0);
+        if let Some(arr) = cfg["route"]["rules"].as_array_mut() {
+            arr.retain(|r| {
+                !r.get("inbound")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ib| ib.iter().any(|v| v.as_str() == Some("hub-check")))
+            });
         }
         if let Some(arr) = cfg["dns"]["servers"].as_array_mut().filter(|a| !a.is_empty()) {
             arr.remove(0);
+        }
+        if let Some(rules) = cfg["dns"].get_mut("rules").and_then(Value::as_array_mut) {
+            rules.retain(|r| {
+                r.get("server").and_then(Value::as_str) != Some("dns")
+                    && !r
+                        .get("inbound")
+                        .and_then(Value::as_array)
+                        .is_some_and(|ib| ib.iter().any(|v| v.as_str() == Some("hub-check")))
+            });
         }
         cfg["dns"]["final"] = json!("bootstrap");
     }
@@ -760,6 +773,17 @@ pub(crate) fn add_scan_listener(cfg: &mut Value) -> ZhubResult<String> {
                 "inbound":["strategy-check"],"action":"route","outbound":"direct"
             }),
         );
+    if cfg["dns"].get("rules").is_none() {
+        cfg["dns"]["rules"] = json!([]);
+    }
+    if let Some(dns_rules) = cfg["dns"]["rules"].as_array_mut() {
+        dns_rules.insert(
+            0,
+            json!({
+                "inbound":["strategy-check"],"server":"bootstrap"
+            }),
+        );
+    }
     Ok(format!("http://scan:{password}@127.0.0.1:{port}"))
 }
 

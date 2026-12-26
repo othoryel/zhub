@@ -358,7 +358,8 @@ export function AddressCheck({
           ) : null}
 
           {host && (site || ('target_kind' in result && result.target_kind === 'domain')) ? (
-            state.custom_domains.some((d) => siteRoot(d) === siteRoot(host)) ? (
+            state.custom_domains.some((d) => siteRoot(d) === siteRoot(host)) ||
+            state.catalog.some((c) => c.domains.some((d) => siteRoot(d) === siteRoot(host))) ? (
               <span className="text-[12px] text-[var(--text-tertiary)] block">
                 {text('Уже в общем списке сервисов', 'Already in the service list')}
               </span>

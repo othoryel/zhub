@@ -9,7 +9,7 @@ git clone https://github.com/othoryel/zhub.git
 cd zhub
 ```
 
-Use the ZHub 1.4.2 source tree.
+Use the ZHub 1.4.3 source tree.
 
 ## Windows x64
 

@@ -937,7 +937,22 @@ where
                     }
                 }
             }
-        if last_applied.as_deref() == Some(winner.as_str()) && !cancel.is_cancelled() {
+        if cancel.is_cancelled() {
+            on_progress(make_progress(
+                false,
+                tested_count as u32,
+                String::new(),
+                String::new(),
+                "cancelled",
+                Some(unix_now()),
+                &best_strategy,
+                &best_strategy_name,
+                &best_rating,
+                &entries,
+            ));
+            return Err(ZhubError::Cancelled);
+        }
+        if last_applied.as_deref() == Some(winner.as_str()) {
             on_progress(make_progress(
                 true,
                 tested_count as u32,
@@ -950,7 +965,39 @@ where
                 &best_rating,
                 &entries,
             ));
-            let full_results = prober.probe_services_full(services).await;
+            let full_results = tokio::select! {
+                _ = cancel.cancelled() => {
+                    on_progress(make_progress(
+                        false,
+                        tested_count as u32,
+                        String::new(),
+                        String::new(),
+                        "cancelled",
+                        Some(unix_now()),
+                        &best_strategy,
+                        &best_strategy_name,
+                        &best_rating,
+                        &entries,
+                    ));
+                    return Err(ZhubError::Cancelled);
+                }
+                res = prober.probe_services_full(services) => res,
+            };
+            if cancel.is_cancelled() {
+                on_progress(make_progress(
+                    false,
+                    tested_count as u32,
+                    String::new(),
+                    String::new(),
+                    "cancelled",
+                    Some(unix_now()),
+                    &best_strategy,
+                    &best_strategy_name,
+                    &best_rating,
+                    &entries,
+                ));
+                return Err(ZhubError::Cancelled);
+            }
             if !full_results.is_empty() {
                 let full_rating = score_results(&full_results, favorite_services);
                 let full_summary = summarize_service_statuses(services, &full_results);
@@ -966,6 +1013,22 @@ where
                 }
             }
         }
+    }
+
+    if cancel.is_cancelled() {
+        on_progress(make_progress(
+            false,
+            tested_count as u32,
+            String::new(),
+            String::new(),
+            "cancelled",
+            Some(unix_now()),
+            &best_strategy,
+            &best_strategy_name,
+            &best_rating,
+            &entries,
+        ));
+        return Err(ZhubError::Cancelled);
     }
 
     on_progress(make_progress(

@@ -936,3 +936,34 @@ mod verus_spots {
     }
     } // verus!
 }
+
+#[test]
+fn failed_cf_domain_is_cooled_down_and_evicted_from_last_good() {
+    let stats = TgProxyStats::default();
+    let all = vec![
+        "a.co.uk".to_string(),
+        "b.co.uk".to_string(),
+        "c.co.uk".to_string(),
+    ];
+
+    stats.remember_good_cf("a.co.uk");
+    assert_eq!(stats.pick_cf_domains(&all, 2)[0], "a.co.uk");
+
+    stats.mark_cf_failed("a.co.uk");
+    let picked = stats.pick_cf_domains(&all, 3);
+    assert!(!picked.contains(&"a.co.uk".to_string()), "got {picked:?}");
+    assert_eq!(picked.len(), 2);
+
+    // If every domain is on cooldown, still return candidates rather than an empty list.
+    stats.mark_cf_failed("b.co.uk");
+    stats.mark_cf_failed("c.co.uk");
+    let fallback = stats.pick_cf_domains(&all, 3);
+    assert_eq!(fallback.len(), 3);
+
+    // Succeeding on a cooled domain clears its cooldown and marks it last_good.
+    stats.remember_good_cf("a.co.uk");
+    assert_eq!(stats.pick_cf_domains(&all, 3)[0], "a.co.uk");
+    // Failing a different domain preserves last_good == "a.co.uk".
+    stats.mark_cf_failed("b.co.uk");
+    assert_eq!(stats.pick_cf_domains(&all, 3)[0], "a.co.uk");
+}

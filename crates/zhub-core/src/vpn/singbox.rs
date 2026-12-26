@@ -178,6 +178,49 @@ pub fn build_singbox_config(
         route_rules.push(Value::Object(obj));
     }
 
+    let ipv4_only_wg = profile.kind == "wireguard"
+        && profile.endpoint.as_ref().is_some_and(|ep| {
+            let mut addr_has_v4 = false;
+            let mut addr_has_v6 = false;
+            if let Some(addrs) = ep.get("address").and_then(|v| v.as_array()) {
+                for addr in addrs.iter().filter_map(|v| v.as_str()) {
+                    if let Ok(ip) = addr
+                        .split('/')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .parse::<std::net::IpAddr>()
+                    {
+                        if ip.is_ipv4() {
+                            addr_has_v4 = true;
+                        } else {
+                            addr_has_v6 = true;
+                        }
+                    }
+                }
+            }
+            let mut allowed_has_v6 = false;
+            let mut has_allowed = false;
+            if let Some(peers) = ep.get("peers").and_then(|v| v.as_array()) {
+                for peer in peers {
+                    if let Some(allowed) = peer.get("allowed_ips").and_then(|v| v.as_array()) {
+                        for item in allowed.iter().filter_map(|v| v.as_str()) {
+                            has_allowed = true;
+                            if item.contains(':') {
+                                allowed_has_v6 = true;
+                            }
+                        }
+                    }
+                }
+            }
+            addr_has_v4 && (!addr_has_v6 || (has_allowed && !allowed_has_v6))
+        });
+    if ipv4_only_wg {
+        route_rules.insert(
+            0,
+            json!({ "inbound": ["hub-check"], "action": "resolve", "strategy": "ipv4_only" }),
+        );
+    }
     let mut route = Map::new();
     route.insert("rules".to_string(), Value::Array(route_rules));
     route.insert("final".to_string(), json!(default_route));
@@ -206,6 +249,10 @@ pub fn build_singbox_config(
         json!({ "type": "udp", "tag": "dns", "server": dns_ip, "detour": "vpn" })
     };
     let dns_final = if default_route == "vpn" { "dns" } else { "bootstrap" };
+    let hub_check_dns_rule = json!({
+        "inbound": ["hub-check"],
+        "server": "dns"
+    });
     cfg.insert(
         "dns".to_string(),
         json!({
@@ -213,6 +260,7 @@ pub fn build_singbox_config(
                 primary_dns,
                 { "type": "local", "tag": "bootstrap" }
             ],
+            "rules": [hub_check_dns_rule],
             "final": dns_final
         }),
     );
@@ -380,6 +428,54 @@ mod tests {
             .unwrap()["mtu"]
             .as_u64();
         assert_eq!(vless_mtu, Some(1480));
+    }
+
+    #[test]
+    fn hub_check_uses_tunnel_dns_and_ipv4_only_strategy_for_ipv4_wireguard() {
+        let mut wg = make_profile("wg-v4", "wireguard");
+        wg.outbound = None;
+        wg.dns_server = Some("10.8.0.1".to_string());
+        wg.endpoint = Some(json!({
+            "type": "wireguard",
+            "tag": "vpn",
+            "address": ["10.8.1.2/32"],
+            "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "peers": [{
+                "address": "198.51.100.1",
+                "port": 51820,
+                "public_key": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+                "allowed_ips": ["0.0.0.0/0"]
+            }]
+        }));
+        let cfg = build_singbox_config(&wg, &[], None, "direct").expect("ipv4 wg config");
+        let dns_rules = cfg["dns"]["rules"].as_array().expect("dns.rules");
+        assert_eq!(dns_rules[0]["inbound"], json!(["hub-check"]));
+        assert_eq!(dns_rules[0]["server"], "dns");
+        assert!(dns_rules[0].get("strategy").is_none());
+        let route_rules = cfg["route"]["rules"].as_array().expect("route.rules");
+        assert_eq!(route_rules[0]["inbound"], json!(["hub-check"]));
+        assert_eq!(route_rules[0]["action"], "resolve");
+        assert_eq!(route_rules[0]["strategy"], "ipv4_only");
+
+        let mut dual = wg.clone();
+        dual.endpoint.as_mut().unwrap()["address"] = json!(["10.8.1.2/32", "fd00::2/128"]);
+        dual.endpoint.as_mut().unwrap()["peers"][0]["allowed_ips"] = json!(["0.0.0.0/0", "::/0"]);
+        let dual_cfg = build_singbox_config(&dual, &[], None, "direct").expect("dual wg config");
+        let dual_rules = dual_cfg["dns"]["rules"].as_array().expect("dns.rules");
+        assert_eq!(dual_rules[0]["inbound"], json!(["hub-check"]));
+        assert_eq!(dual_rules[0]["server"], "dns");
+        assert!(dual_rules[0].get("strategy").is_none());
+        let dual_route_rules = dual_cfg["route"]["rules"].as_array().expect("route.rules");
+        assert!(dual_route_rules[0].get("action").is_none() || dual_route_rules[0]["action"] != "resolve");
+
+        // Dual-stack Address with IPv4-only AllowedIPs must still resolve IPv4-only.
+        let mut dual_addr_v4_route = dual.clone();
+        dual_addr_v4_route.endpoint.as_mut().unwrap()["peers"][0]["allowed_ips"] = json!(["0.0.0.0/0"]);
+        let v4_route_cfg = build_singbox_config(&dual_addr_v4_route, &[], None, "direct").expect("v4 route cfg");
+        let v4_route_rules = v4_route_cfg["route"]["rules"].as_array().expect("route.rules");
+        assert_eq!(v4_route_rules[0]["inbound"], json!(["hub-check"]));
+        assert_eq!(v4_route_rules[0]["action"], "resolve");
+        assert_eq!(v4_route_rules[0]["strategy"], "ipv4_only");
     }
 }
 

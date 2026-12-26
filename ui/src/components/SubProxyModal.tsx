@@ -146,6 +146,11 @@ export function SubProxyModal({ open, lang, onClose, onImportUrl }: Props) {
     try {
       const s = await api.subProxyStatus();
       setStatus(s);
+      setLanQr((prev) => {
+        if (!prev) return null;
+        const entry = s.entries.find((e) => e.id === prev.id);
+        return entry?.lan_url && entry.lan_url === prev.url ? prev : null;
+      });
     } catch (e) {
       setError(String(e));
     } finally {
@@ -154,13 +159,18 @@ export function SubProxyModal({ open, lang, onClose, onImportUrl }: Props) {
   };
 
   const wasOpenRef = useRef(false);
+  const openRef = useRef(open);
+  const captureGenRef = useRef(0);
   const pollInFlightRef = useRef(false);
 
   useEffect(() => {
+    openRef.current = open;
     if (!open) {
+      captureGenRef.current += 1;
       stopPolling();
       setCapture(null);
       setCaptureQrUrl(null);
+      setLanQr(null);
       setManualOpen(false);
       setSuccessMsg(null);
       if (wasOpenRef.current) {
@@ -174,6 +184,17 @@ export function SubProxyModal({ open, lang, onClose, onImportUrl }: Props) {
     setSuccessMsg(null);
     void loadStatus();
   }, [open]);
+
+  useEffect(() => {
+    return () => {
+      openRef.current = false;
+      captureGenRef.current += 1;
+      if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        void api.subProxyStopCapture().catch(() => {});
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -207,7 +228,7 @@ export function SubProxyModal({ open, lang, onClose, onImportUrl }: Props) {
                 : `Phone fingerprint captured (${next.captured.label}) and enabled!`,
             );
             const updated = await api.subProxyStatus();
-            if (!cancelled) setStatus(updated);
+            if (openRef.current) setStatus(updated);
           } else if (!next.active) {
             stopPolling();
             setCaptureQrUrl(null);
@@ -242,12 +263,17 @@ export function SubProxyModal({ open, lang, onClose, onImportUrl }: Props) {
 
   const handleStartCapture = async () => {
     if (startingCapture) return;
+    const gen = ++captureGenRef.current;
     setStartingCapture(true);
     setError(null);
     setSuccessMsg(null);
     setManualOpen(false);
     try {
       const sess = await api.subProxyStartCapture();
+      if (!openRef.current || captureGenRef.current !== gen) {
+        void api.subProxyStopCapture().catch(() => {});
+        return;
+      }
       setCapture(sess);
       if (sess.capture_url) {
         const dataUrl = await QRCode.toDataURL(sess.capture_url, {
@@ -255,10 +281,13 @@ export function SubProxyModal({ open, lang, onClose, onImportUrl }: Props) {
           margin: 2,
           color: { dark: '#111113', light: '#ffffff' },
         });
+        if (!openRef.current || captureGenRef.current !== gen) return;
         setCaptureQrUrl(dataUrl);
       }
     } catch (err) {
-      setError(String(err));
+      if (openRef.current && captureGenRef.current === gen) {
+        setError(String(err));
+      }
     } finally {
       setStartingCapture(false);
     }

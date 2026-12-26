@@ -223,7 +223,7 @@ export function createDefaultZapretConfig(): ZapretConfig {
 export function createInitialMockState(): AppState {
   const ts = nowSec();
   return {
-    version: '1.4.2',
+    version: '1.4.3',
     platform: MOCK_IS_LINUX ? 'linux' : 'windows',
     distro: MOCK_IS_LINUX ? 'arch' : null,
     distro_pretty: MOCK_IS_LINUX ? 'Arch Linux' : null,
@@ -519,8 +519,8 @@ export function createInitialMockState(): AppState {
       lua_ready: true,
     },
     updates: {
-      zhub_current: '1.4.2',
-      zhub_latest: '1.4.2',
+      zhub_current: '1.4.3',
+      zhub_latest: '1.4.3',
       zhub_update_available: false,
       zhub_installable_tag: null,
       zhub_release_url: 'https://github.com/othoryel/zhub/releases',

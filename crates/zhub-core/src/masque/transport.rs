@@ -391,24 +391,29 @@ pub(crate) async fn connect_h3(
                 return Err("h3 response too large".to_string());
             }
             resp_buf.extend_from_slice(&tmp[..n]);
-            if let Some((ftype, flen_off)) = decode_varint(&resp_buf) {
-                if let Some((flen, hlen_off)) = decode_varint(&resp_buf[flen_off..]) {
-                    if flen > MAX_H3_RESP_BUF as u64 {
-                        return Err("h3 response frame too large".to_string());
-                    }
-                    let start = flen_off + hlen_off;
-                    let end = usize::try_from(flen)
-                        .ok()
-                        .and_then(|l| start.checked_add(l))
-                        .ok_or_else(|| "h3 response frame overflow".to_string())?;
-                    if resp_buf.len() >= end {
-                        if ftype == 0x01 {
-                            return decode_h3_status(&resp_buf[start..end])
-                                .ok_or_else(|| "h3 missing status".to_string());
-                        }
-                        resp_buf.drain(..end);
-                    }
+            loop {
+                let Some((ftype, flen_off)) = decode_varint(&resp_buf) else {
+                    break;
+                };
+                let Some((flen, hlen_off)) = decode_varint(&resp_buf[flen_off..]) else {
+                    break;
+                };
+                if flen > MAX_H3_RESP_BUF as u64 {
+                    return Err("h3 response frame too large".to_string());
                 }
+                let start = flen_off + hlen_off;
+                let end = usize::try_from(flen)
+                    .ok()
+                    .and_then(|l| start.checked_add(l))
+                    .ok_or_else(|| "h3 response frame overflow".to_string())?;
+                if resp_buf.len() < end {
+                    break;
+                }
+                if ftype == 0x01 {
+                    return decode_h3_status(&resp_buf[start..end])
+                        .ok_or_else(|| "h3 missing status".to_string());
+                }
+                resp_buf.drain(..end);
             }
         }
     })
@@ -431,8 +436,14 @@ pub(crate) async fn connect_h3(
             encode_varint(qsid, &mut frame);
             encode_varint(0, &mut frame); // context ID 0
             frame.extend_from_slice(&pkt);
-            if conn_send.send_datagram(Bytes::copy_from_slice(&frame)).is_err() {
-                break;
+            match conn_send.send_datagram(Bytes::copy_from_slice(&frame)) {
+                Ok(()) => {}
+                Err(quinn::SendDatagramError::TooLarge) => {
+                    // Drop oversized datagram on transient PMTU drops instead of
+                    // tearing down the entire HTTP/3 MASQUE tunnel.
+                    continue;
+                }
+                Err(_) => break,
             }
         }
     });

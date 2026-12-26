@@ -783,12 +783,18 @@ async fn stop_running_proxy(
 }
 
 #[derive(Default)]
+struct CfDomainState {
+    failed: std::collections::HashMap<String, Instant>,
+    last_good: Option<String>,
+}
+
+#[derive(Default)]
 struct TgProxyStats {
     // A successful HTTP 101 is not proof that the DC will answer MTProto.
     // Temporarily prefer direct TCP on the next connection to a silent WS DC.
     failed_tcp: std::sync::Mutex<std::collections::HashMap<i16, (u16, Instant)>>,
     bypass_ws: std::sync::Mutex<std::collections::HashMap<i16, Instant>>,
-    last_good_cf: StdRwLock<Option<String>>,
+    cf_state: std::sync::Mutex<CfDomainState>,
     cf_cursor: AtomicU64,
     running: AtomicBool,
     active_connections: AtomicU64,
@@ -802,9 +808,26 @@ struct TgProxyStats {
 }
 
 impl TgProxyStats {
+    fn reset_cf_state(&self) {
+        if let Ok(mut state) = self.cf_state.lock() {
+            state.failed.clear();
+            state.last_good = None;
+        }
+    }
+
     fn remember_good_cf(&self, domain: &str) {
-        if let Ok(mut slot) = self.last_good_cf.write() {
-            *slot = Some(domain.to_string());
+        if let Ok(mut state) = self.cf_state.lock() {
+            state.failed.remove(domain);
+            state.last_good = Some(domain.to_string());
+        }
+    }
+
+    fn mark_cf_failed(&self, domain: &str) {
+        if let Ok(mut state) = self.cf_state.lock() {
+            state.failed.insert(domain.to_string(), Instant::now());
+            if state.last_good.as_deref() == Some(domain) {
+                state.last_good = None;
+            }
         }
     }
 
@@ -812,20 +835,32 @@ impl TgProxyStats {
         if all.is_empty() || max == 0 {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(all.len().min(max));
-        if let Ok(guard) = self.last_good_cf.read() {
-            if let Some(ref good) = *guard {
-                if all.iter().any(|d| d == good) {
-                    out.push(good.clone());
-                }
+        let cooldown = Duration::from_secs(60);
+        let (healthy, last_good) = if let Ok(mut state) = self.cf_state.lock() {
+            state.failed.retain(|_, at| at.elapsed() < cooldown);
+            let h: Vec<String> = all
+                .iter()
+                .filter(|d| !state.failed.contains_key(*d))
+                .cloned()
+                .collect();
+            (h, state.last_good.clone())
+        } else {
+            (all.to_vec(), None)
+        };
+        let pool: &[String] = if healthy.is_empty() { all } else { &healthy };
+
+        let mut out = Vec::with_capacity(pool.len().min(max));
+        if let Some(ref good) = last_good {
+            if pool.iter().any(|d| d == good) {
+                out.push(good.clone());
             }
         }
-        let start = (self.cf_cursor.fetch_add(1, Ordering::Relaxed) as usize) % all.len();
-        for offset in 0..all.len() {
+        let start = (self.cf_cursor.fetch_add(1, Ordering::Relaxed) as usize) % pool.len();
+        for offset in 0..pool.len() {
             if out.len() >= max {
                 break;
             }
-            let cand = &all[(start + offset) % all.len()];
+            let cand = &pool[(start + offset) % pool.len()];
             if !out.iter().any(|existing| existing == cand) {
                 out.push(cand.clone());
             }
@@ -1017,6 +1052,7 @@ impl TgProxyRuntime {
         if let Some(prev) = guard.take() {
             stop_running_proxy(prev, &self.stats, &self.helper_running).await;
         }
+        self.stats.reset_cf_state();
         if self.helper_enabled.load(Ordering::Relaxed) {
             if let Some(helper_path) = helper_binary_path() {
                 // The helper binds its own socket after the port preflight.
@@ -1129,6 +1165,7 @@ impl TgProxyRuntime {
         let mut guard = self.running.lock().await;
         if let Some(prev) = guard.take() {
             stop_running_proxy(prev, &self.stats, &self.helper_running).await;
+            self.stats.reset_cf_state();
         } else {
             self.stats.running.store(false, Ordering::Relaxed);
             self.helper_running.store(false, Ordering::Relaxed);

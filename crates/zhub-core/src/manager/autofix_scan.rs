@@ -355,9 +355,9 @@ impl AppManager {
             .iter()
             .filter(|target| !pinned.contains(&target.watch_id))
             .collect();
-        let needs_switch_without_changes =
-            (state.mode == "off" && desired == AutoFixDesiredRoute::Vpn)
-                || (state.mode == "vpn" && desired == AutoFixDesiredRoute::Zapret);
+        let needs_switch_without_changes = !active_targets.is_empty()
+            && ((desired == AutoFixDesiredRoute::Vpn && state.mode != "combined")
+                || (state.mode == "vpn" && desired == AutoFixDesiredRoute::Zapret));
         let mut error: Option<String> = None;
 
         if !changes.is_empty() || needs_switch_without_changes {
@@ -1929,7 +1929,7 @@ impl AppManager {
                 st.busy = "failover".to_string();
             });
 
-            let apply_res: ZhubResult<()> = async {
+            let apply_res: ZhubResult<&'static str> = async {
                 let raw = catalog::read_strategy_text(
                     &target_id,
                     Some(&self.paths.custom_strategies_dir),
@@ -1961,11 +1961,6 @@ impl AppManager {
                         cfg!(windows),
                         &game_settings,
                     )?;
-                    platform::atomic_write_bytes(
-                        &self.current_zapret2_preset_path(),
-                        raw.as_bytes(),
-                        false,
-                    )?;
                     if should_restart {
                         let install =
                             platform::detect_zapret_install_for_engine(&self.paths, "zapret2");
@@ -1975,6 +1970,13 @@ impl AppManager {
                                     .to_string(),
                             ));
                         }
+                    }
+                    platform::atomic_write_bytes(
+                        &self.current_zapret2_preset_path(),
+                        raw.as_bytes(),
+                        false,
+                    )?;
+                    if should_restart {
                         let mut guard = self.winws_guard.lock().await;
                         platform::stop_zapret_process(&mut guard, &self.paths)?;
                         *guard = platform::start_zapret2_scoped(
@@ -1984,7 +1986,7 @@ impl AppManager {
                             self.capture_scope().as_ref(),
                         )?;
                     }
-                    return Ok(());
+                    return Ok("zapret2");
                 }
 
                 let live_existing =
@@ -1994,12 +1996,6 @@ impl AppManager {
                 zapret_config::validate_config(&cfg)?;
 
                 let rendered = render_strategy_config(&cfg, &self.paths)?;
-                platform::atomic_write_bytes(
-                    &self.current_config_path(),
-                    rendered.as_bytes(),
-                    false,
-                )?;
-
                 if should_restart {
                     let install =
                         platform::detect_zapret_install_for_engine(&self.paths, "zapret1");
@@ -2009,21 +2005,46 @@ impl AppManager {
                                 .to_string(),
                         ));
                     }
+                }
+                platform::atomic_write_bytes(
+                    &self.current_config_path(),
+                    rendered.as_bytes(),
+                    false,
+                )?;
+
+                if should_restart {
                     let mut guard = self.winws_guard.lock().await;
                     platform::stop_zapret_process(&mut guard, &self.paths)?;
                     *guard = platform::start_zapret_scoped(&self.paths, &cfg, self.capture_scope().as_ref(), Some((&target_id, &game_settings)))?;
                 }
-                Ok(())
+                Ok("zapret1")
             }
             .await;
 
-            if let Err(err) = apply_res {
-                self.reconcile_combined_unlocked().await?;
-                self.emit_ephemeral(|st| {
-                    st.busy = String::new();
-                });
-                return Err(err);
-            }
+            let applied_engine = match apply_res {
+                Ok(engine) => engine,
+                Err(err) => {
+                    self.reconcile_combined_unlocked().await?;
+                    let winws_dead = self.winws_guard.lock().await.is_none();
+                    let vpn_alive = self
+                        .vpn_guard
+                        .lock()
+                        .await
+                        .as_mut()
+                        .is_some_and(|p| !p.exited());
+                    if winws_dead && self.state.read().expect("state lock").zapret_active {
+                        let _ = self.mutate_and_persist(|st| {
+                            super::zapret_ops::clear_zapret_mode_after_failure(st, vpn_alive);
+                            st.busy = String::new();
+                        });
+                    } else {
+                        self.emit_ephemeral(|st| {
+                            st.busy = String::new();
+                        });
+                    }
+                    return Err(err);
+                }
+            };
 
             {
                 let mut undo = self.undo_snapshot.write().expect("undo lock");
@@ -2052,6 +2073,11 @@ impl AppManager {
 
             return self.mutate_and_persist(|st| {
                 st.active_strategy = target_id.clone();
+                if st.zapret_engine != applied_engine {
+                    st.zapret_engine = applied_engine.to_string();
+                    st.zapret_install =
+                        platform::detect_zapret_install_for_engine(&self.paths, applied_engine);
+                }
                 st.undo_available = true;
                 st.ratings.insert(target_id.clone(), rating.clone());
                 for (k, v) in results {
@@ -2270,12 +2296,41 @@ impl AppManager {
         match outcome_res {
             Ok(outcome) => {
                 let mut applied_winner = false;
+                let mut winner_apply_err: Option<ZhubError> = None;
                 if let Some(ref winner) = outcome.chosen_strategy {
                     let already_running = outcome.last_applied_strategy.as_deref() == Some(winner.as_str());
-                    if combined_scan || already_running || self.apply_strategy_internal(winner).await.is_ok() {
+                    if combined_scan || already_running {
                         applied_winner = true;
                         let mut undo = self.undo_snapshot.write().expect("undo lock");
-                        *undo = Some((prev_strategy, prev_raw));
+                        *undo = Some((prev_strategy.clone(), prev_raw.clone()));
+                    } else {
+                        match self.apply_strategy_internal(winner).await {
+                            Ok(()) => {
+                                applied_winner = true;
+                                let mut undo = self.undo_snapshot.write().expect("undo lock");
+                                *undo = Some((prev_strategy.clone(), prev_raw.clone()));
+                            }
+                            Err(err) => {
+                                tracing::warn!("failover: failed to apply winning strategy {winner}: {err}");
+                                winner_apply_err = Some(err);
+                                if !was_zapret_active {
+                                    let _ = self.stop_zapret_internal().await;
+                                } else if !combined_scan {
+                                    if let Err(restore_err) = self.apply_strategy_internal(&prev_strategy).await {
+                                        tracing::warn!("failover: failed to restore previous strategy {prev_strategy}: {restore_err}");
+                                        let vpn_alive = self
+                                            .vpn_guard
+                                            .lock()
+                                            .await
+                                            .as_mut()
+                                            .is_some_and(|p| !p.exited());
+                                        let _ = self.mutate_and_persist(|st| {
+                                            super::zapret_ops::clear_zapret_mode_after_failure(st, vpn_alive);
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     }
                 } else if !was_zapret_active {
                     let _ = self.stop_zapret_internal().await;
@@ -2295,6 +2350,37 @@ impl AppManager {
                 }
 
                 let now = now_unix_secs();
+                if let Some(err) = winner_apply_err {
+                    let winner_id = outcome.chosen_strategy.clone().unwrap_or_default();
+                    let _ = self.mutate_and_persist(|st| {
+                        st.scan.running = false;
+                        st.scan.phase = "error".to_string();
+                        st.scan.finished_at = Some(now);
+                        st.busy = String::new();
+                        st.checked_at = Some(now);
+                        if !is_single_target {
+                            for (k, v) in outcome.ratings {
+                                st.ratings.insert(k, v);
+                            }
+                            for (k, v) in outcome.results {
+                                st.results.insert(k, v);
+                            }
+                        }
+                        let winner_name = st
+                            .strategies
+                            .iter()
+                            .find(|s| s.id == winner_id)
+                            .map(|s| s.name.clone())
+                            .unwrap_or_else(|| winner_id.clone());
+                        push_history(
+                            st,
+                            "failover",
+                            format!("Failed to apply strategy {winner_name}: {err}"),
+                            false,
+                        );
+                    });
+                    return Err(err);
+                }
                 self.mutate_and_persist(|st| {
                     st.scan.running = false;
                     st.scan.finished_at = Some(now);
@@ -2315,12 +2401,14 @@ impl AppManager {
                             .find(|s| &s.id == winner)
                             .map(|s| s.name.clone())
                             .unwrap_or_else(|| winner.clone());
-                        st.active_strategy = winner.clone();
-                        st.undo_available = true;
-                        if applied_winner && st.mode != "combined" {
-                            st.mode = "zapret".to_string();
-                            st.zapret_active = true;
-                            st.active_profile = None;
+                        if applied_winner {
+                            st.active_strategy = winner.clone();
+                            st.undo_available = true;
+                            if st.mode != "combined" {
+                                st.mode = "zapret".to_string();
+                                st.zapret_active = true;
+                                st.active_profile = None;
+                            }
                         }
                         if !is_single_target {
                             if let Some(r) = st.ratings.get(winner).cloned() {
@@ -2336,7 +2424,7 @@ impl AppManager {
                                 "Selected strategy {winner_name} after testing {} candidates",
                                 outcome.tested_count
                             ),
-                            true,
+                            applied_winner,
                         );
                     } else if outcome.aborted_control_down {
                         push_history(
@@ -2361,6 +2449,21 @@ impl AppManager {
             Err(err) => {
                 if !was_zapret_active {
                     let _ = self.stop_zapret_internal().await;
+                } else if !combined_scan {
+                    if let Err(restore_err) = self.apply_strategy_internal(&prev_strategy).await {
+                        tracing::warn!(
+                            "failover: failed to restore previous strategy {prev_strategy} after error: {restore_err}"
+                        );
+                        let vpn_alive = self
+                            .vpn_guard
+                            .lock()
+                            .await
+                            .as_mut()
+                            .is_some_and(|p| !p.exited());
+                        let _ = self.mutate_and_persist(|st| {
+                            super::zapret_ops::clear_zapret_mode_after_failure(st, vpn_alive);
+                        });
+                    }
                 }
                 let _ = self.mutate_and_persist(|st| {
                     st.scan.running = false;

@@ -28,8 +28,10 @@ export function DiscordRpcSection({ lang, active }: DiscordRpcSectionProps) {
   useEffect(() => {
     if (!active || windowPaused) return;
     let alive = true;
+    let inFlight = false;
     const loadRpc = async () => {
-      if (savingRef.current || (typeof document !== 'undefined' && document.hidden)) return;
+      if (inFlight || savingRef.current || (typeof document !== 'undefined' && document.hidden)) return;
+      inFlight = true;
       const reqId = ++reqIdRef.current;
       try {
         const st = await api.discordRpcStatus();
@@ -37,6 +39,8 @@ export function DiscordRpcSection({ lang, active }: DiscordRpcSectionProps) {
         setRpcStatus(st);
       } catch {
         // ignore if backend does not support discord_rpc yet
+      } finally {
+        inFlight = false;
       }
     };
     void loadRpc();

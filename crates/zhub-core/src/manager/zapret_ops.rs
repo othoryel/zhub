@@ -108,13 +108,19 @@ impl AppManager {
 
         let should_restart = req.apply_now && zapret_active;
         if should_restart {
+            let zapret2_raw = if engine == "zapret2" {
+                Some(
+                    std::fs::read_to_string(self.current_zapret2_preset_path())
+                        .map_err(ZhubError::Io)?,
+                )
+            } else {
+                None
+            };
             self.ensure_no_foreign_zapret().await?;
             let mut guard = self.winws_guard.lock().await;
             platform::stop_zapret_process(&mut guard, &self.paths)?;
-            let start_res = if engine == "zapret2" {
-                let raw = std::fs::read_to_string(self.current_zapret2_preset_path())
-                    .map_err(ZhubError::Io)?;
-                platform::start_zapret2_scoped(&self.paths, &raw, &game_settings, self.capture_scope().as_ref())
+            let start_res = if let Some(ref raw) = zapret2_raw {
+                platform::start_zapret2_scoped(&self.paths, raw, &game_settings, self.capture_scope().as_ref())
             } else {
                 platform::start_zapret_scoped(
                     &self.paths,

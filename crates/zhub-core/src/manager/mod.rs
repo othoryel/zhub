@@ -277,6 +277,7 @@ pub struct AppManager {
     profile_store_error: Option<&'static str>,
     state_load_error: Option<&'static str>,
     op_lock: AsyncMutex<()>,
+    masque_reg_lock: AsyncMutex<()>,
     save_lock: StdMutex<()>,
     schedule_notify: Arc<Notify>,
     scan_cancel: AsyncMutex<Option<CancellationToken>>,
@@ -501,7 +502,9 @@ impl AppManager {
         }
         #[cfg(not(test))]
         if state_load_error.is_none() {
-            if state.game_settings.twitch_1080p_mode == "off" {
+            if state.game_settings.twitch_1080p_mode == "off"
+                || state.game_settings.twitch_1080p_mode == "vpn"
+            {
                 let _ = crate::twitch_1080p::remove_hosts_entry();
             } else if state.game_settings.twitch_1080p_mode == "sni_proxy" {
                 let _ = crate::twitch_1080p::remove_hosts_entry();
@@ -524,6 +527,7 @@ impl AppManager {
             profile_store_error,
             state_load_error,
             op_lock: AsyncMutex::new(()),
+            masque_reg_lock: AsyncMutex::new(()),
             save_lock: StdMutex::new(()),
             schedule_notify: Arc::new(Notify::new()),
             scan_cancel: AsyncMutex::new(None),
@@ -1355,9 +1359,17 @@ impl AppManager {
         platform::ensure_no_foreign_zapret(own_pid)
     }
 
+    pub(super) fn cleanup_runtime_vpn_configs(&self) {
+        for name in ["sing-box.json", "zhub-awg.conf"] {
+            let _ = std::fs::remove_file(self.paths.config_dir.join(name));
+        }
+    }
+
     async fn stop_vpn_internal(&self) -> ZhubResult<()> {
         let mut guard = self.vpn_guard.lock().await;
-        platform::stop_vpn_process(&mut guard)
+        platform::stop_vpn_process(&mut guard)?;
+        self.cleanup_runtime_vpn_configs();
+        Ok(())
     }
 
     fn prepare_zapret(&self) -> ZhubResult<ZapretStart> {
@@ -1476,7 +1488,11 @@ impl AppManager {
         match profile.kind.as_str() {
             "amneziawg" if !combined && awg_plan.is_none() => {
                 if platform::find_amneziawg(&self.paths).is_none() {
-                    let text = if st.ui_prefs.language == "ru" { "Не найден нативный компонент AmneziaWG. Откройте VPN → Компоненты VPN и проверьте установку AmneziaWG." } else { "Native AmneziaWG not found. Open VPN > VPN components and check the AmneziaWG installation." };
+                    let text = if st.ui_prefs.language == "ru" {
+                        "Не найден отдельный клиент AmneziaWG. Установите официальный клиент AmneziaWG в системе (на Windows — AmneziaWG, на Linux — amneziawg-tools)."
+                    } else {
+                        "Standalone AmneziaWG client not found. Install the official AmneziaWG client on your system (AmneziaWG on Windows, amneziawg-tools on Linux)."
+                    };
                     return Err(ZhubError::NotFound(text.into()));
                 }
             }
@@ -1497,6 +1513,11 @@ impl AppManager {
         let awg_obf = if let Some(plan) = awg_plan {
             profile.kind = "wireguard".into();
             profile.endpoint = Some(plan.endpoint);
+            if profile.dns_server.is_none() {
+                if let Some(dns) = plan.dns_server {
+                    profile.dns_server = Some(dns);
+                }
+            }
             Some(plan.obfuscation)
         } else {
             None
@@ -1591,6 +1612,14 @@ impl AppManager {
         self.running_vpn.read().expect("runtime lock").as_ref().and_then(|v| v.scope.clone())
     }
 
+    fn spawn_zapret_sync(
+        &self,
+        start: &ZapretStart,
+        scope: Option<&crate::combined::CaptureScope>,
+    ) -> ZhubResult<Option<WinwsProcessGuard>> {
+        spawn_zapret_sync(&self.paths, start, scope)
+    }
+
     async fn launch_stack(&self, zapret: Option<&ZapretStart>, vpn: Option<&VpnStart>) -> ZhubResult<()> {
         if zapret.is_some() {
             self.ensure_no_foreign_zapret().await?;
@@ -1598,20 +1627,7 @@ impl AppManager {
         if let Some(start) = zapret {
             let scope = vpn.and_then(|v| v.scope.as_ref());
             let mut guard = self.winws_guard.lock().await;
-            *guard = match start {
-                ZapretStart::V2(raw, settings) => {
-                    platform::atomic_write_bytes(&self.current_zapret2_preset_path(), raw.as_bytes(), false)?;
-                    if cfg!(test) { None } else {
-                        platform::start_zapret2_scoped(&self.paths, raw, settings, scope)?
-                    }
-                }
-                ZapretStart::V1(cfg, rendered, id, settings) => {
-                    platform::atomic_write_bytes(&self.current_config_path(), rendered.as_bytes(), false)?;
-                    if cfg!(test) { None } else {
-                        platform::start_zapret_scoped(&self.paths, cfg, scope, Some((id, settings)))?
-                    }
-                }
-            };
+            *guard = self.spawn_zapret_sync(start, scope)?;
         }
         if let Some(start) = vpn {
             platform::atomic_write_bytes(&start.path, &start.bytes, true)?;
@@ -2417,6 +2433,31 @@ impl AppManager {
         })
     }
 
+}
+
+fn spawn_zapret_sync(
+    paths: &AppPaths,
+    start: &ZapretStart,
+    scope: Option<&crate::combined::CaptureScope>,
+) -> ZhubResult<Option<WinwsProcessGuard>> {
+    match start {
+        ZapretStart::V2(raw, settings) => {
+            platform::atomic_write_bytes(&paths.config_dir.join("zapret2.preset"), raw.as_bytes(), false)?;
+            if cfg!(test) {
+                Ok(None)
+            } else {
+                platform::start_zapret2_scoped(paths, raw, settings, scope)
+            }
+        }
+        ZapretStart::V1(cfg, rendered, id, settings) => {
+            platform::atomic_write_bytes(&paths.config_dir.join("zapret.config"), rendered.as_bytes(), false)?;
+            if cfg!(test) {
+                Ok(None)
+            } else {
+                platform::start_zapret_scoped(paths, cfg, scope, Some((id, settings)))
+            }
+        }
+    }
 }
 
 pub(crate) async fn probe_tunnel_endpoints(

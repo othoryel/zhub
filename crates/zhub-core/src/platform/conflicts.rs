@@ -953,13 +953,19 @@ pub fn stop_conflict_target(target: &crate::types::ConflictTarget) -> ZhubResult
                 }
             }
             if svc.eq_ignore_ascii_case("WinDivert14") || svc.eq_ignore_ascii_case("WinDivert") {
-                let _ = Command::new(&sc)
+                if let Ok(del_out) = Command::new(&sc)
                     .args(["delete", svc])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+                    .output()
+                {
+                    // Exit code 1060 = ERROR_SERVICE_DOES_NOT_EXIST (already deleted).
+                    if del_out.status.success() || del_out.status.code() == Some(1060) {
+                        stopped_any = true;
+                    }
+                }
             }
             if target.pid.is_some() {
                 std::thread::sleep(Duration::from_millis(400));
@@ -1385,6 +1391,9 @@ pub async fn icmp_ping_ip(ip: std::net::IpAddr, timeout_ms: u32) -> Result<u32, 
             .map_err(|e| format!("failed to run ping: {e}"))?
     };
 
+    #[cfg(windows)]
+    let stdout = decode_windows_oem(&out.stdout);
+    #[cfg(not(windows))]
     let stdout = String::from_utf8_lossy(&out.stdout);
     if out.status.success() {
         if let Some(ms) = parse_icmp_ping_ms(&stdout) {

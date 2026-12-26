@@ -448,6 +448,7 @@ impl From<AwgJunkConfig> for AwgFullObfuscation {
 pub struct AwgSingboxPlan {
     pub endpoint: Value,
     pub obfuscation: AwgFullObfuscation,
+    pub dns_server: Option<String>,
 }
 
 fn split_endpoint_host_port(raw: &str) -> Option<(String, u16)> {
@@ -475,6 +476,7 @@ pub fn parse_awg_for_singbox(ini: &str) -> Option<AwgSingboxPlan> {
     let mut section = "";
     let mut priv_key: Option<String> = None;
     let mut addresses: Vec<String> = Vec::new();
+    let mut dns_ips: Vec<IpAddr> = Vec::new();
     let mut mtu: u32 = 1280;
     let mut pub_key: Option<String> = None;
     let mut psk: Option<String> = None;
@@ -519,9 +521,26 @@ pub fn parse_awg_for_singbox(ini: &str) -> Option<AwgSingboxPlan> {
                     }
                 }
             }
-            // sing-box manages TUN DNS directly, so standard `DNS = ...` lines
-            // in imported AmneziaWG configs must not block Combined/Zapret mode.
-            ("interface", "dns") => {}
+            // Preserve routable profile DNS IPs so sing-box resolves tunnel DNS
+            // via the server specified by the imported AmneziaWG profile instead
+            // of hardcoding 1.1.1.1 (ignoring non-IP search domains and
+            // loopback/unspecified/link-local/multicast addresses).
+            ("interface", "dns") => {
+                for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Ok(ip) = item.parse::<IpAddr>() {
+                        let non_routable = ip.is_loopback()
+                            || ip.is_unspecified()
+                            || ip.is_multicast()
+                            || match ip {
+                                IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
+                                IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+                            };
+                        if !non_routable && !dns_ips.contains(&ip) {
+                            dns_ips.push(ip);
+                        }
+                    }
+                }
+            }
             ("interface", "listenport") if val.parse::<u16>().ok()? != 0 => return None,
             ("interface", "mtu") => {
                 let requested = val.parse::<u32>().ok()?;
@@ -628,6 +647,71 @@ pub fn parse_awg_for_singbox(ini: &str) -> Option<AwgSingboxPlan> {
         peer.insert("persistent_keepalive_interval".to_string(), json!(keepalive));
     }
 
+    let addr_has_v4 = addresses.iter().any(|a| {
+        a.split('/')
+            .next()
+            .and_then(|ip| ip.parse::<IpAddr>().ok())
+            .is_some_and(|ip| ip.is_ipv4())
+    });
+    let addr_has_v6 = addresses.iter().any(|a| {
+        a.split('/')
+            .next()
+            .and_then(|ip| ip.parse::<IpAddr>().ok())
+            .is_some_and(|ip| ip.is_ipv6())
+    });
+    let allowed_ip_match = |ip: IpAddr| -> bool {
+        allowed_ips.iter().any(|cidr| {
+            let mut parts = cidr.trim().split('/');
+            let Ok(net) = parts.next().unwrap_or("").parse::<IpAddr>() else {
+                return false;
+            };
+            match (ip, net) {
+                (IpAddr::V4(ip4), IpAddr::V4(net4)) => {
+                    let prefix: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(32);
+                    if prefix > 32 {
+                        return false;
+                    }
+                    if prefix == 0 {
+                        return true;
+                    }
+                    let mask = !0u32 << (32 - prefix);
+                    (u32::from(ip4) & mask) == (u32::from(net4) & mask)
+                }
+                (IpAddr::V6(ip6), IpAddr::V6(net6)) => {
+                    let prefix: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(128);
+                    if prefix > 128 {
+                        return false;
+                    }
+                    if prefix == 0 {
+                        return true;
+                    }
+                    let mask = !0u128 << (128 - prefix);
+                    (u128::from(ip6) & mask) == (u128::from(net6) & mask)
+                }
+                _ => false,
+            }
+        })
+    };
+    let dns_server = if addr_has_v4 {
+        dns_ips
+            .iter()
+            .copied()
+            .find(|ip| ip.is_ipv4() && allowed_ip_match(*ip))
+    } else {
+        None
+    }
+    .or_else(|| {
+        if addr_has_v6 {
+            dns_ips
+                .iter()
+                .copied()
+                .find(|ip| ip.is_ipv6() && allowed_ip_match(*ip))
+        } else {
+            None
+        }
+    })
+    .map(|ip| ip.to_string());
+
     let endpoint = json!({
         "type": "wireguard",
         "tag": "vpn",
@@ -640,6 +724,7 @@ pub fn parse_awg_for_singbox(ini: &str) -> Option<AwgSingboxPlan> {
     Some(AwgSingboxPlan {
         endpoint,
         obfuscation: obf,
+        dns_server,
     })
 }
 
@@ -1133,10 +1218,10 @@ async fn start_inner(remote: SocketAddr, obf: AwgFullObfuscation, allow_fallback
     Ok((Arc::new(WarpRelay(handle, response, peer_ips)), local_port))
 }
 
-async fn resolve_remote(host: &str, port: u16) -> ZhubResult<SocketAddr> {
+async fn resolve_remote_all(host: &str, port: u16) -> ZhubResult<Vec<IpAddr>> {
     let trimmed = host.trim().trim_matches(['[', ']']);
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
+        return Ok(vec![ip]);
     }
     let addrs = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1145,16 +1230,147 @@ async fn resolve_remote(host: &str, port: u16) -> ZhubResult<SocketAddr> {
     .await
     .map_err(|_| ZhubError::Network("WARP relay DNS lookup timed out".to_string()))?
     .map_err(|e| ZhubError::Network(format!("WARP relay DNS lookup failed: {e}")))?;
-    let mut fallback = None;
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
     for sa in addrs {
-        if sa.is_ipv4() {
-            return Ok(sa);
-        }
-        if fallback.is_none() {
-            fallback = Some(sa);
+        let ip = sa.ip();
+        if ip.is_ipv4() {
+            if !v4.contains(&ip) {
+                v4.push(ip);
+            }
+        } else if !v6.contains(&ip) {
+            v6.push(ip);
         }
     }
-    fallback.ok_or_else(|| ZhubError::Network("WARP relay DNS returned no addresses".to_string()))
+    let mut ips = v4;
+    ips.extend(v6);
+    ips.truncate(16);
+    if ips.is_empty() {
+        return Err(ZhubError::Network(
+            "WARP relay DNS returned no addresses".to_string(),
+        ));
+    }
+    Ok(ips)
+}
+
+fn exclude_peer_ips_from_tun(cfg: &mut Value, peer_ips: &[IpAddr]) -> Vec<String> {
+    let mut excluded_cidrs = Vec::new();
+    if peer_ips.is_empty() {
+        return excluded_cidrs;
+    }
+    if let Some(inbounds) = cfg.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
+        if let Some(tun) = inbounds
+            .iter_mut()
+            .find(|ib| ib.get("type").and_then(|t| t.as_str()) == Some("tun"))
+            .and_then(|v| v.as_object_mut())
+        {
+            let arr = tun
+                .entry("route_exclude_address".to_string())
+                .or_insert_with(|| json!([]));
+            if let Some(list) = arr.as_array_mut() {
+                for ip in peer_ips {
+                    let cidr = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
+                    if !list.iter().any(|v| v.as_str() == Some(cidr.as_str())) {
+                        list.push(json!(cidr));
+                        excluded_cidrs.push(cidr);
+                    }
+                }
+            }
+        }
+    }
+    excluded_cidrs
+}
+
+fn pinned_combined_peer_ips(cfg: &Value, host: &str) -> Option<Vec<IpAddr>> {
+    if cfg.pointer("/endpoints/0/domain_resolver").and_then(Value::as_str) != Some("combined-peers")
+    {
+        return None;
+    }
+    let key_norm = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+    let servers = cfg.pointer("/dns/servers").and_then(Value::as_array)?;
+    let combined = servers
+        .iter()
+        .find(|s| s.get("tag").and_then(Value::as_str) == Some("combined-peers"))?;
+    let predefined = combined.get("predefined").and_then(Value::as_object)?;
+    let list = predefined
+        .iter()
+        .find(|(k, _)| k.trim_end_matches('.').eq_ignore_ascii_case(key_norm))
+        .and_then(|(_, v)| v.as_array())?;
+    let ips: Vec<IpAddr> = list
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|s| s.parse::<IpAddr>().ok())
+        .collect();
+    (!ips.is_empty()).then_some(ips)
+}
+
+fn exclude_and_pin_native_awg_peers(cfg: &mut Value, host: &str, peer_ips: &[IpAddr]) {
+    if peer_ips.is_empty() {
+        return;
+    }
+    // Exclude real remote peer IPs from TUN route table to prevent routing loops
+    // on multi-NIC / Hyper-V / WSL hosts (matching attach_awg_to_singbox_config).
+    let excluded_cidrs = exclude_peer_ips_from_tun(cfg, peer_ips);
+    if !excluded_cidrs.is_empty() {
+        tracing::info!(
+            "warp_relay: native AWG route_exclude_address excludes peer IPs {:?} from TUN to prevent routing loops",
+            excluded_cidrs
+        );
+    }
+
+    // For round-robin domain names (e.g. pl.llimonix.pw), pin sing-box's endpoint
+    // DNS resolution to the exact excluded IPs unless Combined mode already set
+    // its own domain_resolver ("combined-peers").
+    let trimmed = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+    if trimmed.parse::<IpAddr>().is_err()
+        && cfg.pointer("/endpoints/0/domain_resolver").is_none()
+    {
+        let tun_has_ipv6 = cfg
+            .get("inbounds")
+            .and_then(Value::as_array)
+            .and_then(|ibs| ibs.iter().find(|ib| ib.get("type").and_then(Value::as_str) == Some("tun")))
+            .and_then(|tun| tun.get("address").and_then(Value::as_array))
+            .is_some_and(|addrs| addrs.iter().filter_map(Value::as_str).any(|a| a.contains(':')));
+        let has_v4_peer = peer_ips.iter().any(IpAddr::is_ipv4);
+        let pinned_ips: Vec<IpAddr> = if has_v4_peer && !tun_has_ipv6 {
+            peer_ips.iter().copied().filter(IpAddr::is_ipv4).collect()
+        } else {
+            peer_ips.to_vec()
+        };
+        if pinned_ips.is_empty() {
+            return;
+        }
+        let normalized_host = trimmed.to_ascii_lowercase();
+        let mut inserted = false;
+        if let Some(servers) = cfg
+            .pointer_mut("/dns/servers")
+            .and_then(|v| v.as_array_mut())
+        {
+            if !servers
+                .iter()
+                .any(|s| s.get("tag").and_then(|t| t.as_str()) == Some("awg-peers"))
+            {
+                let mut predefined = serde_json::Map::new();
+                predefined.insert(normalized_host, json!(pinned_ips));
+                servers.push(json!({
+                    "type": "hosts",
+                    "tag": "awg-peers",
+                    "predefined": predefined,
+                }));
+            }
+            inserted = true;
+        }
+        if inserted {
+            if let Some(ep) = cfg.pointer_mut("/endpoints/0").and_then(|v| v.as_object_mut()) {
+                ep.insert("domain_resolver".to_string(), json!("awg-peers"));
+            }
+        }
+    }
+}
+
+async fn resolve_remote(host: &str, port: u16) -> ZhubResult<SocketAddr> {
+    let ips = resolve_remote_all(host, port).await?;
+    Ok(SocketAddr::new(ips[0], port))
 }
 
 pub async fn attach_to_singbox_config(
@@ -1187,12 +1403,17 @@ pub async fn attach_native_awg_to_singbox_config(
         .filter(|&p| p != 0)
         .unwrap_or(2408);
 
-    let mut peer_ips = Vec::new();
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        peer_ips.push(ip);
-    } else if let Ok(addr) = resolve_remote(&host, port).await {
-        peer_ips.push(addr.ip());
-    }
+    let peer_ips = if let Some(pinned) = pinned_combined_peer_ips(cfg, &host) {
+        pinned
+    } else {
+        match resolve_remote_all(&host, port).await {
+            Ok(ips) => ips,
+            Err(err) => {
+                tracing::warn!("warp_relay: failed to resolve native AWG peer {host}: {err}");
+                Vec::new()
+            }
+        }
+    };
 
     if let Some(ep) = cfg.pointer_mut("/endpoints/0").and_then(|v| v.as_object_mut()) {
         if obf.jc > 0 {
@@ -1242,39 +1463,7 @@ pub async fn attach_native_awg_to_singbox_config(
         }
     }
 
-    // Exclude real remote peer IPs from TUN route table to prevent routing loops
-    // on multi-NIC / Hyper-V / WSL hosts (matching attach_awg_to_singbox_config).
-    // Note: this also excludes non-WireGuard traffic to the same peer IP; keep
-    // until Windows multi-NIC routing behavior is verified without it.
-    if !peer_ips.is_empty() {
-        let mut excluded_cidrs = Vec::new();
-        if let Some(inbounds) = cfg.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
-            if let Some(tun) = inbounds
-                .iter_mut()
-                .find(|ib| ib.get("type").and_then(|t| t.as_str()) == Some("tun"))
-                .and_then(|v| v.as_object_mut())
-            {
-                let arr = tun
-                    .entry("route_exclude_address".to_string())
-                    .or_insert_with(|| json!([]));
-                if let Some(list) = arr.as_array_mut() {
-                    for ip in &peer_ips {
-                        let cidr = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
-                        if !list.iter().any(|v| v.as_str() == Some(cidr.as_str())) {
-                            list.push(json!(cidr));
-                            excluded_cidrs.push(cidr);
-                        }
-                    }
-                }
-            }
-        }
-        if !excluded_cidrs.is_empty() {
-            tracing::info!(
-                "warp_relay: native AWG route_exclude_address excludes peer IPs {:?} from TUN to prevent routing loops",
-                excluded_cidrs
-            );
-        }
-    }
+    exclude_and_pin_native_awg_peers(cfg, &host, &peer_ips);
 
     Ok(peer_ips)
 }
@@ -1338,25 +1527,7 @@ pub async fn attach_awg_to_singbox_config(
 
     // Exclude real remote IPs from the TUN route table so both Windows & Linux
     // send the relay's upstream packets directly out the physical NIC.
-    if let Some(inbounds) = cfg.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
-        if let Some(tun) = inbounds
-            .iter_mut()
-            .find(|ib| ib.get("type").and_then(|t| t.as_str()) == Some("tun"))
-            .and_then(|v| v.as_object_mut())
-        {
-            let arr = tun
-                .entry("route_exclude_address".to_string())
-                .or_insert_with(|| json!([]));
-            if let Some(list) = arr.as_array_mut() {
-                for ip in relay.peer_ips() {
-                    let cidr = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
-                    if !list.iter().any(|v| v.as_str() == Some(cidr.as_str())) {
-                        list.push(json!(cidr));
-                    }
-                }
-            }
-        }
-    }
+    let _ = exclude_peer_ips_from_tun(cfg, &relay.peer_ips());
 
     if let Some(lo) = crate::platform::loopback_interface_name() {
         if let Some(ep) = cfg
@@ -1596,6 +1767,130 @@ PersistentKeepalive = 15
 
         // Unrecognized junk should be dropped.
         assert!(deobfuscate_wg_packet(&[9, 9, 9, 9, 9], &plan.obfuscation, &mut back).is_none());
+    }
+
+    #[test]
+    fn parse_awg_for_singbox_selects_dns_matching_tunnel_address_family() {
+        let ipv4_only = r#"
+[Interface]
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Address = 10.8.1.2/32
+DNS = corp.internal, 127.0.0.1, ::1, 0.0.0.0, 169.254.1.1, fe80::1, 2606:4700:4700::1111
+DNS = 10.8.0.1, 1.1.1.1
+
+[Peer]
+PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+AllowedIPs = 0.0.0.0/0
+Endpoint = 198.51.100.10:51820
+"#;
+        let plan_v4 = parse_awg_for_singbox(ipv4_only).expect("valid IPv4-only AWG");
+        assert_eq!(plan_v4.dns_server.as_deref(), Some("10.8.0.1"));
+
+        // Dual-stack Address with IPv4-only AllowedIPs must still choose IPv4 DNS.
+        let dual_addr_v4_allowed =
+            ipv4_only.replace("Address = 10.8.1.2/32", "Address = 10.8.1.2/32, fd00::2/128");
+        let plan_v4_allowed =
+            parse_awg_for_singbox(&dual_addr_v4_allowed).expect("valid dual-addr v4-route AWG");
+        assert_eq!(plan_v4_allowed.dns_server.as_deref(), Some("10.8.0.1"));
+
+        // Full dual-stack prefers IPv4 DNS when both are present.
+        let dual_stack = dual_addr_v4_allowed.replace("AllowedIPs = 0.0.0.0/0", "AllowedIPs = 0.0.0.0/0, ::/0");
+        let plan_dual = parse_awg_for_singbox(&dual_stack).expect("valid dual-stack AWG");
+        assert_eq!(plan_dual.dns_server.as_deref(), Some("10.8.0.1"));
+
+        // IPv4-only tunnel with only IPv6 DNS falls back to None (instead of unroutable IPv6).
+        let v6_dns_only = ipv4_only.replace("DNS = 10.8.0.1, 1.1.1.1", "");
+        let plan_v6_dns = parse_awg_for_singbox(&v6_dns_only).expect("v6-dns on v4-only tunnel");
+        assert_eq!(plan_v6_dns.dns_server, None);
+
+        let search_only = ipv4_only
+            .replace(
+                "DNS = corp.internal, 127.0.0.1, ::1, 0.0.0.0, 169.254.1.1, fe80::1, 2606:4700:4700::1111",
+                "DNS = corp.internal",
+            )
+            .replace("DNS = 10.8.0.1, 1.1.1.1", "");
+        let plan_none = parse_awg_for_singbox(&search_only).expect("search-only DNS");
+        assert_eq!(plan_none.dns_server, None);
+    }
+
+    #[test]
+    fn native_awg_excludes_and_pins_all_round_robin_peer_ips() {
+        let profile = crate::warp::build_warp_wireguard_profile(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+            "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".to_string(),
+            vec!["172.16.0.2/32".to_string()],
+            None,
+            Some("PL.LLIMONIX.PW:500"),
+        );
+        let peer_ips: Vec<IpAddr> = vec![
+            "2.26.255.254".parse().unwrap(),
+            "217.60.33.2".parse().unwrap(),
+        ];
+
+        // VPN-only mode: excludes both IPs and pins lowercase normalized key via awg-peers.
+        let mut cfg = crate::vpn::build_singbox_config(&profile, &[], None, "vpn").unwrap();
+        exclude_and_pin_native_awg_peers(&mut cfg, "PL.LLIMONIX.PW.", &peer_ips);
+
+        let excluded = cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ib| ib["type"] == "tun")
+            .unwrap()["route_exclude_address"]
+            .as_array()
+            .unwrap();
+        assert!(excluded.iter().any(|v| v.as_str() == Some("2.26.255.254/32")));
+        assert!(excluded.iter().any(|v| v.as_str() == Some("217.60.33.2/32")));
+
+        assert_eq!(cfg["endpoints"][0]["domain_resolver"], "awg-peers");
+        let hosts_srv = cfg["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["tag"] == "awg-peers")
+            .expect("awg-peers hosts server");
+        assert_eq!(
+            hosts_srv["predefined"]["pl.llimonix.pw"],
+            json!(["2.26.255.254", "217.60.33.2"])
+        );
+
+        if let Some(bin) = std::env::var_os("ZHUB_TEST_SING_BOX") {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("awg-peers-check.json");
+            std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+            assert!(
+                std::process::Command::new(bin)
+                    .args(["check", "-c"])
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "sing-box check failed for awg-peers config"
+            );
+        }
+
+        // Combined mode: reuses combined-peers pinned IPs instead of re-resolving.
+        let mut combined_cfg = crate::vpn::build_singbox_config(&profile, &[], None, "vpn").unwrap();
+        combined_cfg["endpoints"][0]["domain_resolver"] = json!("combined-peers");
+        combined_cfg["dns"]["servers"].as_array_mut().unwrap().push(json!({
+            "type": "hosts",
+            "tag": "combined-peers",
+            "predefined": { "pl.llimonix.pw": ["2.26.255.254", "217.60.33.2"] }
+        }));
+        let reused = pinned_combined_peer_ips(&combined_cfg, "PL.LLIMONIX.PW.").expect("reuse pinned IPs");
+        assert_eq!(reused, peer_ips);
+        exclude_and_pin_native_awg_peers(&mut combined_cfg, "PL.LLIMONIX.PW.", &reused);
+        assert_eq!(combined_cfg["endpoints"][0]["domain_resolver"], "combined-peers");
+        let excluded2 = combined_cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ib| ib["type"] == "tun")
+            .unwrap()["route_exclude_address"]
+            .as_array()
+            .unwrap();
+        assert!(excluded2.iter().any(|v| v.as_str() == Some("2.26.255.254/32")));
+        assert!(excluded2.iter().any(|v| v.as_str() == Some("217.60.33.2/32")));
     }
 
     #[tokio::test]

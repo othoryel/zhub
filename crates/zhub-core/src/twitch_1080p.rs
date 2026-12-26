@@ -185,6 +185,9 @@ fn is_routable_public_ip(ip: IpAddr) -> bool {
                 && !is_v4_cgnat(v4)
         }
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_routable_public_ip(IpAddr::V4(v4));
+            }
             !v6.is_loopback()
                 && !v6.is_unspecified()
                 && !v6.is_multicast()
@@ -240,21 +243,32 @@ pub fn strip_managed_hosts_block(content: &str) -> String {
     let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
     let had_trailing_nl = content.ends_with('\n');
     let mut kept: Vec<&str> = Vec::new();
+    let mut pending_block: Vec<&str> = Vec::new();
     let mut inside = false;
     for line in content.split('\n') {
         let clean = line.strip_suffix('\r').unwrap_or(line);
         let trimmed = clean.trim();
         if trimmed == HOSTS_BEGIN {
+            if inside {
+                kept.extend(pending_block.drain(..));
+            }
             inside = true;
+            pending_block.push(clean);
             continue;
         }
         if inside {
             if trimmed == HOSTS_END {
+                pending_block.clear();
                 inside = false;
+            } else {
+                pending_block.push(clean);
             }
             continue;
         }
         kept.push(clean);
+    }
+    if inside {
+        kept.extend(pending_block);
     }
     while kept.last().is_some_and(|l| l.trim().is_empty()) {
         kept.pop();
@@ -330,6 +344,7 @@ fn strip_managed_hosts_bytes(current: &[u8]) -> Vec<u8> {
     let begin = HOSTS_BEGIN.as_bytes();
     let end = HOSTS_END.as_bytes();
     let mut out = Vec::with_capacity(current.len());
+    let mut pending_block: Vec<u8> = Vec::new();
     let mut skipping = false;
     let mut pos = 0usize;
     while pos < current.len() {
@@ -350,19 +365,32 @@ fn strip_managed_hosts_bytes(current: &[u8]) -> Vec<u8> {
             .map(|i| &trimmed[..=i])
             .unwrap_or(&[]);
         if trimmed_end == begin {
+            if skipping {
+                out.extend_from_slice(&pending_block);
+                pending_block.clear();
+            }
             skipping = true;
+            pending_block.extend_from_slice(line);
             pos = line_end;
             continue;
         }
         if skipping {
             if trimmed_end == end {
+                pending_block.clear();
                 skipping = false;
+            } else {
+                pending_block.extend_from_slice(line);
             }
             pos = line_end;
             continue;
         }
         out.extend_from_slice(line);
         pos = line_end;
+    }
+    if skipping {
+        // Unclosed ZHub block (missing END marker): keep original bytes so unrelated
+        // entries following the marker are never deleted.
+        out.extend_from_slice(&pending_block);
     }
     out
 }
@@ -535,6 +563,9 @@ pub fn remove_hosts_entry() -> ZhubResult<()> {
         return Ok(());
     }
     let next = strip_managed_hosts_bytes(&current);
+    if next == current {
+        return Ok(());
+    }
     let _ = write_hosts_bytes_checked(&next, &current)?;
     Ok(())
 }
@@ -922,6 +953,8 @@ mod tests {
         assert!(parse_sni_ip("192.168.1.1").is_err());
         assert!(parse_sni_ip("10.0.0.1").is_err());
         assert!(parse_sni_ip("100.64.0.1").is_err());
+        assert!(parse_sni_ip("::ffff:127.0.0.1").is_err());
+        assert!(parse_sni_ip("::ffff:192.168.1.1").is_err());
         assert!(parse_sni_ip("usher.ttvnw.net").is_err());
     }
 
@@ -965,5 +998,14 @@ mod tests {
         assert!(written.contains("143.20.64.192 chatgpt.com\n"));
         assert!(written.contains("143.20.64.192 usher.ttvnw.net\n"));
         assert_eq!(strip_managed_hosts_block(&written), "127.0.0.1 localhost\n");
+    }
+
+    #[test]
+    fn strip_managed_hosts_preserves_entries_when_end_marker_missing() {
+        let corrupted = format!(
+            "127.0.0.1 localhost\n{HOSTS_BEGIN}\n143.20.64.192 usher.ttvnw.net\n10.0.0.5 internal.corp\n"
+        );
+        assert_eq!(strip_managed_hosts_block(&corrupted), corrupted);
+        assert_eq!(strip_managed_hosts_bytes(corrupted.as_bytes()), corrupted.as_bytes());
     }
 }

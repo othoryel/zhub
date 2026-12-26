@@ -268,6 +268,17 @@ pub(crate) async fn read_bounded_bytes(
 }
 
 pub(super) fn validate_download_url_prefix(raw_url: &str, allowed_prefix: &str) -> ZhubResult<Url> {
+    let raw_lower = raw_url.to_ascii_lowercase();
+    if raw_url.contains("..")
+        || raw_url.contains('\\')
+        || raw_lower.contains("%2e")
+        || raw_lower.contains("%2f")
+        || raw_lower.contains("%5c")
+    {
+        return Err(ZhubError::Security(
+            "Download URL path contains traversal".to_string(),
+        ));
+    }
     if !raw_url.starts_with(allowed_prefix) {
         return Err(ZhubError::Security(format!(
             "Untrusted download URL (must start with {allowed_prefix}): {raw_url}"
@@ -285,7 +296,7 @@ pub(super) fn validate_download_url_prefix(raw_url: &str, allowed_prefix: &str) 
             "Download URL host must be github.com".to_string(),
         ));
     }
-    if parsed.path().contains("..") {
+    if parsed.path().contains("..") || !parsed.as_str().starts_with(allowed_prefix) {
         return Err(ZhubError::Security(
             "Download URL path contains traversal".to_string(),
         ));
@@ -2942,6 +2953,14 @@ start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterT
         .is_ok());
         assert!(validate_zapret2_download_url(
             "https://github.com/bol-van/zapret/releases/download/v72.13/zapret-v72.13.zip"
+        )
+        .is_err());
+        assert!(validate_zapret_download_url(
+            "https://github.com/bol-van/zapret/releases/download/../../../../attacker/repo/releases/download/v1/evil.zip"
+        )
+        .is_err());
+        assert!(validate_zapret_download_url(
+            "https://github.com/bol-van/zapret/releases/download/%2e%2e/%2e%2e/attacker/repo/evil.zip"
         )
         .is_err());
     }

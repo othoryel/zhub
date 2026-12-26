@@ -701,10 +701,34 @@ pub(super) fn autostart_status_with_env(env: &AutostartEnv) -> (bool, bool) {
         .unwrap_or(false);
     if !minimized {
         if let Some(path) = &report.session_entry {
+            let kind = autostart_kind(env);
+            let exe = env.exe_path.to_string_lossy().into_owned();
             minimized = read_autostart_file(Path::new(path))
                 .ok()
                 .flatten()
-                .map(|content| content.contains("--minimized"))
+                .map(|content| match kind {
+                    AutostartKind::SystemdUser => content
+                        .lines()
+                        .any(|line| line.trim_start().starts_with("ExecStart=") && line.contains("--minimized")),
+                    AutostartKind::Ryoku
+                    | AutostartKind::Hyprland
+                    | AutostartKind::Sway
+                    | AutostartKind::Niri => {
+                        if let Some((start, end)) = managed_block_range(&content, comment_prefix(kind)) {
+                            content[start..end].contains("--minimized")
+                        } else {
+                            let exe_lc = exe.to_ascii_lowercase();
+                            content.lines().any(|line| {
+                                let t = line.trim();
+                                let lc = t.to_ascii_lowercase();
+                                !t.starts_with(comment_prefix(kind))
+                                    && (lc.contains(&exe_lc) || lc.contains("zhub"))
+                                    && t.contains("--minimized")
+                            })
+                        }
+                    }
+                    AutostartKind::Xdg => false,
+                })
                 .unwrap_or(false);
         }
     }

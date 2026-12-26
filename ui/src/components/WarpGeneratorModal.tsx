@@ -312,6 +312,15 @@ export function WarpGeneratorModal({
           </div>
         ) : (
         <div className="p-5 space-y-4">
+          <div className="flex items-start gap-2.5 p-3 rounded-[10px] border border-[var(--status-warn)]/70 bg-[var(--status-warn-soft)] text-[11.5px] text-[var(--text-primary)] leading-relaxed shadow-[0_0_18px_rgba(245,158,11,0.28)]">
+            <Info className="w-4 h-4 text-[var(--status-warn)] shrink-0 mt-0.5" strokeWidth={1.6} />
+            <p>
+              {ru
+                ? 'ZHub не аффилирован с llimonix, @warp_generator_bot и сторонними зеркалами/DNS и не несёт ответственности за работу сторонних серверов и ботов.'
+                : 'ZHub is not affiliated with llimonix, @warp_generator_bot, or third-party mirrors/DNS and is not responsible for the availability or operation of third-party servers and bots.'}
+            </p>
+          </div>
+
           <div className="space-y-2">
             <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-secondary)]">
               <Server className="w-3.5 h-3.5 text-[var(--accent)]" strokeWidth={1.6} />

@@ -1,5 +1,148 @@
 use super::*;
 
+pub(super) struct EphemeralGuard(Option<Box<dyn FnOnce() + Send>>);
+
+impl EphemeralGuard {
+    pub(super) fn new(on_drop: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(on_drop)))
+    }
+
+    pub(super) async fn stop(mut self) {
+        if let Some(f) = self.0.take() {
+            let _ = tokio::task::spawn_blocking(f).await;
+        }
+    }
+}
+
+impl Drop for EphemeralGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            // Only reached when the future is cancelled or panics; offload
+            // blocking Zapret teardown from the Tokio worker thread.
+            let _ = std::thread::Builder::new()
+                .name("zhub-ephemeral-stop".to_string())
+                .spawn(f);
+        }
+    }
+}
+
+fn is_cf_http_status_error(err: &ZhubError) -> bool {
+    matches!(err, ZhubError::Network(msg) if msg.contains("registration: HTTP ") || msg.contains("HTTP 429") || msg.contains("HTTP 403") || msg.contains("HTTP 401") || msg.contains("HTTP 400"))
+}
+
+fn format_warp_network_error(
+    err: ZhubError,
+    ru: bool,
+    zapret_installed: bool,
+) -> ZhubError {
+    match err {
+        ZhubError::Network(detail) => {
+            let msg = if is_cf_http_status_error(&ZhubError::Network(detail.clone())) {
+                if ru {
+                    format!("Сервер регистрации Cloudflare отклонил запрос ({detail}). Подождите немного и попробуйте снова.")
+                } else {
+                    format!("Cloudflare registration rejected the request ({detail}). Wait a moment and try again.")
+                }
+            } else if !zapret_installed {
+                if ru {
+                    format!(
+                        "Не удалось подключиться к api.cloudflareclient.com (блокировка ТСПУ: {detail}). Установите и включите Zapret (или любой VPN) и повторите генерацию."
+                    )
+                } else {
+                    format!(
+                        "Could not reach api.cloudflareclient.com (DPI/TLS block: {detail}). Install and enable Zapret (or any VPN) and try again."
+                    )
+                }
+            } else if ru {
+                format!(
+                    "Не удалось подключиться к api.cloudflareclient.com ({detail}). Попробуйте другую стратегию Zapret или включите любой VPN на время генерации."
+                )
+            } else {
+                format!(
+                    "Could not reach api.cloudflareclient.com ({detail}). Try another Zapret strategy or enable any VPN while generating the profile."
+                )
+            };
+            ZhubError::Network(msg)
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn run_warp_with_ephemeral_zapret<T, F, Fut, S>(
+    mode: &str,
+    winws_running: bool,
+    foreign_zapret: bool,
+    zapret_installed: bool,
+    ru: bool,
+    mut register_fn: F,
+    start_ephemeral: S,
+    settle_delay: Duration,
+) -> ZhubResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ZhubResult<T>>,
+    S: FnOnce() -> ZhubResult<EphemeralGuard>,
+{
+    let err = match register_fn().await {
+        Ok(val) => return Ok(val),
+        Err(err) => err,
+    };
+    if !matches!(err, ZhubError::Network(_)) || is_cf_http_status_error(&err) {
+        return Err(format_warp_network_error(err, ru, zapret_installed));
+    }
+
+    if mode == "off" && !winws_running && !foreign_zapret {
+        match start_ephemeral() {
+            Ok(guard) => {
+                if !settle_delay.is_zero() {
+                    tokio::time::sleep(settle_delay).await;
+                }
+                let retry = register_fn().await;
+                guard.stop().await;
+                return retry.map_err(|e| format_warp_network_error(e, ru, true));
+            }
+            Err(ZhubError::NotFound(_)) => {
+                return Err(format_warp_network_error(err, ru, false));
+            }
+            Err(other_start_err) => {
+                tracing::warn!(
+                    "ephemeral Zapret fallback for WARP failed to start: {other_start_err}"
+                );
+                return Err(format_warp_network_error(err, ru, zapret_installed));
+            }
+        }
+    }
+
+    Err(format_warp_network_error(err, ru, zapret_installed))
+}
+
+pub(super) async fn run_warp_with_mirror_fallback<T, P, PFut, M, MFut>(
+    primary: P,
+    allow_mirror: bool,
+    mirror: M,
+) -> ZhubResult<T>
+where
+    P: FnOnce() -> PFut,
+    PFut: std::future::Future<Output = ZhubResult<T>>,
+    M: FnOnce() -> MFut,
+    MFut: std::future::Future<Output = ZhubResult<T>>,
+{
+    match primary().await {
+        Ok(val) => Ok(val),
+        Err(primary_err) if allow_mirror && matches!(primary_err, ZhubError::Network(_)) => {
+            match mirror().await {
+                Ok(val) => Ok(val),
+                Err(mirror_err) => {
+                    tracing::warn!("WARP mirror fallback failed: {mirror_err}");
+                    Err(primary_err)
+                }
+            }
+        }
+        Err(other) => Err(other),
+    }
+}
+
 impl AppManager {
     pub async fn update_game_settings(&self, patch: GameSettingsPatch) -> ZhubResult<AppState> {
         let _op = self.op_lock.lock().await;
@@ -647,22 +790,142 @@ impl AppManager {
         } else {
             validate_warp_profile_format(format)?
         };
-        let _op = self.op_lock.lock().await;
         self.require_profile_store_ready()?;
         let masque = format == Some("masque-accepted");
-        let profile = if let Some(opts) = options {
-            crate::warp::register_warp_profile_with_options(&opts).await?
-        } else if masque {
-            crate::masque::register(&self.paths).await?
+        // Serialize MASQUE registrations so two concurrent calls cannot both read and
+        // reuse the same masque-pending.json before the first profile is stored and cleaned up.
+        let _masque_reg = if masque {
+            Some(self.masque_reg_lock.lock().await)
         } else {
-            crate::warp::register_warp_profile(format).await?
+            None
         };
-        self.store_generated_warp_profile(profile)
+        let paths = self.paths.clone();
+        let register_once = || {
+            let opts = options.clone();
+            let paths = paths.clone();
+            async move {
+                if let Some(opts) = opts {
+                    crate::warp::register_warp_profile_with_options(&opts).await
+                } else if masque {
+                    crate::masque::register(&paths).await
+                } else {
+                    crate::warp::register_warp_profile(format).await
+                }
+            }
+        };
+
+        // Attempt 1 (direct + split-TLS) runs WITHOUT holding op_lock.
+        let (profile, via_mirror) = match register_once().await {
+            Ok(profile) => (profile, false),
+            Err(first_err) => {
+                let is_network = matches!(first_err, ZhubError::Network(_));
+                if !is_network {
+                    return Err(first_err);
+                }
+
+                // Only acquire op_lock around the optional ephemeral Zapret retry window.
+                let primary_res: ZhubResult<VpnProfileSecret> = {
+                    let _op = self.op_lock.lock().await;
+                    let (mode, ru, engine) = {
+                        let st = self.state.read().expect("state lock");
+                        (
+                            st.mode.clone(),
+                            st.ui_prefs.language == "ru",
+                            st.zapret_engine.clone(),
+                        )
+                    };
+                    let winws_guard_ref = self.winws_guard.lock().await;
+                    let winws_running = winws_guard_ref.is_some();
+                    let own_pid = winws_guard_ref.as_ref().and_then(|g| g.pid());
+                    drop(winws_guard_ref);
+                    let zapret_installed = platform::detect_zapret_install_for_engine(&self.paths, &engine).installed;
+                    let foreign_zapret = tokio::task::spawn_blocking(move || platform::has_foreign_zapret(own_pid))
+                        .await
+                        .unwrap_or(false);
+
+                    if mode == "off"
+                        && !winws_running
+                        && !foreign_zapret
+                        && zapret_installed
+                        && !is_cf_http_status_error(&first_err)
+                    {
+                        let paths_for_start = self.paths.clone();
+                        let prepared = self.prepare_zapret();
+                        match prepared {
+                            Ok(start) => {
+                                let start_res = tokio::task::spawn_blocking(move || {
+                                    spawn_zapret_sync(&paths_for_start, &start, None)
+                                })
+                                .await
+                                .map_err(|e| ZhubError::Platform(format!("ephemeral Zapret task failed: {e}")))
+                                .and_then(|r| r);
+                                match start_res {
+                                    Ok(mut guard) => {
+                                        let cleanup_paths = self.paths.clone();
+                                        let ephemeral = EphemeralGuard::new(move || {
+                                            let _ = platform::stop_zapret_process(&mut guard, &cleanup_paths);
+                                        });
+                                        tokio::time::sleep(Duration::from_millis(450)).await;
+                                        let retry = register_once().await;
+                                        ephemeral.stop().await;
+                                        retry.map_err(|e| format_warp_network_error(e, ru, true))
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!("ephemeral Zapret fallback for WARP failed to start: {err}");
+                                        Err(format_warp_network_error(first_err, ru, zapret_installed))
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!("ephemeral Zapret preparation failed: {err}");
+                                Err(format_warp_network_error(first_err, ru, zapret_installed))
+                            }
+                        }
+                    } else {
+                        Err(format_warp_network_error(first_err, ru, zapret_installed))
+                    }
+                };
+
+                // Attempt 3 (mirror fallback) also runs WITHOUT holding op_lock.
+                match run_warp_with_mirror_fallback(
+                    || async { primary_res.map(|p| (p, false)) },
+                    !masque,
+                    || {
+                        let mirror_opts = options.clone();
+                        async move {
+                            let p = if let Some(opts) = mirror_opts {
+                                crate::warp::register_warp_profile_with_options_via_mirror(&opts).await?
+                            } else {
+                                crate::warp::register_warp_profile_via_mirror(format).await?
+                            };
+                            Ok((p, true))
+                        }
+                    },
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        let _op = self.op_lock.lock().await;
+        self.require_profile_store_ready()?;
+        self.store_generated_warp_profile_with_source(profile, via_mirror)
     }
 
     // Caller holds op_lock. Creating a profile must not rotate credentials or
     // disconnect an existing tunnel: names and IDs can also come from backups.
-    pub(super) fn store_generated_warp_profile(&self, mut profile: VpnProfileSecret) -> ZhubResult<AppState> {
+    #[cfg(test)]
+    pub(super) fn store_generated_warp_profile(&self, profile: VpnProfileSecret) -> ZhubResult<AppState> {
+        self.store_generated_warp_profile_with_source(profile, false)
+    }
+
+    pub(super) fn store_generated_warp_profile_with_source(
+        &self,
+        mut profile: VpnProfileSecret,
+        via_mirror: bool,
+    ) -> ZhubResult<AppState> {
         let masque = profile.kind == "masque";
         let (profiles, summary) = {
             let stored = self.secrets.read().expect("secrets lock");
@@ -685,7 +948,11 @@ impl AppManager {
             (next, summary)
         };
         let committed = self.commit_profile_update(Some(profiles), |st| {
-            let detail = format!("Generated {} profile", summary.name);
+            let detail = if via_mirror {
+                format!("Generated {} profile (via mirror)", summary.name)
+            } else {
+                format!("Generated {} profile", summary.name)
+            };
             st.profiles.push(summary);
             push_history(st, "vpn", detail, true);
         })?;
@@ -748,7 +1015,9 @@ impl AppManager {
                 let ver = install.installed_version.clone();
                 self.mutate_and_persist(|st| {
                     st.busy = String::new();
-                    st.mode = "off".to_string();
+                    if st.mode == "zapret" {
+                        st.mode = "off".to_string();
+                    }
                     st.zapret_active = false;
                     st.zapret_install = install;
                     st.capabilities = caps;
@@ -764,7 +1033,9 @@ impl AppManager {
                 let install = platform::detect_zapret_install_for_engine(&self.paths, &engine);
                 let _ = self.mutate_and_persist(|st| {
                     st.busy = String::new();
-                    st.mode = "off".to_string();
+                    if st.mode == "zapret" {
+                        st.mode = "off".to_string();
+                    }
                     st.zapret_active = false;
                     st.zapret_install = install;
                     st.capabilities = caps;
@@ -812,11 +1083,8 @@ impl AppManager {
             "off" => {
                 let quiet_selection_update = prev_mode == "off" && services.is_some() && custom_trimmed.is_empty();
                 if !quiet_selection_update {
-                    if let Err(err) = crate::twitch_1080p::remove_hosts_entry() {
-                        tracing::warn!("failed to remove geo-bypass SNI hosts block: {err}");
-                    } else {
-                        crate::twitch_1080p::flush_dns_cache_async().await;
-                    }
+                    crate::twitch_1080p::remove_hosts_entry()?;
+                    crate::twitch_1080p::flush_dns_cache_async().await;
                 }
                 let running = self.running_vpn.read().expect("runtime lock").clone();
                 self.mutate_and_persist(|st| {
@@ -842,11 +1110,8 @@ impl AppManager {
             }
             "vpn" => {
                 if prev_mode == "sni_proxy" {
-                    if let Err(err) = crate::twitch_1080p::remove_hosts_entry() {
-                        tracing::warn!("failed to remove geo-bypass SNI hosts block: {err}");
-                    } else {
-                        crate::twitch_1080p::flush_dns_cache_async().await;
-                    }
+                    crate::twitch_1080p::remove_hosts_entry()?;
+                    crate::twitch_1080p::flush_dns_cache_async().await;
                 }
                 let running = self.running_vpn.read().expect("runtime lock").clone();
                 self.mutate_and_persist(|st| {
@@ -1295,14 +1560,22 @@ impl AppManager {
             next.tele2drive_bridge = tele2drive_bridge;
         }
 
+        self.require_profile_store_ready()?;
+        let previous = self
+            .state
+            .read()
+            .expect("state lock")
+            .tg_proxy
+            .settings
+            .clone();
+        let was_running = self.tg_proxy.is_running();
+
         if next.enabled {
-            let was_running = self.tg_proxy.is_running();
             if let Err(err) = self.tg_proxy.start(&next).await {
                 // A wildcard-to-loopback change on the same port may require
                 // releasing the old socket first. Restore it if that failed.
                 if was_running && !self.tg_proxy.is_running() {
-                    let previous = self.get_state().tg_proxy.settings;
-                    self.tg_proxy.start(&previous).await?;
+                    let _ = self.tg_proxy.start(&previous).await;
                 }
                 return Err(err);
             }
@@ -1313,7 +1586,7 @@ impl AppManager {
         let host = next.host.clone();
         let port = next.port;
         self.refresh_tele2drive_status(&next);
-        self.mutate_and_persist(|st| {
+        match self.mutate_and_persist(|st| {
             st.tg_proxy.settings = next;
             push_history(
                 st,
@@ -1321,7 +1594,17 @@ impl AppManager {
                 format!("Updated TG WS Proxy settings ({host}:{port})"),
                 true,
             );
-        })
+        }) {
+            Ok(state) => Ok(state),
+            Err(err) => {
+                if was_running {
+                    let _ = self.tg_proxy.start(&previous).await;
+                } else {
+                    self.tg_proxy.stop().await;
+                }
+                Err(err)
+            }
+        }
     }
 
     pub async fn regenerate_tg_proxy_secret(&self) -> ZhubResult<AppState> {

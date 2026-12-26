@@ -165,6 +165,7 @@ mod platform_impl {
             | "generate_warp_profile"
             | "generate_warp_profile_v2"
             | "run_targeted_scan"
+            | "fix_site_now"
             | "reinstall_zapret"
             | "run_check"
             | "test_game_fixes"

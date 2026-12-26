@@ -786,12 +786,14 @@ pub(super) fn convert_singbox_wireguard(
         "peers": peers,
     });
 
+    let fallback = fallback_name.trim();
     let name = ob
         .get("tag")
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "proxy" && *s != "vpn")
-        .unwrap_or(if !fallback_name.is_empty() {
-            fallback_name
+        .unwrap_or(if !fallback.is_empty() {
+            fallback
         } else {
             &first_server
         });
@@ -854,12 +856,7 @@ pub(super) fn convert_singbox_outbound(
         unreachable!();
     };
 
-    if clean_ob
-        .get("tls")
-        .and_then(|t| t.get("insecure"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
+    if super::has_insecure_tls_flag(&Value::Object(clean_ob.clone())) {
         return Err(ZhubError::Security(
             "profile disables TLS certificate verification".to_string(),
         ));
@@ -918,16 +915,41 @@ pub(super) fn convert_singbox_outbound(
 
     match kind.as_str() {
         "shadowsocks" => {
-            if let Some(plugin_raw) = clean_ob
-                .get("plugin")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-            {
-                let opts_raw = clean_ob
-                    .get("plugin_opts")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
+            let plugin_keys: Vec<String> = clean_ob
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case("plugin"))
+                .cloned()
+                .collect();
+            let opts_keys: Vec<String> = clean_ob
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case("plugin_opts"))
+                .cloned()
+                .collect();
+            let mut plugin_raw: Option<String> = None;
+            for k in &plugin_keys {
+                if let Some(v) = clean_ob.remove(k) {
+                    if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+                        plugin_raw = Some(s.to_string());
+                    } else if !v.is_null() && !v.as_str().is_some_and(|s| s.is_empty()) {
+                        return Err(ZhubError::Security(
+                            "Shadowsocks plugin must be a string".to_string(),
+                        ));
+                    }
+                }
+            }
+            let mut opts_raw: Option<String> = None;
+            for k in &opts_keys {
+                if let Some(v) = clean_ob.remove(k) {
+                    if let Some(s) = v.as_str() {
+                        opts_raw = Some(s.to_string());
+                    } else if !v.is_null() {
+                        return Err(ZhubError::Security(
+                            "Shadowsocks plugin_opts must be a string".to_string(),
+                        ));
+                    }
+                }
+            }
+            if let Some(plugin_raw) = plugin_raw {
                 let (norm_plugin, norm_opts) =
                     validate_and_normalize_ss_plugin(&plugin_raw, opts_raw.as_deref())?;
                 clean_ob.insert("plugin".to_string(), json!(norm_plugin));
@@ -1023,9 +1045,10 @@ pub(super) fn convert_singbox_outbound(
     let name = clean_ob
         .get("tag")
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "proxy" && *s != "vpn")
-        .unwrap_or(if !fallback_name.is_empty() {
-            fallback_name
+        .unwrap_or(if !fallback_name.trim().is_empty() {
+            fallback_name.trim()
         } else {
             &server
         })
@@ -1272,7 +1295,8 @@ pub(super) fn parse_clash_yaml_proxies(
     let mut entries: Vec<HashMap<String, String>> = Vec::new();
     let mut in_proxies = false;
     let mut current: Option<HashMap<String, String>> = None;
-    let mut sub_prefix: Option<String> = None;
+    let mut proxy_indent: Option<usize> = None;
+    let mut prefix_stack: Vec<(usize, String)> = Vec::new();
 
     for raw_line in text.lines() {
         let trimmed = raw_line.trim();
@@ -1284,7 +1308,8 @@ pub(super) fn parse_clash_yaml_proxies(
             if let Some(cur) = current.take() {
                 push_document_entry(&mut entries, cur)?;
             }
-            sub_prefix = None;
+            proxy_indent = None;
+            prefix_stack.clear();
             in_proxies = trimmed == "proxies:" || trimmed.starts_with("proxies:");
             continue;
         }
@@ -1292,10 +1317,39 @@ pub(super) fn parse_clash_yaml_proxies(
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("- ") {
+            if current.is_some() && proxy_indent.is_some_and(|pi| indent > pi) {
+                while prefix_stack.last().is_some_and(|(pi, _)| *pi > indent) {
+                    prefix_stack.pop();
+                }
+                if !prefix_stack.is_empty() {
+                    if let Some(ref mut map) = current {
+                        let mut full_key = String::new();
+                        for (i, (_, seg)) in prefix_stack.iter().enumerate() {
+                            if i > 0 {
+                                full_key.push('.');
+                            }
+                            full_key.push_str(seg);
+                        }
+                        let item = unquote_yaml_val(rest.trim());
+                        if !item.is_empty() {
+                            map.entry(full_key)
+                                .and_modify(|existing| {
+                                    if !existing.is_empty() {
+                                        existing.push(',');
+                                    }
+                                    existing.push_str(&item);
+                                })
+                                .or_insert(item);
+                        }
+                    }
+                }
+                continue;
+            }
             if let Some(cur) = current.take() {
                 push_document_entry(&mut entries, cur)?;
             }
-            sub_prefix = None;
+            proxy_indent.get_or_insert(indent);
+            prefix_stack.clear();
             let mut map = HashMap::new();
             let rest_t = rest.trim();
             if rest_t.starts_with('{') && rest_t.ends_with('}') {
@@ -1316,18 +1370,22 @@ pub(super) fn parse_clash_yaml_proxies(
             if let Some((k, v)) = trimmed.split_once(':') {
                 let key_l = k.trim().to_ascii_lowercase();
                 let val_t = v.trim();
+                while prefix_stack.last().is_some_and(|(pi, _)| *pi >= indent) {
+                    prefix_stack.pop();
+                }
                 if val_t.is_empty() {
-                    sub_prefix = Some(key_l);
+                    prefix_stack.push((indent, key_l));
                 } else {
-                    let full_key = if let Some(ref sp) = sub_prefix {
-                        if indent >= 6 {
-                            format!("{sp}.{key_l}")
-                        } else {
-                            sub_prefix = None;
-                            key_l
-                        }
-                    } else {
+                    let full_key = if prefix_stack.is_empty() {
                         key_l
+                    } else {
+                        let mut full = String::new();
+                        for (_, seg) in &prefix_stack {
+                            full.push_str(seg);
+                            full.push('.');
+                        }
+                        full.push_str(&key_l);
+                        full
                     };
                     map.insert(full_key, unquote_yaml_val(val_t));
                 }
@@ -2738,4 +2796,100 @@ pub(super) fn is_allowed_subscription_extra_header(key: &str, val: &str) -> bool
         && !FORBIDDEN_EXTRA_HEADERS
             .iter()
             .any(|forbidden| key.eq_ignore_ascii_case(forbidden))
+}
+
+#[cfg(test)]
+mod audit_regression_tests {
+    use super::*;
+
+    #[test]
+    fn singbox_json_rejects_mixed_case_insecure_tls_and_ss_plugin_opts() {
+        let vless_mixed_tls = serde_json::json!({
+            "type": "vless",
+            "server": "vpn.example.com",
+            "server_port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "TLS": { "enabled": true, "Insecure": true }
+        });
+        assert!(convert_singbox_outbound(vless_mixed_tls.as_object().unwrap(), "test").is_err());
+
+        let ss_mixed_plugin = serde_json::json!({
+            "type": "shadowsocks",
+            "server": "vpn.example.com",
+            "server_port": 443,
+            "method": "aes-256-gcm",
+            "password": "secret",
+            "Plugin": "v2ray-plugin",
+            "Plugin_Opts": "tls;skip-cert-verify=true"
+        });
+        assert!(convert_singbox_outbound(ss_mixed_plugin.as_object().unwrap(), "ss").is_err());
+    }
+
+    #[test]
+    fn clash_yaml_preserves_ws_headers_host_and_zero_indent_proxies() {
+        let yaml = "\
+proxies:
+- name: WS-CDN
+  type: vless
+  server: 1.2.3.4
+  port: 443
+  uuid: 11111111-2222-3333-4444-555555555555
+  tls: true
+  network: ws
+  ws-opts:
+    path: /ws
+    headers:
+      Host: cdn.example.com
+";
+        let (profiles, rejected) = parse_clash_yaml_proxies(yaml).expect("valid clash yaml");
+        assert!(rejected.is_empty(), "unexpected rejections: {rejected:?}");
+        assert_eq!(profiles.len(), 1);
+        let ob = profiles[0].outbound.as_ref().expect("outbound");
+        assert_eq!(ob["transport"]["path"], "/ws");
+        assert_eq!(ob["transport"]["headers"]["Host"], "cdn.example.com");
+    }
+
+    #[test]
+    fn amneziawg_uri_rejects_newline_ini_injection() {
+        let uri = "awg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@1.2.3.4:51820?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=&allowedips=10.0.0.0/8&keepalive=25%0AAllowedIPs=0.0.0.0/0";
+        assert!(super::parse_link(uri).is_err());
+    }
+
+    #[test]
+    fn singbox_json_whitespace_tag_falls_back_to_server() {
+        let vless = serde_json::json!({
+            "type": "vless",
+            "tag": "   ",
+            "server": "vpn.example.com",
+            "server_port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "tls": { "enabled": true, "server_name": "vpn.example.com" }
+        });
+        let profile = convert_singbox_outbound(vless.as_object().unwrap(), "   ")
+            .unwrap()
+            .expect("profile");
+        assert_eq!(profile.name, "vpn.example.com");
+    }
+
+    #[test]
+    fn clash_yaml_preserves_fields_after_nested_list() {
+        let yaml = "\
+proxies:
+  - name: Nested-List-Node
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    alpn:
+      - h2
+      - http/1.1
+    servername: sni.example.com
+";
+        let (profiles, rejected) = parse_clash_yaml_proxies(yaml).expect("valid clash yaml");
+        assert!(rejected.is_empty(), "unexpected rejections: {rejected:?}");
+        assert_eq!(profiles.len(), 1);
+        let ob = profiles[0].outbound.as_ref().expect("outbound");
+        assert_eq!(ob["tls"]["server_name"], "sni.example.com");
+    }
 }
