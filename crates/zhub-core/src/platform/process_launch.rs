@@ -851,10 +851,7 @@ pub(crate) fn start_zapret_scoped(
             .stdin(Stdio::null())
             .stdout(stdout_cfg)
             .stderr(stderr_cfg);
-        apply_linux_pdeathsig(&mut cmd);
-
-        let mut child = cmd
-            .spawn()
+        let mut child = spawn_with_linux_pdeathsig(cmd)
             .map_err(|e| ZhubError::Platform(format!("Failed to launch nfqws: {e}")))?;
 
         for _ in 0..5 {
@@ -1195,10 +1192,7 @@ pub(crate) fn start_zapret2_scoped(
             .stdin(Stdio::null())
             .stdout(stdout_cfg)
             .stderr(stderr_cfg);
-        apply_linux_pdeathsig(&mut cmd);
-
-        let mut child = cmd
-            .spawn()
+        let mut child = spawn_with_linux_pdeathsig(cmd)
             .map_err(|e| ZhubError::Platform(format!("Failed to launch nfqws2: {e}")))?;
 
         for _ in 0..5 {
@@ -1609,9 +1603,8 @@ pub fn start_vpn_process(
         #[cfg(not(windows))]
         {
             cmd.env_clear().env("PATH", SAFE_UNIX_PATH);
-            apply_linux_pdeathsig(&mut cmd);
 
-            let mut child = cmd.spawn().map_err(|e| {
+            let mut child = spawn_with_linux_pdeathsig(cmd).map_err(|e| {
                 ZhubError::Platform(format!("failed to start {label}: {e}"))
             })?;
             std::thread::sleep(Duration::from_millis(600));
