@@ -266,6 +266,15 @@ pub(super) fn merge_legacy_rules(state: &mut AppState) {
         state.combined_default_route.clone_from(&state.default_route);
     }
     for old in &state.rules {
+        let trimmed = old.process.trim();
+        let foreign_abs = if cfg!(target_os = "linux") {
+            crate::vpn::is_windows_abs_path(trimmed)
+        } else {
+            trimmed.starts_with('/')
+        };
+        if foreign_abs {
+            continue;
+        }
         if matches!(old.route.as_str(),"vpn" | "direct") && !state.combined_rules.iter().any(|r| {
             if cfg!(windows) { r.process.replace('/', "\\").eq_ignore_ascii_case(&old.process.replace('/', "\\")) }
             else { r.process == old.process }

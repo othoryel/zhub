@@ -1573,6 +1573,9 @@ impl AppManager {
                 "zapret" if self.scan_proxy().is_some() => {
                     self.switch_unlocked("zapret", None).await
                 }
+                "vpn" if state.active_profile.is_some() => {
+                    self.switch_unlocked("vpn", state.active_profile.as_deref()).await
+                }
                 _ => Ok(snapshot.clone()),
             };
             match switch_res {
@@ -1790,7 +1793,7 @@ impl AppManager {
             !entry.excluded
                 && matches!(
                     (state.mode.as_str(), entry.pinned_route.as_deref()),
-                    ("zapret", Some("vpn")) | ("vpn", Some("zapret" | "direct"))
+                    ("zapret", Some("vpn")) | ("vpn", Some("zapret"))
                 )
         });
         let profile = self.auto_fix_profile_id(&state, None);
@@ -1844,6 +1847,9 @@ impl AppManager {
                 self.switch_unlocked("combined", profile.as_deref()).await
             }
             "vpn" if needs_combined => Ok(snapshot.clone()),
+            "vpn" if rules_changed && state.active_profile.is_some() => {
+                self.switch_unlocked("vpn", state.active_profile.as_deref()).await
+            }
             _ => Ok(snapshot.clone()),
         };
         match switch_res {

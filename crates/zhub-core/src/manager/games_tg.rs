@@ -1099,6 +1099,7 @@ impl AppManager {
                     if !custom_trimmed.is_empty() {
                         st.game_settings.twitch_sni_ip = custom_trimmed.clone();
                     }
+                    crate::combined::sort_domain_rules(&mut st.domain_rules);
                     st.combined_pending = st.mode != "off"
                         && running
                             .as_ref()
@@ -1134,6 +1135,7 @@ impl AppManager {
                     st.game_settings.geo_services = active_bundles.clone();
                     st.game_settings.twitch_sni_active_ip = None;
                     st.game_settings.twitch_sni_last_ms = None;
+                    crate::combined::sort_domain_rules(&mut st.domain_rules);
                     st.combined_pending = st.mode != "off"
                         && ((!active_domains.is_empty()
                             && running
@@ -1206,6 +1208,7 @@ impl AppManager {
                     st.game_settings.twitch_sni_ip = custom_trimmed.clone();
                     st.game_settings.twitch_sni_active_ip = Some(probe.ip.clone());
                     st.game_settings.twitch_sni_last_ms = Some(probe.ms);
+                    crate::combined::sort_domain_rules(&mut st.domain_rules);
                     st.combined_pending = st.mode != "off"
                         && running
                             .as_ref()

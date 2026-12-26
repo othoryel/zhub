@@ -1835,6 +1835,18 @@ impl AppManager {
             return Ok(None);
         }
         let Some(name) = self.exited_component().await else { return Ok(None) };
+        // If Zapret already failed to restart and degraded combined -> vpn,
+        // keep the healthy VPN session alive instead of tearing it down.
+        if name == "Zapret" {
+            let degraded_to_vpn = {
+                let st = self.state.read().expect("state lock");
+                st.mode == "vpn" && !st.zapret_active
+            };
+            if degraded_to_vpn {
+                *self.winws_guard.lock().await = None;
+                return Ok(None);
+            }
+        }
         let restore_zapret = name == "sing-box" && {
             let st = self.state.read().expect("state lock");
             st.zapret_active && st.mode == "combined"

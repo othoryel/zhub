@@ -30,9 +30,9 @@ export function missingSingbox(state: AppState | null, mode: string, id?: string
   );
 }
 
-export function processKey(value: string, linux: boolean, combined = false): string {
+export function processKey(value: string, linux: boolean, _combined = false): string {
   const clean = value.trim();
-  if (linux) return combined || clean.startsWith('/') ? clean : clean.replace(/\.exe$/i, '');
+  if (linux) return clean.startsWith('/') ? clean : clean.replace(/\.exe$/i, '');
   return clean.replaceAll('/', '\\').toLowerCase();
 }
 

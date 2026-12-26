@@ -87,11 +87,15 @@ async fn destination(buf: &[u8]) -> io::Result<(SocketAddr, usize)> {
         4 => IpAddr::from(<[u8; 16]>::try_from(&buf[1..17]).unwrap()),
         _ => {
             let host = std::str::from_utf8(&buf[2..offset]).map_err(|_| invalid())?;
-            tokio::net::lookup_host((host, port))
-                .await?
-                .next()
-                .ok_or_else(invalid)?
-                .ip()
+            if let Some(ip) = crate::combined::resolve_host_direct_udp(host).await.into_iter().next() {
+                ip
+            } else {
+                tokio::net::lookup_host((host, port))
+                    .await?
+                    .next()
+                    .ok_or_else(invalid)?
+                    .ip()
+            }
         }
     };
     offset += 2;

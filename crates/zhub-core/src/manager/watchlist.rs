@@ -253,7 +253,7 @@ pub(super) fn normalize_domain_rules(rules: Vec<DomainRouteRule>) -> Vec<DomainR
             },
         });
     }
-    normalized.sort_by(|a, b| a.domain_suffix.cmp(&b.domain_suffix));
+    crate::combined::sort_domain_rules(&mut normalized);
     normalized
 }
 

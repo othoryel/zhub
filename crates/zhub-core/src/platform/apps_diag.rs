@@ -1009,23 +1009,32 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
                     .unwrap_or("")
                     .to_string();
 
+                let is_script = resolved_path.as_deref().is_some_and(|p| {
+                    use std::io::Read;
+                    let mut magic = [0u8; 2];
+                    fs::File::open(p)
+                        .and_then(|mut f| f.read(&mut magic))
+                        .is_ok_and(|n| n == 2 && &magic == b"#!")
+                });
                 let skip_generic = matches!(
                     bin_name.as_str(),
                     "" | "flatpak" | "snap" | "sh" | "bash" | "python" | "python3" | "electron"
                 );
-                let detected_process = !skip_generic;
+                let detected_process = !skip_generic && !is_script;
                 let process = if detected_process {
                     bin_name
                 } else {
                     String::new()
                 };
 
-                let dedup_key = if !process.is_empty() {
-                    process.to_ascii_lowercase()
-                } else {
-                    name.to_ascii_lowercase()
-                };
-                if !seen.insert(dedup_key) {
+                // Linux sing-box matches process_name case-sensitively, so deduplicate
+                // detected processes by exact name and never let undetected .desktop
+                // entries block a real running binary.
+                if detected_process {
+                    if !seen.insert(process.clone()) {
+                        continue;
+                    }
+                } else if !seen.insert(format!("\0name:{}", name.to_ascii_lowercase())) {
                     continue;
                 }
 
@@ -1041,8 +1050,23 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
         }
 
         for (proc_name, full_path) in list_running_user_processes_linux() {
-            let key = proc_name.to_ascii_lowercase();
-            if seen.insert(key) {
+            let proc_lower = proc_name.to_ascii_lowercase();
+            let mut upgraded = false;
+            for app in &mut apps {
+                if !app.detected_process && app.name.to_ascii_lowercase() == proc_lower {
+                    app.process = proc_name.clone();
+                    app.path = full_path.clone();
+                    app.detected_process = true;
+                    app.source = "running".to_string();
+                    seen.insert(proc_name.clone());
+                    upgraded = true;
+                    break;
+                }
+            }
+            if upgraded {
+                continue;
+            }
+            if seen.insert(proc_name.clone()) {
                 apps.push(InstalledApp {
                     name: proc_name.clone(),
                     process: proc_name,

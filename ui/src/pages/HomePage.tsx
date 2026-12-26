@@ -382,7 +382,8 @@ export function HomePage() {
   const switchDefaultRouteToVpn = useZhubStore((s) => s.switchDefaultRouteToVpn);
   const usesZapret =
     state.combined_default_route === 'zapret' ||
-    state.combined_rules.some((r) => r.route === 'zapret');
+    state.combined_rules.some((r) => r.route === 'zapret') ||
+    state.domain_rules.some((r) => r.route === 'zapret');
   const routeNote = state.combined_pending
     ? t(lang, 'combined.unsaved')
     : vpn && !usesVpn

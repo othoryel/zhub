@@ -29,7 +29,7 @@ test('both defaults send only exceptions to the other route', () => {
 });
 
 test('process key preserves case on Linux and treats Windows paths case-insensitively', () => {
-  assert.notEqual(processKey('app.exe', true, true), processKey('app', true, true));
+  assert.equal(processKey('app.exe', true, true), processKey('app', true, true));
   assert.equal(processKey('app.exe', true, false), processKey('app', true, false));
   assert.notEqual(processKey('Chat', true), processKey('chat', true));
   assert.equal(processKey(' C:/Games/Steam.EXE ', false), processKey('c:\\games\\steam.exe', false));

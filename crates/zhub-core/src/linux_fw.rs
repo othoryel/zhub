@@ -250,6 +250,12 @@ fn validate_spec(spec: &LinuxFirewallSpec) -> ZhubResult<ValidatedFirewallPorts>
             "desync fwmark must be non-zero to avoid packet re-queue loops",
         ));
     }
+    if spec.combined && (spec.fwmark & COMBINED_MARK) != 0 {
+        return Err(ZhubError::validation(
+            "fwmark",
+            format!("desync fwmark {:#x} collides with combined routing mark {COMBINED_MARK:#x}", spec.fwmark),
+        ));
+    }
     let tcp_out = validate_port_list(&spec.tcp_out_ports, "tcp_out_ports")?;
     let udp_out = validate_port_list(&spec.udp_out_ports, "udp_out_ports")?;
     let tcp_in = validate_port_list(&spec.tcp_in_ports, "tcp_in_ports")?;
@@ -385,7 +391,7 @@ pub fn render_nftables_script(spec: &LinuxFirewallSpec) -> ZhubResult<String> {
     );
 
     if spec.combined {
-        let _ = writeln!(script, "        meta mark != {COMBINED_MARK:#x} accept");
+        let _ = writeln!(script, "        meta mark and {COMBINED_MARK:#x} == 0 accept");
         let _ = writeln!(script, "        ct mark set ct mark or {COMBINED_MARK:#x}");
     }
 
@@ -517,7 +523,8 @@ pub fn render_iptables_commands(spec: &LinuxFirewallSpec) -> ZhubResult<Vec<Vec<
     );
 
     if spec.combined {
-        push_cmd(&mut cmds, &["-t", "mangle", "-A", IPT_CHAIN_OUT, "-m", "mark", "!", "--mark", &combined_mark, "-j", "RETURN"]);
+        let mask = format!("{combined_mark}/{combined_mark}");
+        push_cmd(&mut cmds, &["-t", "mangle", "-A", IPT_CHAIN_OUT, "-m", "mark", "!", "--mark", &mask, "-j", "RETURN"]);
         push_cmd(&mut cmds, &["-t", "mangle", "-A", IPT_CHAIN_OUT, "-j", "CONNMARK", "--or-mark", &combined_mark]);
     }
 

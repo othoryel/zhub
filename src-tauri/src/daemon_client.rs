@@ -151,8 +151,14 @@ mod platform_impl {
 
     fn timeout_for_method(method: &str) -> Duration {
         match method {
-            // Three bounded MASQUE attempts plus local VPN startup.
-            "connect_vpn" | "connect_combined" | "set_mode" => Duration::from_secs(75),
+            // Three bounded MASQUE attempts plus local VPN startup / rule reloads.
+            "connect_vpn"
+            | "connect_combined"
+            | "set_mode"
+            | "save_domain_rules"
+            | "save_combined_rules"
+            | "save_watchlist"
+            | "rollback_site_fix" => Duration::from_secs(75),
             "run_failover"
             | "install_official_zapret"
             | "install_singbox"

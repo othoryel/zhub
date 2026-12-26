@@ -46,7 +46,7 @@ pub(crate) fn validate(
         let key = if cfg!(windows) {
             normalized.replace('/', "\\").to_lowercase()
         } else {
-            process.to_owned()
+            normalized.clone()
         };
         if !keys.insert(key) {
             return Err(ZhubError::validation(
@@ -55,7 +55,11 @@ pub(crate) fn validate(
             ));
         }
         clean.push(AppRouteRule {
-            process: process.into(),
+            process: if cfg!(target_os = "linux") {
+                normalized
+            } else {
+                process.into()
+            },
             route: r.route,
         });
     }
@@ -118,8 +122,14 @@ pub(crate) fn validate_domain_rules(
             },
         });
     }
-    // Exact IPs first, then the most specific domain suffix, so a subdomain
-    // rule wins over its parent when their routes differ.
+    sort_domain_rules(&mut clean);
+    Ok(clean)
+}
+
+/// Canonical sort order for `domain_rules`: exact IPs first, then most specific
+/// domain suffix (most dots, then longest), then lexicographically. Used by both
+/// `validate_domain_rules` and state normalization so rule comparison never spuriously differs.
+pub(crate) fn sort_domain_rules(rules: &mut [DomainRouteRule]) {
     let specificity = |rule: &DomainRouteRule| {
         if rule.domain_suffix.parse::<IpAddr>().is_ok() {
             (2usize, usize::MAX, rule.domain_suffix.len())
@@ -131,12 +141,11 @@ pub(crate) fn validate_domain_rules(
             )
         }
     };
-    clean.sort_by(|a, b| {
+    rules.sort_by(|a, b| {
         specificity(b)
             .cmp(&specificity(a))
             .then_with(|| a.domain_suffix.cmp(&b.domain_suffix))
     });
-    Ok(clean)
 }
 
 /// Domain rules are OS-independent, so backup restore validates them as-is.
@@ -397,7 +406,47 @@ fn parse_dns_a_response(buf: &[u8], expected_tx: u16) -> Vec<std::net::IpAddr> {
     out
 }
 
-async fn resolve_host_direct_udp(host: &str) -> Vec<std::net::IpAddr> {
+#[cfg(target_os = "linux")]
+fn linux_physical_default_iface() -> Option<String> {
+    let content = std::fs::read_to_string("/proc/net/route").ok()?;
+    let mut best: Option<(u32, String)> = None;
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 {
+            continue;
+        }
+        let iface = cols[0];
+        if iface == "zh-tun" || iface == "lo" || iface.is_empty() {
+            continue;
+        }
+        if cols[1] != "00000000" {
+            continue;
+        }
+        let metric: u32 = cols[6].parse().unwrap_or(u32::MAX);
+        if best.as_ref().is_none_or(|(m, _)| metric < *m) {
+            best = Some((metric, iface.to_string()));
+        }
+    }
+    best.map(|(_, iface)| iface)
+}
+
+#[cfg(target_os = "linux")]
+fn bind_socket_to_linux_iface(sock: &tokio::net::UdpSocket, iface: &str) {
+    use std::os::unix::io::AsRawFd;
+    if let Ok(c_iface) = std::ffi::CString::new(iface) {
+        unsafe {
+            let _ = libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                c_iface.as_ptr().cast(),
+                (c_iface.as_bytes_with_nul().len()) as libc::socklen_t,
+            );
+        }
+    }
+}
+
+pub(crate) async fn resolve_host_direct_udp(host: &str) -> Vec<std::net::IpAddr> {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::time::Duration;
     let tx_id: u16 = rand::random();
@@ -409,6 +458,8 @@ async fn resolve_host_direct_udp(host: &str) -> Vec<std::net::IpAddr> {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 53),
     ];
+    #[cfg(target_os = "linux")]
+    let phys_iface = linux_physical_default_iface();
     for server in servers {
         let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await else {
             continue;
@@ -417,6 +468,10 @@ async fn resolve_host_direct_udp(host: &str) -> Vec<std::net::IpAddr> {
         {
             crate::direct_relay::disable_udp_connreset(&sock);
             let _ = crate::direct_relay::pin(&sock, server.ip());
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ref iface) = phys_iface {
+            bind_socket_to_linux_iface(&sock, iface);
         }
         if sock.send_to(&query, server).await.is_err() {
             continue;
@@ -887,6 +942,17 @@ pub(crate) async fn prepare(
             tun.remove("auto_redirect");
         }
         cfg["outbounds"][0]["routing_mark"] = json!(crate::linux_fw::COMBINED_MARK);
+        // Keep LAN/private traffic on the unmarked `bypass` outbound instead of
+        // sending it through Zapret's marked NFQUEUE outbound.
+        if let Some(rules_arr) = cfg["route"]["rules"].as_array_mut() {
+            for r in rules_arr {
+                if r.get("ip_is_private").and_then(Value::as_bool) == Some(true)
+                    && r.get("outbound").and_then(Value::as_str) == Some("direct")
+                {
+                    r["outbound"] = json!("bypass");
+                }
+            }
+        }
         CaptureScope {}
     };
     // Add domain DNS rules after platform-specific outbound setup so
@@ -1507,7 +1573,7 @@ mod tests {
         };
         let nft = render_nftables_script(&spec).unwrap();
         assert!(
-            nft.find("meta mark != 0x20000000 accept").unwrap() < nft.find("queue num").unwrap()
+            nft.find("meta mark and 0x20000000 == 0 accept").unwrap() < nft.find("queue num").unwrap()
         );
         assert!(nft.contains("ct mark set ct mark or 0x20000000"));
         assert!(nft.contains("ct mark and 0x20000000 == 0 accept"));
@@ -1518,10 +1584,19 @@ mod tests {
             .collect();
         assert!(ipt
             .iter()
+            .any(|c| c.contains("mark ! --mark 0x20000000/0x20000000 -j RETURN")));
+        assert!(ipt
+            .iter()
             .any(|c| c.contains("CONNMARK --or-mark 0x20000000")));
         assert!(ipt
             .iter()
             .any(|c| c.contains("connmark ! --mark 0x20000000/0x20000000 -j RETURN")));
+        assert!(render_nftables_script(&LinuxFirewallSpec {
+            combined: true,
+            fwmark: COMBINED_MARK,
+            ..Default::default()
+        })
+        .is_err());
         assert!(!render_nftables_script(&LinuxFirewallSpec::default())
             .unwrap()
             .contains("0x20000000"));
@@ -1637,5 +1712,21 @@ mod tests {
             .unwrap();
         assert!(excluded.iter().any(|v| v.as_str() == Some("203.0.113.77/32")));
         assert_eq!(cfg["outbounds"][1]["domain_resolver"], "combined-peers");
+    }
+
+    #[test]
+    fn domain_rules_sort_order_matches_state_normalization() {
+        let input = vec![
+            domain_rule("example.org", "vpn"),
+            domain_rule("sub.example.org", "direct"),
+            domain_rule("198.51.100.1", "zapret"),
+        ];
+        let validated = validate_domain_rules(input.clone()).unwrap();
+        let mut sorted = input;
+        sort_domain_rules(&mut sorted);
+        assert_eq!(validated, sorted);
+        assert_eq!(validated[0].domain_suffix, "198.51.100.1");
+        assert_eq!(validated[1].domain_suffix, "sub.example.org");
+        assert_eq!(validated[2].domain_suffix, "example.org");
     }
 }
