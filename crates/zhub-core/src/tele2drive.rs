@@ -862,6 +862,15 @@ fn launch(path: &Path) -> Result<(), &'static str> {
         .open(path.with_extension("lock"))
         .map_err(|_| "storage")?;
     lock.try_lock().map_err(|_| "running")?;
+    // A concurrent fork can retain a copy of the descriptor until exec.
+    // Release the flock explicitly on every return, including failed launches.
+    struct LaunchLock(std::fs::File);
+    impl Drop for LaunchLock {
+        fn drop(&mut self) {
+            let _ = self.0.unlock();
+        }
+    }
+    let lock = LaunchLock(lock);
     #[cfg(target_os = "linux")]
     if running(path) {
         return Err("running");

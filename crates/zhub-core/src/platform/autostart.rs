@@ -817,7 +817,18 @@ pub(super) fn reconcile_autostart_with_env(
                         comment_prefix(kind),
                         &session_body(env, kind, minimized),
                     );
-                    write_session_config(&path, &existing, &updated)?;
+                    if target_content.is_some() {
+                        write_session_config(&path, &existing, &updated)?;
+                    } else {
+                        // Ryoku loads an optional user.lua. Never replace a file or
+                        // dangling symlink created after validation.
+                        use std::io::Write;
+                        let parent = path.parent().ok_or_else(|| ZhubError::Config("Missing Ryoku directory".into()))?;
+                        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+                        tmp.write_all(updated.as_bytes())?;
+                        tmp.as_file().sync_all()?;
+                        tmp.persist_noclobber(&path).map_err(|e| e.error)?;
+                    }
                 }
             }
         }
