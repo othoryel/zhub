@@ -577,10 +577,10 @@ fn format_presence(cfg: &DiscordRpcConfig, st: &AppState) -> (String, String) {
             .map(|p| p.name.trim())
             .filter(|n| !n.is_empty())
     });
-    let active_strategy_name = {
-        let s = st.active_strategy.trim();
-        if s.is_empty() { None } else { Some(s) }
-    };
+    let active_strategy_name = st.strategies.iter()
+        .find(|item| item.id == st.active_strategy)
+        .map(|item| item.name.as_str());
+    let engine = if st.zapret_engine == "zapret1" { "Zapret 1" } else { "Zapret 2" };
 
     let build_state = |include_strategy: bool, include_vpn: bool| -> String {
         let mut parts: Vec<&str> = Vec::new();
@@ -606,7 +606,7 @@ fn format_presence(cfg: &DiscordRpcConfig, st: &AppState) -> (String, String) {
 
     match st.mode.as_str() {
         "combined" => (
-            truncate_rpc("Zapret 2 + VPN".to_string()),
+            format!("{engine} + VPN"),
             truncate_rpc(build_state(true, true)),
         ),
         "vpn" => {
@@ -618,13 +618,13 @@ fn format_presence(cfg: &DiscordRpcConfig, st: &AppState) -> (String, String) {
             (truncate_rpc(details), truncate_rpc(build_state(false, true)))
         }
         "zapret" => (
-            truncate_rpc("Zapret 2".to_string()),
+            engine.to_string(),
             truncate_rpc(build_state(true, false)),
         ),
         _ => {
             if st.zapret_active {
                 (
-                    truncate_rpc("Zapret 2".to_string()),
+                    engine.to_string(),
                     truncate_rpc(build_state(true, false)),
                 )
             } else {

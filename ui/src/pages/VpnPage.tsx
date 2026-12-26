@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import { IpFlag } from '../components/IpFlag';
 import { readVpnImportFile, VpnImportFileError } from '../utils/vpnImportFile';
 import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
@@ -697,48 +698,53 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
             </div>
           );
         })()}
-      <SubProxyModal
-        open={subProxyOpen}
-        lang={lang}
-        onClose={() => setSubProxyOpen(false)}
-        onImportUrl={async (url, name) => {
-          const res = await api.importVpnSmart(url, name || null);
-          applyState(res.state);
-          showToast(
-            lang === 'ru'
-              ? `Подписка добавлена через прокси · ${res.added} серв.`
-              : `Subscription imported via proxy · ${res.added} servers`,
-          );
-        }}
-      />
-      <WarpGeneratorModal
-        open={warpGenOpen}
-        lang={lang}
-        onClose={() => setWarpGenOpen(false)}
-        singboxFound={state.capabilities.singbox_found}
-        warpMissingText={warpCopy.missing}
-        onGenerate={async (opts) => {
-          setGeneratingWarp(true);
-          try {
-            const fmt = opts.variant === 'wireguard' ? 'wireguard' : 'amneziawg';
-            const ok = await generateWarpProfile(fmt, opts);
-            if (ok) setWarpGenOpen(false);
-            return ok;
-          } finally {
-            setGeneratingWarp(false);
-          }
-        }}
-        onGenerateMasque={async () => {
-          setGeneratingWarp(true);
-          try {
-            const ok = await generateWarpProfile('masque-accepted');
-            if (ok) setWarpGenOpen(false);
-            return ok;
-          } finally {
-            setGeneratingWarp(false);
-          }
-        }}
-      />
+      {typeof document !== 'undefined' && createPortal(
+        <>
+          <SubProxyModal
+            open={subProxyOpen}
+            lang={lang}
+            onClose={() => setSubProxyOpen(false)}
+            onImportUrl={async (url, name) => {
+              const res = await api.importVpnSmart(url, name || null);
+              applyState(res.state);
+              showToast(
+                lang === 'ru'
+                  ? `Подписка добавлена через прокси · ${res.added} серв.`
+                  : `Subscription imported via proxy · ${res.added} servers`,
+              );
+            }}
+          />
+          <WarpGeneratorModal
+            open={warpGenOpen}
+            lang={lang}
+            onClose={() => setWarpGenOpen(false)}
+            singboxFound={state.capabilities.singbox_found}
+            warpMissingText={warpCopy.missing}
+            onGenerate={async (opts) => {
+              setGeneratingWarp(true);
+              try {
+                const fmt = opts.variant === 'wireguard' ? 'wireguard' : 'amneziawg';
+                const ok = await generateWarpProfile(fmt, opts);
+                if (ok) setWarpGenOpen(false);
+                return ok;
+              } finally {
+                setGeneratingWarp(false);
+              }
+            }}
+            onGenerateMasque={async () => {
+              setGeneratingWarp(true);
+              try {
+                const ok = await generateWarpProfile('masque-accepted');
+                if (ok) setWarpGenOpen(false);
+                return ok;
+              } finally {
+                setGeneratingWarp(false);
+              }
+            }}
+          />
+        </>,
+        document.body,
+      )}
       {Array.from(new Set(state.profiles.map(p => missingComponent(p.kind, state.capabilities, p.native_only))))
         .filter(Boolean).map(name => (
           <div key={name} role="status" className="surface-card flex items-center justify-between gap-3 bg-[var(--status-warn-soft)] px-4 py-3 text-[var(--status-warn)]">

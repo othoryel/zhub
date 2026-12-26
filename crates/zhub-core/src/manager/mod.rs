@@ -936,7 +936,7 @@ impl AppManager {
                     }
                 }
 
-                let _ = mgr.mutate_and_persist(|st| {
+                if mgr.mutate_and_persist(|st| {
                     if !st.auto_check {
                         st.next_check_at = None;
                         return;
@@ -947,7 +947,11 @@ impl AppManager {
                         Some(existing) if existing > now && existing < normal => existing,
                         _ => normal,
                     });
-                });
+                }).is_err() {
+                    mgr.emit_ephemeral(|st| {
+                        st.next_check_at = compute_next_check(st.auto_check, st.check_interval_minutes, None);
+                    });
+                }
             }
         });
     }
@@ -1642,7 +1646,17 @@ impl AppManager {
                 let hub_check = serde_json::from_slice::<serde_json::Value>(&start.bytes)
                     .ok()
                     .and_then(|v| vpn::extract_hub_check_proxy(&v));
-                self.verify_singbox_tunnel(&start.name, &start.kind, hub_check).await?;
+                if let Err(err) = self.verify_singbox_tunnel(&start.name, &start.kind, hub_check).await {
+                    // A rollback starts sing-box again and truncates its log. Keep only the
+                    // latest failed probe's bounded tail, private to the Linux daemon.
+                    #[cfg(target_os = "linux")]
+                    if let Ok(tail) = platform::read_bounded_log_tail(&self.paths.data_dir.join("sing-box.log")) {
+                        let _ = platform::atomic_write_bytes(
+                            &self.paths.data_dir.join("sing-box-failed.log"), &tail, true,
+                        );
+                    }
+                    return Err(err);
+                }
             }
         }
         // A component may exit after its own startup check while we wait
@@ -1729,7 +1743,8 @@ impl AppManager {
                 Ok(Err(err)) => err,
                 Err(_) => break if ru { "тайм-аут" } else { "timeout" }.to_owned(),
             };
-            if (!wireguard && attempts >= 2) || Instant::now() + delay >= deadline {
+            // A fast 502 during QUIC setup must not exhaust the probe window in 300 ms.
+            if (!wireguard && kind != "hysteria2" && attempts >= 2) || Instant::now() + delay >= deadline {
                 break error;
             }
             sleep(delay).await;
@@ -2224,7 +2239,7 @@ impl AppManager {
         #[cfg(test)]
         let _ = target_minimized;
 
-        let snapshot = self.mutate_and_persist(|st| {
+        let update = |st: &mut AppState| {
             if let Some(auto_check) = patch.auto_check {
                 st.auto_check = auto_check;
                 schedule_touched = true;
@@ -2362,20 +2377,12 @@ impl AppManager {
                     None
                 };
             }
-        })?;
-
-        if let Some(domains) = custom_domains_updated {
-            let game_settings = self.state.read().expect("state lock").game_settings.clone();
-            let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
-            if let Err(err) = game_fixes::apply_game_settings_to_disk(
-                &self.paths,
-                &game_settings,
-                &domains,
-                &exclude_domains,
-            ) {
-                tracing::warn!("failed to sync custom domains to disk: {err}");
-            }
-        }
+        };
+        let snapshot = if custom_domains_updated.is_some() {
+            self.commit_watchlist(&[], update)?
+        } else {
+            self.mutate_and_persist(update)?
+        };
 
         if schedule_touched {
             self.schedule_notify.notify_one();

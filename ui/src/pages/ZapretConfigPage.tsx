@@ -690,7 +690,8 @@ export function ZapretConfigPage({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={loading || saving || !config || isZapret2ReadOnly}
+                disabled={loading || saving || !config || isZapret2ReadOnly || state?.zapret_engine === 'zapret2'}
+                title={state?.zapret_engine === 'zapret2' ? (lang === 'ru' ? 'Для сохранения переключитесь на Zapret 1' : 'Switch to Zapret 1 to save') : undefined}
                 onClick={() => handleSave(true)}
                 className="btn-primary whitespace-nowrap"
               >
@@ -704,7 +705,8 @@ export function ZapretConfigPage({
 
               <button
                 type="button"
-                disabled={loading || saving || !config || isZapret2ReadOnly}
+                disabled={loading || saving || !config || isZapret2ReadOnly || state?.zapret_engine === 'zapret2'}
+                title={state?.zapret_engine === 'zapret2' ? (lang === 'ru' ? 'Для сохранения переключитесь на Zapret 1' : 'Switch to Zapret 1 to save') : undefined}
                 onClick={() => handleSave(false)}
                 className="btn-secondary whitespace-nowrap"
               >

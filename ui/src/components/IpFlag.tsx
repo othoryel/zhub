@@ -22,24 +22,27 @@ export function CountryFlag({ code }: { code: string }) {
   );
 }
 
-const resolvedHosts = new Map<string, Promise<string | null>>();
+const resolvedHosts = new Map<string, { expires: number; result: Promise<string | null> }>();
 const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\.[a-z]{2,}$/i;
 
 function resolveDomain(host: string): Promise<string | null> {
   const key = host.trim().toLowerCase().replace(/\.$/, '');
   const existing = resolvedHosts.get(key);
-  if (existing) return existing;
-  const p = api
+  if (existing && existing.expires > Date.now()) return existing.result;
+  resolvedHosts.delete(key);
+  const forget = () => { if (resolvedHosts.get(key)?.result === p) resolvedHosts.delete(key); };
+  const p: Promise<string | null> = api
     .resolveHostIp(key)
     .then((ip) => {
-      if (!ip) resolvedHosts.delete(key);
+      if (!ip) forget();
       return ip;
     })
     .catch(() => {
-      resolvedHosts.delete(key);
+      forget();
       return null;
     });
-  resolvedHosts.set(key, p);
+  if (resolvedHosts.size >= 256) resolvedHosts.delete(resolvedHosts.keys().next().value!);
+  resolvedHosts.set(key, { result: p, expires: Date.now() + 300_000 });
   return p;
 }
 

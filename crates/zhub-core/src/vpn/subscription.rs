@@ -574,7 +574,12 @@ pub(super) fn convert_xray_outbound(ob: &Map<String, Value>, fallback_name: &str
                 }
                 _ => {}
             }
-            apply_transport(&mut out, &q)?;
+            if matches!(net.as_str(), "xhttp" | "splithttp") {
+                let settings = stream.get("xhttpSettings").or_else(|| stream.get("splithttpSettings"));
+                out.insert("transport".into(), xhttp_transport(settings.unwrap_or(&json!({})))?);
+            } else {
+                apply_transport(&mut out, &q)?;
+            }
         }
     }
 
@@ -1277,6 +1282,29 @@ pub(super) fn parse_json_subscription(
     Ok((profiles, rejected))
 }
 
+fn yaml_fields(s: &str, split: bool) -> Vec<&str> {
+    let mut fields = Vec::new();
+    let (mut quote, mut depth, mut start, mut escaped) = (None, 0usize, 0, false);
+    for (i,c) in s.char_indices() {
+        if escaped { escaped = false; continue; }
+        if let Some(q) = quote {
+            if q == '"' && c == '\\' { escaped = true; }
+            else if c == q { quote = None; }
+            continue;
+        }
+        match c {
+            '"' | '\'' if s[..i].trim_end().ends_with([':', '[', ',', '{']) || i == 0 => quote = Some(c),
+            '#' if i == 0 || s[..i].ends_with(char::is_whitespace) => { fields.push(s[start..i].trim_end()); return fields; }
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if split && depth == 0 => { fields.push(&s[start..i]); start = i+1; }
+            _ => {}
+        }
+    }
+    fields.push(&s[start..]);
+    fields
+}
+
 pub(super) fn unquote_yaml_val(raw: &str) -> String {
     let t = raw.trim();
     if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
@@ -1303,6 +1331,7 @@ pub(super) fn parse_clash_yaml_proxies(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        let trimmed = yaml_fields(trimmed, false)[0];
         let indent = raw_line.len() - raw_line.trim_start().len();
         if indent == 0 && !(in_proxies && trimmed.starts_with("- ")) {
             if let Some(cur) = current.take() {
@@ -1354,7 +1383,7 @@ pub(super) fn parse_clash_yaml_proxies(
             let rest_t = rest.trim();
             if rest_t.starts_with('{') && rest_t.ends_with('}') {
                 let inner = &rest_t[1..rest_t.len() - 1];
-                for part in inner.split(',') {
+                for part in yaml_fields(inner, true) {
                     if let Some((k, v)) = part.split_once(':') {
                         map.insert(k.trim().to_ascii_lowercase(), unquote_yaml_val(v));
                     }
@@ -1458,6 +1487,15 @@ pub(super) fn parse_clash_yaml_proxies(
                 out.insert("server".to_string(), json!(server));
                 out.insert("server_port".to_string(), json!(port));
                 out.insert("password".to_string(), json!(pw));
+                let obfs = m.get("obfs").map(String::as_str).unwrap_or("");
+                let key = m.get("obfs-password").map(String::as_str).unwrap_or("");
+                if !obfs.is_empty() || !key.is_empty() {
+                    if !obfs.eq_ignore_ascii_case("salamander") || key.is_empty() {
+                        rejected.push(format!("{name}: expected obfs=salamander and obfs-password"));
+                        continue;
+                    }
+                    out.insert("obfs".into(), json!({"type": "salamander", "password": key}));
+                }
                 kind = "hysteria2";
             }
             "hysteria" => {
@@ -1820,6 +1858,10 @@ pub(super) fn parse_clash_yaml_proxies(
             let mut q = HashMap::new();
             if let Some(net) = m.get("network") {
                 q.insert("type".to_string(), net.to_ascii_lowercase());
+            }
+            if matches!(q.get("type").map(String::as_str), Some("xhttp" | "splithttp")) {
+                rejected.push(format!("{name}: XHTTP requires Xray JSON or a share link"));
+                continue;
             }
             if let Some(p) = m.get("ws-opts.path") {
                 q.insert("path".to_string(), p.clone());
@@ -2823,6 +2865,21 @@ mod audit_regression_tests {
             "Plugin_Opts": "tls;skip-cert-verify=true"
         });
         assert!(convert_singbox_outbound(ss_mixed_plugin.as_object().unwrap(), "ss").is_err());
+    }
+
+    #[test]
+    fn clash_yaml_hysteria2_preserves_salamander() {
+        let yaml = "proxies:\n  - name: test\n    type: hysteria2\n    server: hy.example.org\n    port: 443\n    password: auth\n    obfs: salamander\n    obfs-password: secret\n";
+        let (profiles, rejected) = parse_clash_yaml_proxies(yaml).unwrap();
+        assert!(rejected.is_empty());
+        let outbound = profiles[0].outbound.as_ref().unwrap();
+        assert_eq!(outbound["obfs"]["type"], "salamander");
+        assert_eq!(outbound["obfs"]["password"], "secret");
+        assert_eq!(outbound["password"], "auth");
+        let incomplete = yaml.replace("    obfs-password: secret\n", "");
+        let (profiles, rejected) = parse_clash_yaml_proxies(&incomplete).unwrap();
+        assert!(profiles.is_empty());
+        assert_eq!(rejected.len(), 1);
     }
 
     #[test]

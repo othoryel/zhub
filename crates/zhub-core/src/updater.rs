@@ -1047,6 +1047,7 @@ fn verify_and_extract_archive(
 
     let mut verified_binaries: HashSet<String> = HashSet::new();
     let mut extracted_files: Vec<String> = Vec::new();
+    let mut assets = Vec::new();
 
     for i in 0..archive.len() {
         let entry = archive
@@ -1163,7 +1164,9 @@ fn verify_and_extract_archive(
                         "Lua script {file_name} decompressed size exceeds 2 MiB limit"
                     )));
                 }
-                atomic_write_bytes(&target_lua_dir.join(file_name), &bytes, false)?;
+                let temp = staging_dir.join(format!(".asset-{}", assets.len()));
+            atomic_write_bytes(&temp, &bytes, false)?;
+            assets.push((temp, target_lua_dir.join(file_name)));
                 continue;
             }
         }
@@ -1199,7 +1202,9 @@ fn verify_and_extract_archive(
                     "Fake payload {file_name} decompressed size exceeds 2 MiB limit"
                 )));
             }
-            atomic_write_bytes(&fake_dir.join(file_name), &bytes, false)?;
+            let temp = staging_dir.join(format!(".asset-{}", assets.len()));
+            atomic_write_bytes(&temp, &bytes, false)?;
+            assets.push((temp, fake_dir.join(file_name)));
         }
     }
 
@@ -1217,6 +1222,9 @@ fn verify_and_extract_archive(
         )));
     }
 
+    for (temp, target) in assets {
+        atomic_write_bytes(&target, &fs::read(temp)?, false)?;
+    }
     Ok(extracted_files)
 }
 
@@ -1242,6 +1250,7 @@ fn extract_zapret_tar_gz(
 
     let mut verified_binaries: HashSet<String> = HashSet::new();
     let mut extracted_files: Vec<String> = Vec::new();
+    let mut assets = Vec::new();
 
     let entries = archive
         .entries()
@@ -1373,7 +1382,9 @@ fn extract_zapret_tar_gz(
                         "Lua script {file_name} decompressed size exceeds 2 MiB limit"
                     )));
                 }
-                atomic_write_bytes(&target_lua_dir.join(file_name), &bytes, false)?;
+                let temp = staging_dir.join(format!(".asset-{}", assets.len()));
+            atomic_write_bytes(&temp, &bytes, false)?;
+            assets.push((temp, target_lua_dir.join(file_name)));
                 continue;
             }
         }
@@ -1404,7 +1415,9 @@ fn extract_zapret_tar_gz(
                     "Fake payload {file_name} decompressed size exceeds 2 MiB limit"
                 )));
             }
-            atomic_write_bytes(&fake_dir.join(file_name), &bytes, false)?;
+            let temp = staging_dir.join(format!(".asset-{}", assets.len()));
+            atomic_write_bytes(&temp, &bytes, false)?;
+            assets.push((temp, fake_dir.join(file_name)));
         }
     }
 
@@ -1422,6 +1435,9 @@ fn extract_zapret_tar_gz(
         )));
     }
 
+    for (temp, target) in assets {
+        atomic_write_bytes(&target, &fs::read(temp)?, false)?;
+    }
     Ok(extracted_files)
 }
 

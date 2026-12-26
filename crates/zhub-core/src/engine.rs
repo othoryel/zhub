@@ -1031,6 +1031,11 @@ where
         return Err(ZhubError::Cancelled);
     }
 
+    if best_rating.as_ref().is_some_and(|r| r.ok == 0 && r.score == 0) {
+        best_strategy = None;
+        best_strategy_name = None;
+        best_rating = None;
+    }
     on_progress(make_progress(
         false,
         tested_count as u32,

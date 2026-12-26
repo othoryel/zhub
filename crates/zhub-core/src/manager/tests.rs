@@ -2144,6 +2144,14 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
     }
 
     #[tokio::test]
+    async fn hysteria2_retries_early_bad_gateway_until_real_204() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        let proxy = startup_proxy(2, false).await;
+        mgr.verify_singbox_tunnel("test", "hysteria2", Some(proxy)).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn tunnel_startup_does_not_accept_a_redirect_to_204() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = AppManager::new(test_paths(dir.path()));
@@ -4822,3 +4830,567 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         assert_eq!(mirror_calls.load(Ordering::SeqCst), 1);
         assert!(err.to_string().contains("primary-friendly-hint"), "{err}");
     }
+
+#[cfg(windows)]
+mod review_regressions {
+    use super::*;
+    #[tokio::test]
+    async fn regression_collision() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        std::fs::create_dir_all(&p.custom_strategies_dir).unwrap();
+        std::fs::write(
+            p.custom_strategies_dir.join("sample.z2"),
+            "--wf-tcp-out=443\n",
+        )
+        .unwrap();
+        m.save_custom_strategy("sample".into(), ZapretConfig::default())
+            .unwrap_err();
+        let r = catalog::read_strategy_text("custom-sample", Some(&p.custom_strategies_dir)).unwrap();
+
+        assert_eq!(r, "--wf-tcp-out=443\n");
+    }
+    #[tokio::test]
+    async fn regression_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+
+        let sub_url = "https://example.com/sub/alpha";
+        let sub_id = subscription_id_for_url(sub_url);
+        let make_secret = |id: &str, name: &str| VpnProfileSecret {
+            id: id.to_string(),
+            name: name.to_string(),
+            kind: "vless".to_string(),
+            outbound: Some(serde_json::json!({
+                "type": "vless",
+                "server": "203.0.113.10",
+                "server_port": 443,
+                "uuid": "11111111-1111-1111-1111-111111111111"
+            })),
+            endpoint: None,
+            awg_config: None,
+            source_url: Some(sub_url.to_string()),
+            source_group: Some("Alpha".to_string()),
+            awg_junk: None,
+            dns_server: None,
+            warp_routing: None,
+        };
+        let meta = SubscriptionMeta {
+            subscription_id: sub_id.clone(),
+            ..Default::default()
+        };
+
+        // Initial import
+        mgr.merge_vpn_profiles_with_meta(
+            vec![make_secret("node-1", "Node 1")],
+            vec![],
+            vec![meta.clone()],
+        )
+        .expect("initial import");
+
+        let gen_now = mgr.subscription_generation(&sub_id);
+        for name in ["Fresh", "Stale"] {
+            let result = mgr.merge_vpn_profiles_with_meta_inner(
+                vec![make_secret("node-1", name)],
+                vec![],
+                vec![meta.clone()],
+                Some((sub_id.clone(), gen_now)),
+            );
+            assert_eq!(result.is_ok(), name == "Fresh");
+            assert_eq!(mgr.get_state().profiles[0].name, "Fresh");
+        }
+    }
+    #[tokio::test]
+    async fn regression_state() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        m.clear_history().unwrap();
+        std::fs::remove_file(&p.state_file).unwrap();
+        std::fs::create_dir(&p.state_file).unwrap();
+        let r = m
+            .save_domain_rules(vec![DomainRouteRule {
+                domain_suffix: "example.org".into(),
+                route: "direct".into(),
+                source: "manual".into(),
+            }])
+            .await;
+        assert!(r.is_err());
+        std::fs::remove_dir(&p.state_file).unwrap();
+        m.clear_history().unwrap();
+        let j: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&p.state_file).unwrap()).unwrap();
+        assert_eq!(j["domain_rules"], serde_json::json!([]));
+    }
+    #[tokio::test]
+    async fn regression_fake() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        std::fs::create_dir_all(&p.fake_dir).unwrap();
+        let target = p.fake_dir.join("ACTIVE_GAME_UDP.bin");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::write(p.fake_dir.join("custom.bin"), vec![1u8; 65537]).unwrap();
+        m.update_game_settings(
+            serde_json::from_value(serde_json::json!({"active_game_udp_fake":"custom.bin"})).unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(std::fs::read(target).unwrap(), b"old");
+    }
+    #[tokio::test]
+    async fn regression_save() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        m.state.write().unwrap().zapret_engine = "zapret2".into();
+        let old = std::fs::read(m.current_config_path()).ok();
+        let old2 = std::fs::read(m.current_zapret2_preset_path()).ok();
+        let id = m
+            .get_state()
+            .strategies
+            .into_iter()
+            .find(|x| x.engine == "zapret1")
+            .unwrap()
+            .id;
+        let cfg = m.get_zapret_config(Some(id.clone())).unwrap();
+        m.save_zapret_config(SaveZapretConfigRequest {
+            config: cfg.config,
+            custom_domains: vec![],
+            exclude_domains: vec![],
+            apply_now: false,
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(std::fs::read(m.current_config_path()).ok(), old);
+        assert_eq!(std::fs::read(m.current_zapret2_preset_path()).ok(), old2);
+    }
+
+    #[tokio::test]
+    async fn regression_tg() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        let spare = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let old = spare();
+        m.update_tg_proxy_settings(TgProxySettingsPatch {
+            enabled: Some(true),
+            port: Some(old),
+            tele2drive_bridge: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let new = spare();
+        std::fs::remove_file(&p.state_file).unwrap();
+        std::fs::create_dir(&p.state_file).unwrap();
+        let _err = m
+            .update_tg_proxy_settings(TgProxySettingsPatch {
+                port: Some(new),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        let s = m.get_state();
+        let bound = tokio::net::TcpStream::connect(("127.0.0.1", old))
+            .await
+            .is_ok();
+        m.stop_tg_proxy().await;
+
+        assert!(bound && s.tg_proxy.port == old);
+    }
+    #[tokio::test]
+    async fn regression_restored_geo() {
+        let a = tempfile::tempdir().unwrap();
+        let m = AppManager::new(test_paths(a.path()));
+        let payload = m
+            .export_encrypted_backup("local-test-only-143".into())
+            .unwrap();
+        m.set_twitch_1080p_mode("vpn".into(), None, Some(vec!["twitch_1080p".into()]))
+            .await
+            .unwrap();
+        let prev = m.get_state();
+        assert_eq!(prev.domain_rules.len(), 2);
+        let n = m
+            .import_encrypted_backup(payload, "local-test-only-143".into())
+            .unwrap();
+
+        assert!(n.domain_rules == prev.domain_rules && n.game_settings.twitch_1080p_mode == "vpn");
+    }
+    #[tokio::test]
+    async fn regression_telegram_toggle() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        m.update_tg_proxy_settings(TgProxySettingsPatch {
+            enabled: Some(false),
+            port: Some(port),
+            tele2drive_bridge: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        std::fs::remove_file(&p.state_file).unwrap();
+        std::fs::create_dir(&p.state_file).unwrap();
+        let _err = m.toggle_tg_proxy(true).await.unwrap_err();
+        let bound = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok();
+        m.stop_tg_proxy().await;
+        assert!(!bound);
+    }
+
+    #[tokio::test]
+    async fn regression_game() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        m.update_settings(SettingsPatch {
+            zapret_engine: Some("zapret1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let s = m
+            .apply_game_fix("roblox_bypass".into(), true, false)
+            .await
+            .unwrap();
+        assert!(s.custom_domains.is_empty());
+        let payload = m.get_zapret_config(None).unwrap();
+
+        m.save_zapret_config(SaveZapretConfigRequest {
+            config: payload.config,
+            custom_domains: payload.custom_domains,
+            exclude_domains: payload.exclude_domains,
+            apply_now: false,
+        })
+        .await
+        .unwrap();
+        let s = m
+            .apply_game_fix("roblox_bypass".into(), false, false)
+            .await
+            .unwrap();
+        let f = platform::read_hostlist_file(&p.lists_dir.join("zapret-hosts-user.txt"));
+
+        assert!(f.is_empty() && s.custom_domains.is_empty());
+    }
+
+    #[tokio::test]
+    async fn regression_failed_host() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        let host = p.lists_dir.join("zapret-hosts-user.txt");
+        let old = std::fs::read(&host).unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let block = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&host)
+            .unwrap();
+        m.update_settings(SettingsPatch {
+            custom_domains: Some(vec!["example.org".into()]),
+            ..Default::default()
+        })
+        .unwrap_err();
+        drop(block);
+        assert!(m.get_state().custom_domains.is_empty());
+        assert_eq!(old, std::fs::read(host).unwrap());
+    }
+
+    #[tokio::test]
+    async fn regression_catalog() {
+        let a = tempfile::tempdir().unwrap();
+        let m = AppManager::new(test_paths(a.path()));
+        for id in ["youtube", "discord", "steam", "telegram"] {
+            let s = m.get_state();
+            let Some(c) = s.catalog.iter().find(|c| c.id == id) else {
+                continue;
+            };
+            let w = WatchEntry {
+                id: format!("catalog:{id}"),
+                label: c.name.clone(),
+                url: c.checks[0].clone(),
+                catalog_id: Some(id.into()),
+                excluded: false,
+                pinned_route: Some("vpn".into()),
+            };
+            let s = m.save_watchlist(vec![w]).await.unwrap();
+
+            if id == "youtube" {
+                assert_eq!(s.domain_rules[0].domain_suffix, "youtube.com");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn regression_deleted() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        let key = "user-example.org";
+        let patch = || SettingsPatch {
+            custom_domains: Some(vec!["example.org".into()]),
+            ..Default::default()
+        };
+        let s = m.update_settings(patch()).unwrap();
+        assert!(s.catalog.iter().any(|c| c.id == key));
+        m.mutate_and_persist(|s| {
+            s.results.insert(
+                key.into(),
+                vec![ProbeResult {
+                    service_id: key.into(),
+                    url: "https://example.org/".into(),
+                    ok: true,
+                    ..Default::default()
+                }],
+            );
+        })
+        .unwrap();
+        let s = m
+            .save_watchlist_and_remove(vec![], vec!["example.org".into()])
+            .await
+            .unwrap();
+        assert!(!s.catalog.iter().any(|c| c.id == key));
+        drop(m);
+        let m = AppManager::new(p);
+        let s = m.get_state();
+        assert!(!s.catalog.iter().any(|c| c.id == key));
+        assert!(!s.results.contains_key(key));
+        let s = m.update_settings(patch()).unwrap();
+        assert!(!s.results.contains_key(key));
+    }
+
+    #[tokio::test]
+    async fn regression_custom_pin() {
+        let a = tempfile::tempdir().unwrap();
+        let m = AppManager::new(test_paths(a.path()));
+        m.update_settings(SettingsPatch {
+            custom_domains: Some(vec!["example.org".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+        let w = vec![WatchEntry {
+            id: "catalog:user-example.org".into(),
+            label: "Example".into(),
+            url: "https://example.org/".into(),
+            catalog_id: Some("user-example.org".into()),
+            excluded: false,
+            pinned_route: Some("direct".into()),
+        }];
+        let s = m.save_watchlist(w).await.unwrap();
+        assert_eq!(s.domain_rules[0].domain_suffix, "example.org");
+        let s = m.save_domain_rules(vec![]).await.unwrap();
+        assert!(s.domain_rules.is_empty());
+        let mut w = s.watchlist;
+        w.push(WatchEntry {
+            id: "catalog:discord".into(),
+            label: "Discord".into(),
+            url: "https://discord.com/".into(),
+            catalog_id: Some("discord".into()),
+            excluded: false,
+            pinned_route: None,
+        });
+        let s = m.save_watchlist(w).await.unwrap();
+
+        assert!(s.domain_rules.is_empty());
+    }
+
+    #[tokio::test]
+    async fn regression_strategy() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        m.update_settings(SettingsPatch {
+            zapret_engine: Some("zapret1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut cfg = m.get_zapret_config(None).unwrap().config;
+        cfg.nfqws_ports_tcp = "10027".into();
+        m.save_custom_strategy("unique".into(), cfg.clone()).unwrap();
+        {
+            let mut s = m.state.write().unwrap();
+            s.monitored_services = vec!["absent".into()];
+            s.catalog.clear();
+        }
+        let s = m
+            .run_failover(Some("custom-unique".into()), false, false)
+            .await
+            .unwrap();
+        assert!(!s.zapret_active);
+        assert_eq!(s.active_strategy, "custom-unique");
+        let s = m.delete_custom_strategy("custom-unique".into()).unwrap();
+        assert_ne!(s.active_strategy, "custom-unique");
+        drop(m);
+        let m = AppManager::new(p);
+        let s = m.get_state();
+        let live = m.get_zapret_config(None).unwrap().config;
+        let chosen = m
+            .get_zapret_config(Some(s.active_strategy.clone()))
+            .unwrap()
+            .config;
+
+        assert_eq!(live.nfqws_ports_tcp, chosen.nfqws_ports_tcp);
+    }
+
+    #[tokio::test]
+    async fn regression_import_error() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        let alt6 = catalog::read_strategy_text(&m.get_state().active_strategy, None).unwrap();
+        m.update_settings(SettingsPatch {
+            zapret_engine: Some("zapret1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let cfg = m.get_zapret_config(None).unwrap().config;
+        m.save_custom_strategy("old".into(), cfg).unwrap();
+        let v1 = p.custom_strategies_dir.join("old.config");
+        assert!(v1.is_file());
+        let v2 = p.custom_strategies_dir.join("old.z2");
+        std::fs::create_dir(&v2).unwrap();
+        let _e = m
+            .import_strategy("old".into(), alt6, false)
+            .await
+            .unwrap_err();
+
+        assert!(v1.is_file() && !v2.is_file());
+    }
+
+    #[tokio::test]
+    async fn regression_rating() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        let eng = |name: &str| SettingsPatch {
+            zapret_engine: Some(name.into()),
+            ..Default::default()
+        };
+        m.update_settings(eng("zapret1")).unwrap();
+        let mut cfg = m.get_zapret_config(None).unwrap().config;
+        cfg.nfqws_ports_tcp = "10027".into();
+        m.save_custom_strategy("unique".into(), cfg.clone())
+            .unwrap();
+        let id = "custom-unique";
+        m.mutate_and_persist(|s| {
+            s.ratings.insert(
+                id.into(),
+                StrategyRating {
+                    ok: 1,
+                    total: 1,
+                    score: 100,
+                    avg_ms: 12,
+                    tested_at: now_unix_secs(),
+                },
+            );
+        })
+        .unwrap();
+        m.delete_custom_strategy(id.into()).unwrap();
+        drop(m);
+        let m = AppManager::new(p);
+        m.update_settings(eng("zapret2")).unwrap();
+        cfg.nfqws_ports_tcp = "10028".into();
+        m.save_custom_strategy("unique".into(), cfg.clone()).unwrap();
+        let s = m.update_settings(eng("zapret1")).unwrap();
+        assert_ne!(s.active_strategy, id);
+        assert!(!s.ratings.contains_key(id));
+        cfg.nfqws_ports_tcp = "10027".into();
+        let s = m.save_custom_strategy("unique".into(), cfg.clone()).unwrap();
+        assert_eq!(s.ratings[id].score, 100);
+        let s = m.save_custom_strategy("unique".into(), cfg).unwrap();
+        assert_eq!(s.ratings[id].score, 100);
+    }
+
+    #[test]
+    fn regression_yaml_comment() {
+        let a = tempfile::tempdir().unwrap();
+        let m = AppManager::new(test_paths(a.path()));
+        let body="proxies:\n  - name: A\n    type: trojan\n    server: one.example.org\n    password: sample\n    port: 443\n  - name: B\n    type: trojan\n    server: two.example.org\n    password: sample\n    port: 8443\n";
+        let add = |text: &str| {
+            let (mut profiles, errors) = vpn::import_profiles_report(text, None).unwrap();
+            for p in &mut profiles {
+                p.source_url = Some("https://example.org/list".into());
+            }
+            m.merge_vpn_profiles(profiles, errors).unwrap()
+        };
+        let first = add(body);
+        assert_eq!(first.state.profiles.len(), 2);
+        let after = add(&body.replace("8443", "8443 # TLS"));
+
+        assert_eq!(after.state.profiles.len(), 2);
+        assert!(after.rejected.is_empty());
+    }
+    #[tokio::test]
+    async fn regression_undo() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        p.ensure_dirs().unwrap();
+        std::fs::create_dir_all(&p.zapret_dir).unwrap();
+        for f in [
+            "winws.exe",
+            "WinDivert.dll",
+            "WinDivert64.sys",
+            "cygwin1.dll",
+        ] {
+            std::fs::write(p.zapret_dir.join(f), b"dummy").unwrap();
+        }
+        let m = AppManager::new(p);
+        let old = m.get_state();
+        assert_eq!(old.zapret_engine, "zapret2");
+        assert!(!old.zapret_install.installed);
+        let target = old
+            .strategies
+            .iter()
+            .find(|x| x.engine == "zapret1")
+            .unwrap()
+            .id
+            .clone();
+        m.state.write().unwrap().catalog.clear();
+        let s = m.run_failover(Some(target), false, false).await.unwrap();
+        assert!(s.zapret_install.installed);
+        let s = m.undo_strategy().await.unwrap();
+
+        assert_eq!(s.zapret_engine, s.zapret_install.engine);
+        assert!(!s.zapret_install.installed && !s.zapret_install.v2_installed);
+    }
+    #[test]
+    fn regression_exclude() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        game_fixes::write_user_exclude_domains(&p, &["example.org".into()]).unwrap();
+        let guard = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(p.lists_dir.join("zhub-user-exclude.txt"))
+            .unwrap();
+        let pw = "example passphrase".to_string();
+        let blob = m.export_encrypted_backup(pw.clone()).unwrap();
+        drop(guard);
+        assert_eq!(
+            game_fixes::read_user_exclude_domains(&p),
+            vec!["example.org"]
+        );
+        m.import_encrypted_backup(blob, pw).unwrap();
+
+        assert_eq!(
+            game_fixes::read_user_exclude_domains(&p),
+            vec!["example.org"]
+        );
+    }
+}

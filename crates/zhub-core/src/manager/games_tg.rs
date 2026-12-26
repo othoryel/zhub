@@ -992,7 +992,7 @@ impl AppManager {
                 .into_iter()
                 .find(|p| *p == "nft" || std::path::Path::new(p).is_file())
                 .unwrap_or("nft");
-            for tbl in ["zhub_zapret", "zapret", "zapret2"] {
+            for tbl in ["zhub_zapret"] {
                 let _ = std::process::Command::new(nft_bin)
                     .args(["delete", "table", "inet", tbl])
                     .stdin(std::process::Stdio::null())
@@ -1299,7 +1299,8 @@ impl AppManager {
                         }
                     }
                     // No working SNI proxy left — auto-rollback hosts to keep sites accessible
-                    if crate::twitch_1080p::remove_hosts_entry().is_ok() {
+                    crate::twitch_1080p::remove_hosts_entry()?;
+                    {
                         crate::twitch_1080p::flush_dns_cache_async().await;
                     }
                     let _ = self.mutate_and_persist(|st| {
@@ -1380,7 +1381,7 @@ impl AppManager {
                         crate::twitch_1080p::flush_dns_cache_async().await;
                     }
                     Err(err) => {
-                        tracing::warn!("apply_game_scenario(normal): failed to remove Twitch hosts entry: {err}");
+                        return Err(err);
                     }
                 }
             }
@@ -1465,43 +1466,10 @@ impl AppManager {
     }
 
     pub async fn toggle_tg_proxy(&self, enabled: bool) -> ZhubResult<AppState> {
-        let _op = self.op_lock.lock().await;
-        let mut settings = self
-            .state
-            .read()
-            .expect("state lock")
-            .tg_proxy
-            .settings
-            .clone();
-        settings.enabled = enabled;
-
-        if enabled {
-            if let Err(err) = self.tg_proxy.start(&settings).await {
-                let _ = self.emit_ephemeral(|st| {
-                    st.tg_proxy = self.tg_proxy.status(&st.tg_proxy.settings);
-                });
-                return Err(err);
-            }
-        } else {
-            self.tg_proxy.stop().await;
-        }
-
-        let host = settings.host.clone();
-        let port = settings.port;
-        self.refresh_tele2drive_status(&settings);
-        self.mutate_and_persist(|st| {
-            st.tg_proxy.settings = settings;
-            push_history(
-                st,
-                "tg_proxy",
-                if enabled {
-                    format!("TG WS Proxy started ({host}:{port})")
-                } else {
-                    "TG WS Proxy stopped".to_string()
-                },
-                true,
-            );
-        })
+        self.update_tg_proxy_settings(TgProxySettingsPatch {
+            enabled: Some(enabled),
+            ..Default::default()
+        }).await
     }
 
     pub async fn update_tg_proxy_settings(
@@ -1586,7 +1554,7 @@ impl AppManager {
         let host = next.host.clone();
         let port = next.port;
         self.refresh_tele2drive_status(&next);
-        match self.mutate_and_persist(|st| {
+        match self.commit_profile_update(None, |st| {
             st.tg_proxy.settings = next;
             push_history(
                 st,
@@ -1602,6 +1570,7 @@ impl AppManager {
                 } else {
                     self.tg_proxy.stop().await;
                 }
+                self.refresh_tele2drive_status(&previous);
                 Err(err)
             }
         }
@@ -1817,6 +1786,7 @@ impl AppManager {
         }
         match self.stop_vpn_internal().await {
             Ok(()) => {
+                *self.running_vpn.write().expect("runtime lock") = None;
                 if before.active_profile.is_some()
                     || matches!(before.mode.as_str(), "vpn" | "combined")
                 {
@@ -1825,7 +1795,6 @@ impl AppManager {
             }
             Err(err) => errors.push(format!("VPN stop failed: {err}")),
         }
-        *self.running_vpn.write().expect("runtime lock") = None;
         crate::linux_fw::cleanup_stale_firewall();
         removed.push("ZHub firewall rules");
         let ok = errors.is_empty();
@@ -1842,7 +1811,7 @@ impl AppManager {
                 errors.join("; ")
             )
         };
-        self.mutate_and_persist(|st| {
+        let result = self.mutate_and_persist(|st| {
             if ok {
                 clear_session(st);
                 st.combined_pending = false;
@@ -1854,7 +1823,9 @@ impl AppManager {
                 manual_off: true,
             });
             push_history(st, "recover", detail, ok);
-        })
+        })?;
+        if !ok { return Err(ZhubError::Platform(errors.join("; "))); }
+        Ok(result)
     }
 
 }

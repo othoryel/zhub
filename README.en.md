@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Linux-22c55e?style=flat-square)](#install)
 [![License](https://img.shields.io/badge/License-MIT-a855f7?style=flat-square)](LICENSE)
 
-[Download v1.4.3](https://github.com/othoryel/zhub/releases/latest) · [What's new in 1.4.3](#whats-new-in-143) · [Features](#key-features) · [Install](#install) · [First connection](#first-connection) · [Changelog](CHANGELOG.md)
+[Download v1.4.4](https://github.com/othoryel/zhub/releases/latest) · [What's new in 1.4.4](#whats-new-in-144) · [Features](#key-features) · [Install](#install) · [First connection](#first-connection) · [Changelog](CHANGELOG.md)
 
 <br />
 
@@ -22,12 +22,14 @@
 
 **ZHub (ZapretHub)** brings **Zapret 2**, multi-protocol **VPN** powered by `sing-box-lx` (with native AmneziaWG 1.0–3.x and built-in **WARP/MASQUE**), and **Telegram WS Proxy** together in one fast Rust + Tauri desktop app. Assign routes per app or domain and toggle **Zapret**, **VPN**, or **Combined mode** in one click — without restarting your apps.
 
-## What's new in 1.4.3
+## What's new in 1.4.4
 
-- **VPN, MASQUE & AmneziaWG reliability:** fixed premature TCP read-channel closure in MASQUE before handshake, serialized concurrent WARP MASQUE registration, restricted AmneziaWG DNS selection to `AllowedIPs`, cleaned up runtime VPN configs on disconnect/delete, and surfaced native AmneziaWG stop errors.
-- **Subscriptions & local proxy:** fixed Clash YAML parsing after nested lists, protected `sub_proxies.json` against transient read locks, resolved changed local proxy ports on refresh, stripped raw subscription URLs/tokens from 502 errors, and kept HWID/QR state up to date.
-- **Telegram Proxy, Twitch 1080p & Zapret:** enforced TLS when `cf_no_secure = false`, rolled back TG proxy on save failure, verified Windows Firewall rule port/IP/exe match, preserved unrelated `hosts` entries on corrupted markers, kept active VPN mode during Zapret reinstall, and fixed autofix cancellation/failure handling.
-- **UI & Linux:** serialized rapid list toggles, fixed Linux Discord RPC toggle lock, restored theme/language from backups on Linux, and increased `fix_site_now` daemon timeout.
+- **Linux.** Fixed premature termination of sing-box and Zapret when a temporary worker exits. This could interrupt VLESS and WARP after 10–15 seconds. The daemon saves the last 8 KB of failed tunnel checks before rollback.
+- **VPN and subscriptions.** Added VLESS XHTTP import from Xray JSON and share links for sing-box-lx. Fixed Clash YAML parsing for comments, commas and Salamander settings. Hysteria2 now retries early 502 responses for up to 12 seconds.
+- **Routing and backups.** Fixed deleted rules returning, YouTube and Discord domain selection, and preservation of Zapret exclusions and Twitch settings. Failed saves and VPN shutdown errors are reported.
+- **Zapret and Telegram.** Fixed strategy name collisions, stale ratings, selection after failed checks and proxy settings persistence. Linux reinstallation preserves firewall tables owned by other Zapret installations.
+- **Windows and Linux.** Fixed daemon discovery, Windows firewall checks and Linux firewall cleanup. Autostart preserves window manager configuration symlinks and permissions.
+- **Interface.** Fixed a gap under the WARP and VPN Spoofer dialogs, lag while picking an accent color, rapid favorite updates and stale IP tooltips.
 
 ## Key features
 
@@ -61,12 +63,12 @@
 
 | Package | File | How to run |
 | --- | --- | --- |
-| **Installer (recommended)** | `ZHub-1.4.3-Setup-x64.exe` | Run the installer — installs to `%LOCALAPPDATA%\Programs\ZHub`, creates shortcuts, and checks WebView2 Runtime if needed. |
-| **Portable** | `ZHub-1.4.3-Portable-x64.zip` | Extract the full archive to a folder and run `zhub.exe` (keep `zhub-startup.exe` beside it for optional sign-in startup). |
+| **Installer (recommended)** | `ZHub-1.4.4-Setup-x64.exe` | Run the installer — installs to `%LOCALAPPDATA%\Programs\ZHub`, creates shortcuts, and checks WebView2 Runtime if needed. |
+| **Portable** | `ZHub-1.4.4-Portable-x64.zip` | Extract the full archive to a folder and run `zhub.exe` (keep `zhub-startup.exe` beside it for optional sign-in startup). |
 
 ### Linux (x86_64 — Arch, Fedora, Debian/Ubuntu, openSUSE)
 
-Extract `ZHub-1.4.3-Linux-x86_64.tar.gz`, enter `ZHub`, and run as a regular user:
+Extract `ZHub-1.4.4-Linux-x86_64.tar.gz`, enter `ZHub`, and run as a regular user:
 
 ```bash
 bash scripts/install-linux.sh
@@ -82,13 +84,13 @@ Compare the hash with `SHA256SUMS.txt` in the release.
 
 **Windows PowerShell**
 ```powershell
-Get-FileHash .\ZHub-1.4.3-Setup-x64.exe -Algorithm SHA256
-Get-FileHash .\ZHub-1.4.3-Portable-x64.zip -Algorithm SHA256
+Get-FileHash .\ZHub-1.4.4-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\ZHub-1.4.4-Portable-x64.zip -Algorithm SHA256
 ```
 
 **Linux**
 ```bash
-sha256sum ZHub-1.4.3-Linux-x86_64.tar.gz
+sha256sum ZHub-1.4.4-Linux-x86_64.tar.gz
 ```
 
 </details>

@@ -1,5 +1,55 @@
 use super::*;
 
+// Linux delivers PDEATHSIG when the spawning *thread* exits. Tokio retires idle
+// blocking workers, so fork long-lived network children on a process-lifetime thread.
+#[cfg(target_os = "linux")]
+fn spawn_network_child(cmd: Command) -> std::io::Result<std::process::Child> {
+    use std::io::{Error, Result};
+    use std::process::Child;
+    use std::sync::{mpsc, Mutex};
+
+    type Request = (Command, mpsc::Sender<Result<Child>>);
+    static LAUNCHER: Mutex<Option<mpsc::Sender<Request>>> = Mutex::new(None);
+    let mut launcher = LAUNCHER.lock().map_err(|_| Error::other("VPN launcher poisoned"))?;
+    if launcher.is_none() {
+        let (tx, rx) = mpsc::channel::<Request>();
+        std::thread::Builder::new().name("zhub-launcher".into()).spawn(move || {
+            for (mut cmd, reply) in rx {
+                apply_linux_pdeathsig(&mut cmd);
+                if let Err(mpsc::SendError(Ok(mut child))) = reply.send(cmd.spawn()) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        })?;
+        *launcher = Some(tx);
+    }
+    let (tx, rx) = mpsc::channel();
+    launcher.as_ref().unwrap().send((cmd, tx)).map_err(|_| Error::other("launcher stopped"))?;
+    drop(launcher);
+    rx.recv().map_err(|_| Error::other("launcher stopped"))?
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn spawn_network_child(mut cmd: Command) -> std::io::Result<std::process::Child> {
+    cmd.spawn()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn vpn_child_survives_exit_of_request_thread() {
+    let mut child = std::thread::spawn(|| {
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("30");
+        spawn_network_child(cmd).unwrap()
+    }).join().unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    let status = child.try_wait().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(status.is_none(), "VPN terminated with its caller: {status:?}");
+}
+
 #[cfg(windows)]
 pub(super) fn create_kill_on_close_job() -> ZhubResult<isize> {
     use std::mem::{size_of, zeroed};
@@ -851,10 +901,7 @@ pub(crate) fn start_zapret_scoped(
             .stdin(Stdio::null())
             .stdout(stdout_cfg)
             .stderr(stderr_cfg);
-        apply_linux_pdeathsig(&mut cmd);
-
-        let mut child = cmd
-            .spawn()
+        let mut child = spawn_network_child(cmd)
             .map_err(|e| ZhubError::Platform(format!("Failed to launch nfqws: {e}")))?;
 
         for _ in 0..5 {
@@ -1195,10 +1242,7 @@ pub(crate) fn start_zapret2_scoped(
             .stdin(Stdio::null())
             .stdout(stdout_cfg)
             .stderr(stderr_cfg);
-        apply_linux_pdeathsig(&mut cmd);
-
-        let mut child = cmd
-            .spawn()
+        let mut child = spawn_network_child(cmd)
             .map_err(|e| ZhubError::Platform(format!("Failed to launch nfqws2: {e}")))?;
 
         for _ in 0..5 {
@@ -1287,7 +1331,7 @@ pub(super) fn open_child_log(path: &Path) -> (Stdio, Stdio, Option<&Path>) {
 }
 
 /// Only diagnostic suffixes are needed; a noisy child can produce an arbitrarily large log.
-pub(super) fn read_bounded_log_tail(path: &Path) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_bounded_log_tail(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     const TAIL_BYTES: u64 = 8192;
     let mut file = File::open(path)?;
@@ -1609,9 +1653,7 @@ pub fn start_vpn_process(
         #[cfg(not(windows))]
         {
             cmd.env_clear().env("PATH", SAFE_UNIX_PATH);
-            apply_linux_pdeathsig(&mut cmd);
-
-            let mut child = cmd.spawn().map_err(|e| {
+            let mut child = spawn_network_child(cmd).map_err(|e| {
                 ZhubError::Platform(format!("failed to start {label}: {e}"))
             })?;
             std::thread::sleep(Duration::from_millis(600));

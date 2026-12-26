@@ -8,6 +8,7 @@ impl AppManager {
     ) -> ZhubResult<AppState> {
         let _op = self.op_lock.lock().await;
 
+        self.require_profile_store_ready()?;
         let is_full_monitored_check = services.as_ref().map(|s| s.is_empty()).unwrap_or(true) && !failed_only;
         let (target_items, fav_services, watch_entries, catalog_items, auto_fix_sites): (
             Vec<ServiceCatalogItem>,
@@ -2584,6 +2585,7 @@ impl AppManager {
 
         self.mutate_and_persist(|st| {
             st.zapret_engine = prev_engine.to_string();
+            st.zapret_install = platform::detect_zapret_install_for_engine(&self.paths, prev_engine);
             st.active_strategy = prev_id.clone();
             st.undo_available = false;
             push_history(

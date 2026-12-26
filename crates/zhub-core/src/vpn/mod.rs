@@ -145,6 +145,55 @@ fn json_value_to_string(v: &Value) -> String {
     }
 }
 
+// sing-box-lx uses flat snake_case keys for Xray's nested XHTTP extra options.
+fn xhttp_transport(settings: &Value) -> ZhubResult<Value> {
+    let invalid = || ZhubError::validation("xhttp", "invalid XHTTP settings");
+    let fields = settings.as_object().ok_or_else(invalid)?;
+    let mut transport = json!({"type": "xhttp"});
+    let extra = fields.get("extra").filter(|v| !v.is_null())
+        .map(|v| v.as_object().ok_or_else(invalid)).transpose()?;
+    for (key, value) in fields.iter().chain(extra.into_iter().flatten()) {
+        if value.is_null() || key == "extra" { continue; }
+        let name = match key.as_str() {
+            "host" | "path" | "mode" | "headers" => key.as_str(),
+            "sessionIDLength" => "session_length",
+            "sessionIDTable" => "session_table",
+            "sessionIDPlacement" => "session_placement",
+            "sessionIDKey" => "session_key",
+            "seqPlacement" => "seq_placement",
+            "seqKey" => "seq_key",
+            "uplinkDataPlacement" => "uplink_data_placement",
+            "uplinkDataKey" => "uplink_data_key",
+            "uplinkChunkSize" => "uplink_chunk_size",
+            "uplinkHTTPMethod" => "uplink_http_method",
+            "xPaddingBytes" => "x_padding_bytes",
+            "xPaddingHeader" => "x_padding_header",
+            "xPaddingKey" => "x_padding_key",
+            "xPaddingMethod" => "x_padding_method",
+            "xPaddingObfsMode" => "x_padding_obfs_mode",
+            "xPaddingPlacement" => "x_padding_placement",
+            "scMaxEachPostBytes" => "sc_max_each_post_bytes",
+            "scMinPostsIntervalMs" => "sc_min_posts_interval_ms",
+            "scMaxBufferedPosts" => "sc_max_buffered_posts",
+            "scStreamUpServerSecs" => "sc_stream_up_server_secs",
+            "noGRPCHeader" => "no_grpc_header",
+            "noSSEHeader" => "no_sse_header",
+            _ => return Err(ZhubError::validation("xhttp", "unsupported XHTTP option")),
+        };
+        match name {
+            "headers" if value.is_object() => {}
+            "no_grpc_header" | "no_sse_header" | "x_padding_obfs_mode" if value.is_boolean() => {}
+            "sc_max_buffered_posts" if value.is_i64() => {}
+            "mode" if matches!(value.as_str(), Some("" | "auto" | "packet-up" | "stream-up" | "stream-one")) => {}
+            "mode" | "headers" | "no_grpc_header" | "no_sse_header" | "x_padding_obfs_mode" | "sc_max_buffered_posts" => return Err(invalid()),
+            _ if value.is_string() => {}
+            _ => return Err(invalid()),
+        }
+        transport[name] = value.clone();
+    }
+    Ok(transport)
+}
+
 fn apply_transport(out: &mut Map<String, Value>, q: &HashMap<String, String>) -> ZhubResult<()> {
     let kind = q
         .get("type")
@@ -180,6 +229,18 @@ fn apply_transport(out: &mut Map<String, Value>, q: &HashMap<String, String>) ->
             );
             Ok(())
         }
+        "xhttp" | "splithttp" => {
+            let mut fields = json!({});
+            for key in ["path", "host", "mode"] {
+                if let Some(v) = q.get(key) { fields[key] = json!(v); }
+            }
+            if let Some(extra) = q.get("extra").filter(|v| !v.is_empty()) {
+                fields["extra"] = serde_json::from_str(extra)
+                    .map_err(|_| ZhubError::validation("xhttp", "invalid extra JSON"))?;
+            }
+            out.insert("transport".into(), xhttp_transport(&fields)?);
+            Ok(())
+        }
         "httpupgrade" => {
             let path = q.get("path").map(|s| s.as_str()).unwrap_or("/");
             let host = q.get("host").map(|s| s.as_str()).unwrap_or("");
@@ -191,7 +252,7 @@ fn apply_transport(out: &mut Map<String, Value>, q: &HashMap<String, String>) ->
         }
         other => Err(ZhubError::validation(
             "transport",
-            format!("unsupported transport {other:?}; expected tcp/ws/grpc/httpupgrade"),
+            format!("unsupported transport {other:?}; expected tcp/ws/grpc/httpupgrade/xhttp"),
         )),
     }
 }

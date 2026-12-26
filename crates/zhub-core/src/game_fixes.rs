@@ -24,25 +24,40 @@ const STOCK_ZAPRET2_LIST_EXCLUDE: &str =
 /// Reads user-managed exclude domains separately from merged runtime lists
 /// so game-fix exclude presets never become permanently sticky.
 pub fn read_user_exclude_domains(paths: &AppPaths) -> Vec<String> {
+    try_read_user_excludes(paths).unwrap_or_default()
+}
+
+pub(crate) fn try_read_user_excludes(paths: &AppPaths) -> ZhubResult<Vec<String>> {
+    let read = |path: &Path| -> ZhubResult<Vec<String>> {
+        if !path.try_exists()? { return Ok(Vec::new()); }
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
+            return Err(ZhubError::Config("Invalid exclusion list".into()));
+        }
+        let text = std::fs::read_to_string(path)?;
+        let mut seen = HashSet::new();
+        Ok(text.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#'))
+            .map(str::to_ascii_lowercase).filter(|s| seen.insert(s.clone())).collect())
+    };
     let user_path = paths.lists_dir.join(USER_EXCLUDE_FILE);
-    if user_path.is_file() {
-        return platform::read_hostlist_file(&user_path);
+    if user_path.try_exists()? {
+        return read(&user_path);
     }
     // One-time migration from older versions that merged game-fix excludes
     // into zapret-hosts-user-exclude.txt.
-    let legacy = platform::read_hostlist_file(&paths.lists_dir.join("zapret-hosts-user-exclude.txt"));
+    let legacy = read(&paths.lists_dir.join("zapret-hosts-user-exclude.txt"))?;
     if legacy.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let fix_excludes: HashSet<String> = builtin_game_fixes()
         .into_iter()
         .flat_map(|f| f.exclude_domains)
         .map(|d| d.trim().to_ascii_lowercase())
         .collect();
-    legacy
+    Ok(legacy
         .into_iter()
         .filter(|d| !fix_excludes.contains(&d.trim().to_ascii_lowercase()))
-        .collect()
+        .collect())
 }
 
 fn is_safe_hostlist_domain(s: &str) -> bool {
@@ -1211,16 +1226,16 @@ pub fn apply_game_settings_to_disk(
     };
 
     // Sync selected UDP fake binaries
-    let _ = copy_fake_if_selected(
+    copy_fake_if_selected(
         &paths.fake_dir,
         &settings.active_game_udp_fake,
         "ACTIVE_GAME_UDP.bin",
-    );
-    let _ = copy_fake_if_selected(
+    )?;
+    copy_fake_if_selected(
         &paths.fake_dir,
         &settings.active_discord_udp_fake,
         "ACTIVE_DISCORD_UDP.bin",
-    );
+    )?;
 
     Ok(loaded_count)
 }

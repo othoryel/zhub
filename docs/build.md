@@ -9,7 +9,7 @@ git clone https://github.com/othoryel/zhub.git
 cd zhub
 ```
 
-Для сборки используйте актуальные исходники ZHub 1.4.3.
+Для сборки используйте актуальные исходники ZHub 1.4.4.
 
 ## Windows x64
 

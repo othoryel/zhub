@@ -592,6 +592,58 @@ pub(super) fn validate_autostart_target(
 }
 
 #[cfg(not(windows))]
+fn write_session_config(path: &Path, expected: &str, updated: &str) -> ZhubResult<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::io::Write;
+    let target = fs::canonicalize(path)?;
+    let parent = target.parent().ok_or_else(|| ZhubError::Config("Missing config directory".into()))?;
+    let uid = unsafe { libc::geteuid() };
+    let dir = fs::metadata(parent)?;
+    let file = fs::OpenOptions::new().read(true).write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&target)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != uid || dir.uid() != uid || dir.mode() & 0o022 != 0
+        || meta.mode() & 0o7000 != 0 || meta.mode() & 0o200 == 0 {
+        return Err(ZhubError::Config("Cannot safely update session config permissions".into()));
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(updated.as_bytes())?;
+    if tmp.as_file().metadata()?.gid() != meta.gid() {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::fchown(tmp.as_file().as_raw_fd(), uid, meta.gid()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    tmp.as_file().set_permissions(fs::Permissions::from_mode(meta.mode() & 0o777))?;
+    tmp.as_file().sync_all()?;
+    let current = fs::symlink_metadata(&target)?;
+    if current.dev() != meta.dev() || current.ino() != meta.ino() || current.mode() != meta.mode()
+        || fs::canonicalize(path)? != target || fs::read(&target)? != expected.as_bytes() {
+        return Err(ZhubError::Config("Session config changed while saving".into()));
+    }
+    tmp.persist(target).map_err(|e| e.error)?;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn session_config_keeps_private_symlink_target() {
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("dotfile");
+    let link = root.path().join("config");
+    fs::write(&target, "old").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let old = fs::metadata(&target).unwrap();
+    symlink("dotfile", &link).unwrap();
+    write_session_config(&link, "old", "new").unwrap();
+    let new = fs::metadata(&target).unwrap();
+    assert!(link.is_symlink());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+    assert_eq!((old.uid(), old.gid(), old.mode()), (new.uid(), new.gid(), new.mode()));
+}
+
+#[cfg(not(windows))]
 pub(super) fn remove_managed_session_entries(
     env: &AutostartEnv,
     except: Option<AutostartKind>,
@@ -609,7 +661,7 @@ pub(super) fn remove_managed_session_entries(
         if let Some(content) = read_managed_candidate(&path)? {
             let cleaned = remove_managed_block(&content, comment_prefix(candidate_kind));
             if cleaned != content {
-                atomic_write_bytes(&path, cleaned.as_bytes(), false)?;
+                write_session_config(&path, &content, &cleaned)?;
             }
         }
     }
@@ -765,7 +817,7 @@ pub(super) fn reconcile_autostart_with_env(
                         comment_prefix(kind),
                         &session_body(env, kind, minimized),
                     );
-                    atomic_write_bytes(&path, updated.as_bytes(), false)?;
+                    write_session_config(&path, &existing, &updated)?;
                 }
             }
         }

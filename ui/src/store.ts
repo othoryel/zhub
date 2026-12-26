@@ -48,6 +48,7 @@ let navCurrentIdx = 0;
 let navMaxIdx = 0;
 let navHistoryInitialized = false;
 let settingsSeq = 0;
+const pendingSettings = new Map<number, Partial<AppState>>();
 let settingsQueue: Promise<void> = Promise.resolve();
 
 export function isValidPageId(value: unknown): value is PageId {
@@ -359,7 +360,7 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
     }
     const switched = mode !== current?.mode && (mode === 'combined' || mode === 'zapret' || mode === 'vpn');
     set({
-      state: next, lang, error: null,
+      state: pendingSettings.size ? Object.assign({}, next, ...pendingSettings.values()) : next, lang, error: null,
       ...(switched ? { homeTab: mode } : {}),
       ...(mode === 'combined' && next.active_profile ? { combinedChoice: next.active_profile } : {}),
     });
@@ -549,15 +550,18 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
     if (patch.favorite_strategies !== undefined) optimistic.favorite_strategies = patch.favorite_strategies;
     if (patch.favorite_profiles !== undefined) optimistic.favorite_profiles = patch.favorite_profiles;
     if (Object.keys(optimistic).length > 0) {
+      pendingSettings.set(seq, optimistic);
       set((s) => (s.state ? { state: { ...s.state, ...optimistic } } : s));
     }
     const run = async () => {
       try {
         const next = await api.updateSettings(patch);
+        pendingSettings.delete(seq);
         if (seq === settingsSeq) {
           get().applyState(next);
         }
       } catch (err) {
+        pendingSettings.delete(seq);
         const msg = extractErrorMessage(err);
         get().showToast(t(get().lang, 'toast.errorPrefix', { msg }), 'error');
         if (seq === settingsSeq) {

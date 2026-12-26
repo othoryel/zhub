@@ -791,6 +791,7 @@ pub(crate) fn sync_user_services(state: &mut crate::types::AppState) {
         });
     }
     let valid = |id: &String| !id.starts_with("user-") || state.catalog.iter().any(|c| &c.id == id);
+    state.results.retain(|id, _| valid(id));
     state.monitored_services.retain(valid);
     state.favorite_services.retain(valid);
 }
@@ -1070,11 +1071,8 @@ pub fn builtin_catalog() -> Vec<ServiceCatalogItem> {
     for disk in disk_items {
         if let Some(&idx) = by_id.get(&disk.id) {
             let entry = &mut services[idx];
-            let mut merged: BTreeSet<String> = entry.domains.iter().cloned().collect();
-            for host in &disk.domains {
-                merged.insert(host.clone());
-            }
-            entry.domains = merged.into_iter().collect();
+            let mut seen: BTreeSet<String> = entry.domains.iter().cloned().collect();
+            entry.domains.extend(disk.domains.iter().filter(|h| seen.insert((*h).clone())).cloned());
             entry.source = "zapret list".to_string();
         } else {
             by_id.insert(disk.id.clone(), services.len());

@@ -7,11 +7,7 @@ impl AppManager {
             let st = self.state.read().expect("state lock");
             (st.custom_domains.clone(), st.game_settings.clone())
         };
-        let custom_domains = if !state_domains.is_empty() {
-            state_domains
-        } else {
-            platform::read_hostlist_file(&self.paths.lists_dir.join("zapret-hosts-user.txt"))
-        };
+        let custom_domains = state_domains;
         let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
 
         if zapret_config::is_zapret2_text(&raw) {
@@ -93,6 +89,9 @@ impl AppManager {
                 st.game_settings.clone(),
             )
         };
+        if engine == "zapret2" {
+            return Err(ZhubError::Config("Switch to Zapret 1 before saving Zapret 1 rules".into()));
+        }
         let custom_domains = dedup_strings(req.custom_domains);
         game_fixes::write_user_exclude_domains(&self.paths, &req.exclude_domains)?;
         game_fixes::apply_game_settings_to_disk(
@@ -167,22 +166,28 @@ impl AppManager {
     }
 
     pub fn save_custom_strategy(&self, name: String, config: ZapretConfig) -> ZhubResult<AppState> {
+        let _op = self.op_lock.try_lock().map_err(|_| ZhubError::Busy("Another operation is in progress".into()))?;
         let slug = zapret_config::slugify_strategy_name(&name)?;
         if slug.is_empty() || slug.contains('/') || slug.contains('\\') || slug.contains("..") {
             return Err(ZhubError::validation("name", "invalid custom strategy name"));
         }
         zapret_config::validate_config(&config)?;
 
+        if self.paths.custom_strategies_dir.join(format!("{slug}.z2")).exists() {
+            return Err(ZhubError::validation("name", "Strategy name already used by another engine"));
+        }
         let rendered = render_strategy_config(&config, &self.paths)?;
         let target = self
             .paths
             .custom_strategies_dir
             .join(format!("{slug}.config"));
+        let previous = read_previous_strategy(&target)?;
         platform::atomic_write_bytes(&target, rendered.as_bytes(), false)?;
 
         let refreshed = catalog::list_strategies(Some(&self.paths.custom_strategies_dir));
         self.mutate_and_persist(|st| {
             st.strategies = refreshed;
+            restore_strategy_rating(st, format!("custom-{slug}"), &rendered, previous.as_deref());
             push_history(
                 st,
                 "strategy",
@@ -193,6 +198,7 @@ impl AppManager {
     }
 
     pub fn delete_custom_strategy(&self, id: String) -> ZhubResult<AppState> {
+        let _op = self.op_lock.try_lock().map_err(|_| ZhubError::Busy("Another operation is in progress".into()))?;
         let raw_slug = id.strip_prefix("custom-").ok_or_else(|| {
             ZhubError::validation("id", "only custom strategies ('custom-...') can be deleted")
         })?;
@@ -224,7 +230,21 @@ impl AppManager {
             .paths
             .custom_strategies_dir
             .join(format!("{slug}.config"));
+        let original = catalog::read_strategy_text(&id, Some(&self.paths.custom_strategies_dir))?;
+        let key = strategy_rating_key(&id, &original);
         let mut removed_any = false;
+        let current = self.get_state();
+        if current.active_strategy == id && current.zapret_engine == "zapret1" {
+            if let Some(best) = best_or_default_strategy_for_engine(
+                &current.strategies.into_iter().filter(|s| s.id != id).collect::<Vec<_>>(),
+                &current.ratings, "zapret1",
+            ) {
+                let raw = catalog::read_strategy_text(&best, Some(&self.paths.custom_strategies_dir))?;
+                let (cfg, _) = zapret_config::parse_config(&raw)?;
+                let rendered = render_strategy_config(&cfg, &self.paths)?;
+                platform::atomic_write_bytes(&self.current_config_path(), rendered.as_bytes(), false)?;
+            }
+        }
         if z2_target.is_file() {
             std::fs::remove_file(&z2_target)?;
             removed_any = true;
@@ -240,6 +260,7 @@ impl AppManager {
         let refreshed = catalog::list_strategies(Some(&self.paths.custom_strategies_dir));
         self.mutate_and_persist(|st| {
             st.strategies = refreshed;
+            if let Some(rating) = st.ratings.remove(&id) { st.ratings.insert(key, rating); }
             st.favorite_strategies.retain(|s| s != &id);
             if st.active_strategy == id {
                 if let Some(best_id) = best_or_default_strategy_for_engine(
@@ -260,6 +281,7 @@ impl AppManager {
         content: String,
         apply_now: bool,
     ) -> ZhubResult<AppState> {
+        let _op = self.op_lock.try_lock().map_err(|_| ZhubError::Busy("Another operation is in progress".into()))?;
         let imported = zapret_config::parse_import_strategy_any(
             &content,
             &name,
@@ -268,7 +290,7 @@ impl AppManager {
             &self.paths.fake_dir,
         )?;
 
-        let (strategy_id, engine_label) = match imported {
+        let (strategy_id, engine_label, previous) = match imported {
             zapret_config::ImportedStrategy::Zapret2 {
                 name: suggested_name,
                 raw_preset,
@@ -282,9 +304,10 @@ impl AppManager {
                     .paths
                     .custom_strategies_dir
                     .join(format!("{slug}.config"));
-                let _ = std::fs::remove_file(&stale_v1);
+                if stale_v1.exists() { return Err(ZhubError::validation("name", "Strategy name already used by another engine")); }
+                let previous = read_previous_strategy(&target)?;
                 platform::atomic_write_bytes(&target, raw_preset.as_bytes(), false)?;
-                (format!("custom-{slug}"), "zapret2")
+                (format!("custom-{slug}"), "zapret2", previous)
             }
             zapret_config::ImportedStrategy::Zapret1 {
                 name: suggested_name,
@@ -300,15 +323,18 @@ impl AppManager {
                     .paths
                     .custom_strategies_dir
                     .join(format!("{slug}.z2"));
-                let _ = std::fs::remove_file(&stale_v2);
+                if stale_v2.exists() { return Err(ZhubError::validation("name", "Strategy name already used by another engine")); }
+                let previous = read_previous_strategy(&target)?;
                 platform::atomic_write_bytes(&target, rendered.as_bytes(), false)?;
-                (format!("custom-{slug}"), "zapret1")
+                (format!("custom-{slug}"), "zapret1", previous)
             }
         };
 
         let refreshed = catalog::list_strategies(Some(&self.paths.custom_strategies_dir));
+        let saved_text = catalog::read_strategy_text(&strategy_id, Some(&self.paths.custom_strategies_dir))?;
         let state = self.mutate_and_persist(|st| {
             st.strategies = refreshed;
+            restore_strategy_rating(st, strategy_id.clone(), &saved_text, previous.as_deref());
             push_history(
                 st,
                 "strategy",
@@ -317,6 +343,7 @@ impl AppManager {
             );
         })?;
 
+        drop(_op);
         if apply_now {
             self.run_failover(Some(strategy_id), true, false).await
         } else {
@@ -603,5 +630,27 @@ mod tests {
         clear_zapret_mode_after_failure(&mut st_vpn, true);
         assert!(!st_vpn.zapret_active);
         assert_eq!(st_vpn.mode, "vpn");
+    }
+}
+
+fn strategy_rating_key(id: &str, raw: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("archive:{id}:{:x}", Sha256::digest(raw.as_bytes()))
+}
+
+fn read_previous_strategy(path: &std::path::Path) -> ZhubResult<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn restore_strategy_rating(st: &mut AppState, id: String, raw: &str, previous: Option<&str>) {
+    if let (Some(old), Some(rating)) = (previous, st.ratings.remove(&id)) {
+        st.ratings.insert(strategy_rating_key(&id, old), rating);
+    }
+    if let Some(rating) = st.ratings.remove(&strategy_rating_key(&id, raw)) {
+        st.ratings.insert(id, rating);
     }
 }

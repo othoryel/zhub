@@ -586,7 +586,7 @@ export function TelegramPage() {
                     {copy.firewallAllow}
                   </Button>
                 )}
-                {firewallRuleActive === true ? (
+                {firewallRuleActive !== null ? (
                   <Button
                     variant="ghost"
                     size="sm"

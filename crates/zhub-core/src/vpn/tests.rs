@@ -178,6 +178,42 @@
     }
 
     #[test]
+    fn xhttp_link_preserves_encoded_extra_and_rejects_unknown_mode() {
+        let link = "vless://11111111-2222-3333-4444-555555555555@test.example:443?security=tls&type=xhttp&path=%2Fa%3Fb%3D1&mode=packet-up&extra=%7B%22uplinkHTTPMethod%22%3A%22GET%22%7D";
+        let profile = parse_link(link).unwrap();
+        let t = &profile.outbound.as_ref().unwrap()["transport"];
+        assert_eq!(t["path"], "/a?b=1");
+        assert_eq!(t["uplink_http_method"], "GET");
+        assert!(parse_link(&link.replace("packet-up", "unknown")).is_err());
+    }
+
+    #[test]
+    fn xhttp_packet_up_keeps_xray_settings_in_runtime_config() {
+        let config = json!({"remarks":"fixture","outbounds":[{
+            "protocol":"vless","settings":{"vnext":[{"address":"test.example","port":443,
+                "users":[{"id":"11111111-2222-3333-4444-555555555555","encryption":"none"}]}]},
+            "streamSettings":{"network":"xhttp","security":"tls","xhttpSettings":{
+                "host":"cdn.example","path":"/send","mode":"packet-up","extra":{
+                    "scMaxEachPostBytes":"12000-16000","sessionIDLength":"16-32","sessionIDTable":"Base62",
+                    "uplinkDataPlacement":"header","uplinkHTTPMethod":"GET","xPaddingHeader":"Referer",
+                    "xPaddingKey":"pad","xPaddingMethod":"tokenish","xPaddingObfsMode":true,
+                    "xPaddingPlacement":"queryInHeader"
+                }
+            }}
+        }]});
+        let (profiles, errors) = import_profiles_report(&config.to_string(), None).unwrap();
+        assert!(errors.is_empty());
+        let cfg = build_singbox_config(&profiles[0], &[], None, "vpn").unwrap();
+        let t = &cfg["outbounds"][1]["transport"];
+        assert_eq!(t["session_length"], "16-32");
+        assert_eq!(t["session_table"], "Base62");
+        assert_eq!(t["uplink_http_method"], "GET");
+        assert_eq!(t["x_padding_obfs_mode"], true);
+        assert_eq!(t["path"], "/send");
+        assert_eq!(t["mode"], "packet-up");
+    }
+
+    #[test]
     fn unwrap_deeplinks_and_parse_xray_json_and_hy2_and_comments() {
         assert_eq!(
             unwrap_subscription_url("happ://add/https://sub.example.com:8444/sub/abc").unwrap(),
@@ -244,10 +280,11 @@
           }
         ]"#;
         let (p2, r2) = import_profiles_report(xray_json, None).unwrap();
-        assert_eq!(p2.len(), 1);
+        assert_eq!(p2.len(), 2);
+        assert_eq!(p2[1].outbound.as_ref().unwrap()["transport"]["type"], "xhttp");
         assert_eq!(p2[0].name, "DE Frankfurt");
         assert_eq!(p2[0].kind, "vless");
-        assert_eq!(r2.len(), 1);
+        assert!(r2.is_empty());
     }
 
     #[test]

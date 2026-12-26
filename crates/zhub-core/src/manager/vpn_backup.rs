@@ -299,12 +299,19 @@ impl AppManager {
             }
         }
         let pending = native_session.is_none() && running.as_ref().is_some_and(|active| active.domains != domain_rules);
-        let snapshot = self.mutate_and_persist(|st| {
+        let snapshot = self.commit_profile_update(None, |st| {
             st.combined_pending = st.mode != "off" && (pending ||
                 (st.mode == "zapret" && running.is_none()
                     && (st.combined_default_route == "direct"
                         || st.combined_rules.iter().any(|r| r.route == "direct")
                         || domain_rules.iter().any(|r| r.route == "direct"))));
+            for entry in &mut st.watchlist {
+                let domain = watch_entry_domain(entry, &st.catalog);
+                if st.domain_rules.iter().any(|r| r.source == "watchlist_pin" && r.domain_suffix == domain)
+                    && !domain_rules.iter().any(|r| r.source == "watchlist_pin" && r.domain_suffix == domain) {
+                    entry.pinned_route = None;
+                }
+            }
             st.domain_rules = domain_rules;
             push_history(st, "rules", format!("Saved {count} domain routing rules"), true);
         })?;
@@ -693,7 +700,7 @@ impl AppManager {
             );
         })?;
 
-        if refresh_guard.is_none() {
+        {
             for sub_id in touched_sub_ids {
                 self.bump_subscription_generation(&sub_id);
             }
@@ -1171,11 +1178,11 @@ impl AppManager {
             })?;
             let state = self.state.read().expect("state lock").clone();
             let secrets = self.secrets.read().expect("secrets lock").clone();
-            let custom_exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
+            let custom_exclude_domains = game_fixes::try_read_user_excludes(&self.paths).ok();
             (state, secrets, custom_exclude_domains)
         };
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "schema": 1,
             "auto_check": state.auto_check,
             "auto": state.auto_check,
@@ -1210,6 +1217,7 @@ impl AppManager {
             "profiles": secrets,
         });
 
+        if custom_exclude_domains.is_none() { payload.as_object_mut().unwrap().remove("custom_exclude_domains"); }
         let encrypted = vpn::encrypt_backup(&payload, &passphrase)?;
         Ok(base64::engine::general_purpose::STANDARD.encode(encrypted))
     }
@@ -1334,6 +1342,13 @@ impl AppManager {
         let _op = self.op_lock.try_lock().map_err(|_| ZhubError::Busy("Another operation is in progress".into()))?;
         self.require_combined_off()?;
         let current_state = self.get_state();
+        if current_state.tg_proxy.running && tele2drive_bridge.is_some_and(|bridge| bridge != current_state.tg_proxy.settings.tele2drive_bridge) {
+            return Err(ZhubError::Busy(if current_state.ui_prefs.language == "ru" {
+                "Остановите Telegram-прокси перед восстановлением настроек Tele2Drive"
+            } else {
+                "Stop the Telegram proxy before restoring Tele2Drive settings"
+            }.into()));
+        }
         if current_state.zapret_active {
             return Err(ZhubError::Busy(if current_state.ui_prefs.language == "ru" {
                 "Сначала остановите Zapret перед восстановлением резервной копии"
@@ -1467,11 +1482,14 @@ impl AppManager {
                 st.site_fix_decisions = v;
             }
             if let Some(v) = domain_rules {
-                st.domain_rules = v;
-                if st.game_settings.twitch_1080p_mode != "vpn" {
-                    st.domain_rules
-                        .retain(|r| r.source != crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE);
+                let mut restored = v;
+                restored.retain(|r| r.source != crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE);
+                for rule in st.domain_rules.iter().filter(|r| r.source == crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE) {
+                    if !restored.iter().any(|r| r.domain_suffix == rule.domain_suffix) {
+                        restored.push(rule.clone());
+                    }
                 }
+                st.domain_rules = restored;
             }
             if let Some(v) = rules {
                 st.rules = v;

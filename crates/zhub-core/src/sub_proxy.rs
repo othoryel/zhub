@@ -534,6 +534,9 @@ impl SubProxyManager {
     }
 
     pub async fn start_capture(&self) -> ZhubResult<CaptureSessionStatus> {
+        if self.load_error.read().await.is_some() {
+            return Err(ZhubError::Config("Cannot capture while subscription settings are unreadable".into()));
+        }
         let lan_ip = detect_lan_ipv4().ok_or_else(|| {
             ZhubError::validation(
                 "lan_ip",

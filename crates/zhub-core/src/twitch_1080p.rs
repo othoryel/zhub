@@ -529,6 +529,21 @@ fn write_hosts_bytes_checked(next: &[u8], current: &[u8]) -> ZhubResult<bool> {
     write_res.map(|()| true)
 }
 
+fn check_hosts_markers(bytes: &[u8]) -> ZhubResult<()> {
+    let mut open = false;
+    for line in bytes.split(|&b| b == b'\n') {
+        let line = line.trim_ascii();
+        if line == HOSTS_BEGIN.as_bytes() {
+            if open { break; }
+            open = true;
+        } else if line == HOSTS_END.as_bytes() {
+            open = false;
+        }
+    }
+    if open { return Err(ZhubError::Config("Unclosed ZHub block in hosts. File left unchanged.".into())); }
+    Ok(())
+}
+
 pub fn write_hosts_for_domains(ip: IpAddr, domains: &[&str]) -> ZhubResult<()> {
     if !is_routable_public_ip(ip) {
         return Err(ZhubError::validation(
@@ -542,6 +557,7 @@ pub fn write_hosts_for_domains(ip: IpAddr, domains: &[&str]) -> ZhubResult<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(err) => return Err(ZhubError::Io(err)),
     };
+    check_hosts_markers(&current)?;
     let next = apply_managed_hosts_bytes(&current, ip, domains);
     let _ = write_hosts_bytes_checked(&next, &current)?;
     Ok(())
@@ -562,6 +578,7 @@ pub fn remove_hosts_entry() -> ZhubResult<()> {
     if !current.windows(begin.len()).any(|w| w == begin) {
         return Ok(());
     }
+    check_hosts_markers(&current)?;
     let next = strip_managed_hosts_bytes(&current);
     if next == current {
         return Ok(());

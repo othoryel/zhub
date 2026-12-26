@@ -1324,16 +1324,21 @@ pub(crate) fn phone_proxy_rule_matches_output(
 ) -> bool {
     let port_str = port.to_string();
     let exe_lower = exe_path.to_ascii_lowercase();
+    let mut enabled = false;
     let mut has_port = false;
     let mut has_ip = local_ip.is_none();
     let mut has_program = false;
     for line in stdout.lines() {
-        let Some((_, raw_val)) = line.split_once(':') else {
+        let Some((field, raw_val)) = line.split_once(':') else {
             continue;
         };
         let val = raw_val.trim();
         if val.is_empty() {
             continue;
+        }
+        let key = field.trim().to_lowercase();
+        if key == "enabled" || key.starts_with("включ") || key.starts_with("разрешено") {
+            enabled = matches!(val.to_lowercase().as_str(), "yes" | "да" | "true");
         }
         if val == port_str {
             has_port = true;
@@ -1350,7 +1355,7 @@ pub(crate) fn phone_proxy_rule_matches_output(
             has_program = true;
         }
     }
-    has_port && has_ip && has_program
+    enabled && has_port && has_ip && has_program
 }
 
 #[cfg(windows)]

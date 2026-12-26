@@ -491,6 +491,9 @@ mod platform_impl {
                     }
 
                     if let Some((path, mut reader, _write_half)) = subscribed_stream {
+                        if local_manager.get_state().tg_proxy.running {
+                            local_manager.stop_tg_proxy().await;
+                        }
                         let events_closed = Arc::new(AtomicBool::new(false));
                         let (was_connected, generation) = client.links.set_events(Arc::clone(&events_closed));
                         if announcements.subscribed(generation) && !app_handle.webview_windows().is_empty() {

@@ -157,6 +157,7 @@ export function SettingsPage() {
   const [reinstallingClean, setReinstallingClean] = useState(false);
   const [reconnectingDaemon, setReconnectingDaemon] = useState(false);
   const [copiedDaemonCmd, setCopiedDaemonCmd] = useState(false);
+  const colorInput = useRef<HTMLInputElement>(null);
   const [hexDraft, setHexDraft] = useState(state?.ui_prefs.custom_accent ?? '#2dd4bf');
 
   const [diagInstall, setDiagInstall] = useState<DiagnosticReport | null>(null);
@@ -183,6 +184,25 @@ export function SettingsPage() {
       setHexDraft(state.ui_prefs.custom_accent);
     }
   }, [state?.ui_prefs.custom_accent]);
+
+  // React onChange also fires for every input event while dragging the native picker.
+  useEffect(() => {
+    const input = colorInput.current;
+    if (!input) return;
+    const commit = () => {
+      const val = input.value;
+      setHexDraft(val);
+      void updateUiPrefs({ accent_source: 'custom', custom_accent: val });
+    };
+    input.addEventListener('change', commit);
+    return () => input.removeEventListener('change', commit);
+  }, [state?.ui_prefs.accent_source, updateUiPrefs]);
+
+  useEffect(() => {
+    if (colorInput.current && /^#[0-9a-fA-F]{6}$/.test(hexDraft)) {
+      colorInput.current.value = hexDraft;
+    }
+  }, [hexDraft]);
 
   const languageOptions: SelectOption[] = useMemo(
     () =>
@@ -594,12 +614,8 @@ export function SettingsPage() {
               <input
                 type="color"
                 aria-label={t(lang, 'settings.accentCustom')}
-                value={/^#[0-9a-fA-F]{6}$/.test(hexDraft) ? hexDraft : '#2dd4bf'}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setHexDraft(val);
-                  void updateUiPrefs({ accent_source: 'custom', custom_accent: val });
-                }}
+                ref={colorInput}
+                defaultValue={/^#[0-9a-fA-F]{6}$/.test(hexDraft) ? hexDraft : '#2dd4bf'}
                 className="w-9 h-9 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-input)] cursor-pointer p-0.5 shrink-0"
               />
               <input
