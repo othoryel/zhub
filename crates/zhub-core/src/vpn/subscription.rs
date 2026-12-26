@@ -601,6 +601,7 @@ pub(super) fn convert_xray_outbound(ob: &Map<String, Value>, fallback_name: &str
         source_group: None,
         awg_junk: None,
         dns_server: None,
+        warp_routing: None,
     }))
 }
 
@@ -806,6 +807,7 @@ pub(super) fn convert_singbox_wireguard(
         source_group: None,
         awg_junk: None,
         dns_server: None,
+        warp_routing: None,
     })
 }
 
@@ -1040,6 +1042,7 @@ pub(super) fn convert_singbox_outbound(
         source_group: None,
         awg_junk: None,
         dns_server: None,
+        warp_routing: None,
     }))
 }
 
@@ -1553,6 +1556,7 @@ pub(super) fn parse_clash_yaml_proxies(
                     source_group: None,
         awg_junk: None,
         dns_server: None,
+        warp_routing: None,
                 });
                 continue;
             }
@@ -1785,6 +1789,7 @@ pub(super) fn parse_clash_yaml_proxies(
             source_group: None,
         awg_junk: None,
         dns_server: None,
+        warp_routing: None,
         });
     }
 

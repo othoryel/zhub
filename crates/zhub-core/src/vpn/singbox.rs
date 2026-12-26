@@ -342,6 +342,7 @@ mod tests {
             source_group: None,
             awg_junk: None,
             dns_server: None,
+            warp_routing: None,
         }
     }
 

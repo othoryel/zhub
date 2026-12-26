@@ -210,7 +210,14 @@ pub struct AwgJunkConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+// Older profiles may also contain services and exclude_lan. Ignore both.
+#[serde(default)]
+pub struct WarpRelayOptions {
+    pub(crate) pin_endpoint: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct WarpGeneratorOptions {
     #[serde(default)]
     pub variant: Option<String>,
@@ -267,6 +274,8 @@ pub struct VpnProfileSecret {
     pub awg_junk: Option<AwgJunkConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warp_routing: Option<WarpRelayOptions>,
 }
 
 impl Zeroize for VpnProfileSecret {

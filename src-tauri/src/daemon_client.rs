@@ -163,6 +163,7 @@ mod platform_impl {
             | "check_twitch_sni"
             | "test_youtube_cdn"
             | "generate_warp_profile"
+            | "generate_warp_profile_v2"
             | "run_targeted_scan"
             | "reinstall_zapret"
             | "run_check"

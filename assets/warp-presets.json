@@ -1,0 +1,23 @@
+{
+  "relay_port": 500,
+  "relays": {
+    "fi":     { "host": "fi.llimonix.pw",     "code": "FI", "ru": "Финляндия", "en": "Finland" },
+    "nl":     { "host": "nl.llimonix.pw",     "code": "NL", "ru": "Нидерланды", "en": "Netherlands" },
+    "pl":     { "host": "pl.llimonix.pw",     "code": "PL", "ru": "Польша", "en": "Poland" },
+    "lv":     { "host": "lv.llimonix.pw",     "code": "LV", "ru": "Латвия", "en": "Latvia" },
+    "de":     { "host": "de.llimonix.pw",     "code": "DE", "ru": "Германия", "en": "Germany" },
+    "ee":     { "host": "ee.llimonix.pw",     "code": "EE", "ru": "Эстония", "en": "Estonia" },
+    "ru":     { "host": "ru0.llimonix.pw",    "code": "RU", "ru": "Россия", "en": "Russia" },
+    "lte-fi": { "host": "tel.fi.llimonix.pw", "code": "FI", "ru": "Финляндия", "en": "Finland" },
+    "lte-pl": { "host": "tel.pl.llimonix.pw", "code": "PL", "ru": "Польша", "en": "Poland" },
+    "lte-de": { "host": "tel.de.llimonix.pw", "code": "DE", "ru": "Германия", "en": "Germany" }
+  },
+  "dns": {
+    "cf":        { "label": "Cloudflare", "ip": "1.1.1.1" },
+    "google":    { "label": "Google", "ip": "8.8.8.8" },
+    "malw":      { "label": "dns.malw.link", "ip": "179.254.166.171" },
+    "bezmezhau": { "label": "bezmezhau.com", "ip": "143.20.64.55" },
+    "geohide":   { "label": "geohide.ru", "ip": "37.221.93.141" },
+    "geodema":   { "label": "dns.geodema.love", "ip": "2.27.169.10" }
+  }
+}

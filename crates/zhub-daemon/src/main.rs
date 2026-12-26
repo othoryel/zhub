@@ -589,11 +589,15 @@ async fn dispatch_rpc_inner(manager: &Arc<AppManager>, req: RpcRequest) -> RpcRe
             RpcResponse::from_result(id, result)
         }).await,
         "test_youtube_cdn" => RpcResponse::from_result(id, manager.test_youtube_cdn().await),
-        "generate_warp_profile" => match warp_format_param(&params) {
+        "generate_warp_profile" | "generate_warp_profile_v2" => match warp_format_param(&params) {
             Ok(format) => {
-                let options: Option<zhub_core::types::WarpGeneratorOptions> = params
-                    .get("options")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                let options = match params.get("options") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => match serde_json::from_value(value.clone()) {
+                        Ok(options) => Some(options),
+                        Err(_) => return RpcResponse::err(id, "Invalid WARP generator options"),
+                    },
+                };
                 RpcResponse::from_result(id, manager.generate_warp_profile(format, options).await)
             }
             Err(message) => RpcResponse::err(id, message),
@@ -1372,6 +1376,29 @@ mod tests {
         for params in [json!({"format": 12}), json!({"format": false}), json!({"format": []}),
                        json!({"format": {}}), json!([])] {
             assert!(warp_format_param(&params).is_err(), "invalid format input must never select the default");
+        }
+    }
+
+    #[tokio::test]
+    async fn warp_generator_rejects_malformed_options_instead_of_discarding_them() {
+        let dir = std::env::temp_dir().join(format!("zhub-warp-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+        // Even a broken implementation must not register an actual account.
+        std::fs::write(&paths.secrets_file, b"invalid").unwrap();
+        let manager = AppManager::new(paths);
+        let mut results = Vec::new();
+        for method in ["generate_warp_profile", "generate_warp_profile_v2"] {
+            results.push(dispatch_rpc(&manager, RpcRequest {
+                id: json!(1), method: method.into(),
+                params: json!({"options":{"server":"fi", "mtu":"bad"}}),
+            }).await);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        for result in results {
+            assert!(!result.ok);
+            assert!(result.error.as_deref().is_some_and(|s| s.contains("options")), "{result:?}");
         }
     }
 

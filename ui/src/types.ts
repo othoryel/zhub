@@ -1,3 +1,5 @@
+import type warpPresets from '../../assets/warp-presets.json';
+
 export type AppUpdateMethod = 'native' | 'package_manager' | 'manual' | 'missing_pkexec';
 
 export interface Capabilities {
@@ -821,11 +823,12 @@ export interface CustomEndpointProbeResult {
   summary: string;
 }
 
+export type WarpRelayId = keyof typeof warpPresets.relays;
 export interface WarpGeneratorOptions {
   variant?: 'awg1' | 'awg2' | 'awg3' | 'wireguard';
-  server?: 'default' | 'default2' | 'fra1' | 'fra2' | 'random' | 'custom';
+  server?: 'default' | 'default2' | 'fra1' | 'fra2' | 'random' | 'custom' | WarpRelayId;
   custom_endpoint?: string;
-  dns?: 'cf' | 'malw' | 'bezmezhau' | 'geohide' | 'geodema' | 'google';
+  dns?: keyof typeof warpPresets.dns;
   mtu?: number;
   ipv6?: boolean;
   keepalive?: number;

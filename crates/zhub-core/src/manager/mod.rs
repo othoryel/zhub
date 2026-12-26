@@ -1533,6 +1533,8 @@ impl AppManager {
             let use_native_awg = platform::find_singbox(&self.paths)
                 .is_some_and(|bin| platform::singbox_supports_native_awg(&bin));
 
+            let allow_warp_fallback = profile.id.starts_with("warp-awg-")
+                && !profile.warp_routing.as_ref().is_some_and(|r| r.pin_endpoint);
             if let Some(ref obf) = awg_obf {
                 if use_native_awg {
                     let peers = crate::warp_relay::attach_native_awg_to_singbox_config(&mut cfg, obf).await?;
@@ -1543,7 +1545,7 @@ impl AppManager {
                     let relay = crate::warp_relay::attach_awg_to_singbox_config(
                         &mut cfg,
                         obf,
-                        profile.id.starts_with("warp-awg-"),
+                        allow_warp_fallback,
                     )
                     .await?;
                     if let Some(ref mut sc) = scope {
@@ -1559,7 +1561,7 @@ impl AppManager {
                         sc.add_peers(peers);
                     }
                 } else {
-                    let relay = crate::warp_relay::attach_to_singbox_config(&mut cfg, junk, profile.id.starts_with("warp-awg-")).await?;
+                    let relay = crate::warp_relay::attach_to_singbox_config(&mut cfg, junk, allow_warp_fallback).await?;
                     if let Some(ref mut sc) = scope {
                         sc.add_peers(relay.peer_ips());
                     }
@@ -1624,7 +1626,7 @@ impl AppManager {
                 let hub_check = serde_json::from_slice::<serde_json::Value>(&start.bytes)
                     .ok()
                     .and_then(|v| vpn::extract_hub_check_proxy(&v));
-                self.verify_singbox_tunnel(&start.name, hub_check).await?;
+                self.verify_singbox_tunnel(&start.name, &start.kind, hub_check).await?;
             }
         }
         // A component may exit after its own startup check while we wait
@@ -1638,39 +1640,52 @@ impl AppManager {
         Ok(())
     }
 
-    #[cfg(not(test))]
     async fn verify_singbox_tunnel(
         &self,
         profile_name: &str,
+        kind: &str,
         hub_check: Option<(u16, String, String)>,
     ) -> ZhubResult<()> {
+        use tokio::time::{sleep, timeout, timeout_at, Instant};
+
         let Some((port, user, pass)) = hub_check else {
             return Err(ZhubError::Config(format!(
                 "Profile {profile_name}: missing local hub-check proxy configuration"
             )));
         };
         let addr = format!("127.0.0.1:{port}");
-        // Wait for sing-box's local hub-check proxy to actually bind before probing —
-        // Wintun on Windows and tun/auto_redirect nftables on Linux frequently take
-        // 500–2500 ms to initialize.
-        let bind_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut ready = false;
-        while tokio::time::Instant::now() < bind_deadline {
+        let ru = self.state.read().expect("state lock").ui_prefs.language == "ru";
+        let check_process = || async {
             if self.vpn_guard.lock().await.as_mut().is_some_and(|p| p.exited()) {
-                break;
+                return Err(ZhubError::Platform(if ru {
+                    format!("sing-box завершился при запуске «{profile_name}». Проверьте sing-box.log.")
+                } else {
+                    format!("sing-box exited while starting '{profile_name}'. Check sing-box.log.")
+                }));
             }
-            if tokio::net::TcpStream::connect(&addr).await.is_ok() {
-                ready = true;
-                break;
+            Ok(())
+        };
+        // Include the connect operation itself in the bind deadline (Windows may stall on it).
+        timeout(Duration::from_secs(5), async {
+            loop {
+                check_process().await?;
+                if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+                    return Ok::<(), ZhubError>(());
+                }
+                sleep(Duration::from_millis(120)).await;
             }
-            tokio::time::sleep(Duration::from_millis(120)).await;
-        }
+        }).await.map_err(|_| ZhubError::Network(if ru {
+            format!("Локальный прокси sing-box для «{profile_name}» не запустился за 5 с.")
+        } else {
+            format!("Local sing-box proxy for '{profile_name}' did not start within 5s.")
+        }))??;
 
         let proxy = reqwest::Proxy::all(format!("http://{addr}"))
             .map_err(|e| ZhubError::Network(format!("hub-check proxy error: {e}")))?
             .basic_auth(&user, &pass);
         let client = reqwest::Client::builder()
             .proxy(proxy)
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(5))
             .build()
@@ -1681,37 +1696,35 @@ impl AppManager {
             "https://www.gstatic.com/generate_204",
             "http://cp.cloudflare.com/generate_204",
         ];
-        let mut last_err = if ready {
-            String::new()
-        } else {
-            format!("local hub-check proxy {addr} did not become ready in 5s")
-        };
-
-        if ready {
-            for attempt in 0..2 {
-                if attempt > 0 {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                }
-                match probe_tunnel_endpoints(&client, &probes).await {
-                    Ok(()) => return Ok(()),
-                    Err(err) => last_err = err,
-                }
+        // sing-box binds its inbounds before WireGuard's PostStart. Early 502s
+        // can exhaust a fixed retry count in milliseconds. Give WG (including
+        // converted AWG) a bounded readiness window, still requiring a real 204.
+        let wireguard = kind == "wireguard";
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut delay = Duration::from_millis(300);
+        let mut attempts = 0;
+        let detail = loop {
+            check_process().await?;
+            attempts += 1;
+            let result = timeout_at(deadline, probe_tunnel_endpoints(&client, &probes)).await;
+            check_process().await?;
+            let error = match result {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(err)) => err,
+                Err(_) => break if ru { "тайм-аут" } else { "timeout" }.to_owned(),
+            };
+            if (!wireguard && attempts >= 2) || Instant::now() + delay >= deadline {
+                break error;
             }
-        }
-        let log_hint = std::fs::read_to_string(self.paths.data_dir.join("sing-box.log"))
-            .ok()
-            .and_then(|txt| {
-                txt.lines()
-                    .rev()
-                    .find(|l| l.contains("ERROR") || l.contains("FATAL"))
-                    .map(|l| l.trim().to_string())
-            });
-        let ru = self.state.read().expect("state lock").ui_prefs.language == "ru";
-        let detail = log_hint.unwrap_or(last_err);
+            sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(1500));
+        };
+        // Never show unrelated traffic or stale errors from the shared log in a toast.
+        let tunnel = if wireguard { "WireGuard" } else { "VPN" };
         let msg = if ru {
-            format!("Сервер «{profile_name}» не отвечает через туннель ({detail}). Выберите другой сервер.")
+            format!("Не удалось проверить туннель {tunnel} «{profile_name}» ({detail}). Проверьте доступность сервера и DNS.")
         } else {
-            format!("VPN server '{profile_name}' did not respond through the tunnel ({detail}). Choose another server.")
+            format!("Could not verify the {tunnel} tunnel for '{profile_name}' ({detail}). Check server connectivity and DNS.")
         };
         Err(ZhubError::Network(msg))
     }

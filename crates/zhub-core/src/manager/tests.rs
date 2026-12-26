@@ -2059,6 +2059,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
 
     #[tokio::test]
     async fn tunnel_probe_rejects_502_and_accepts_204() {
+        crate::init_crypto_provider();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -2094,6 +2095,72 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         // Fast 502 + slower 204 must succeed.
         assert!(probe_tunnel_endpoints(&client, &[bad.as_str(), ok.as_str()]).await.is_ok());
         server.abort();
+    }
+
+    // A real loopback HTTP proxy. Never forward test traffic outside the process.
+    async fn startup_proxy(failed_rounds: usize, redirect: bool) -> (u16, String, String) {
+        crate::init_crypto_provider();
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut rounds = 0;
+            while let Ok((sock, _)) = listener.accept().await {
+                let mut reader = BufReader::new(sock);
+                let mut request = String::new();
+                if reader.read_line(&mut request).await.unwrap_or(0) == 0 {
+                    continue; // TCP readiness check
+                }
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    if reader.read_line(&mut headers).await.unwrap_or(0) == 0 { break; }
+                }
+                let authenticated = headers.to_ascii_lowercase().contains("proxy-authorization: basic ");
+                let reply = if !authenticated || request.starts_with("CONNECT ") {
+                    "502 Bad Gateway"
+                } else if request.contains("/redirected ") {
+                    "204 No Content"
+                } else if redirect {
+                    "302 Found\r\nLocation: /redirected"
+                } else if request.contains("http://cp.cloudflare.com/") {
+                    rounds += 1;
+                    if rounds > failed_rounds { "204 No Content" } else { "502 Bad Gateway" }
+                } else {
+                    "502 Bad Gateway"
+                };
+                let response = format!("HTTP/1.1 {reply}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                let _ = reader.get_mut().write_all(response.as_bytes()).await;
+            }
+        });
+        (port, "test".into(), "secret".into())
+    }
+
+    #[tokio::test]
+    async fn tunnel_startup_waits_for_wireguard_after_proxy_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        let proxy = startup_proxy(2, false).await;
+        mgr.verify_singbox_tunnel("Polyandia", "wireguard", Some(proxy)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tunnel_startup_does_not_accept_a_redirect_to_204() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        let proxy = startup_proxy(0, true).await;
+        assert!(mgr.verify_singbox_tunnel("test", "vless", Some(proxy)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn tunnel_startup_does_not_expose_unrelated_log_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        std::fs::create_dir_all(&mgr.paths.data_dir).unwrap();
+        std::fs::write(mgr.paths.data_dir.join("sing-box.log"),
+            "ERROR connection: private.test:443: WireGuard is not ready yet").unwrap();
+        let proxy = startup_proxy(100, false).await;
+        let err = mgr.verify_singbox_tunnel("Test", "vless", Some(proxy)).await.unwrap_err();
+        assert!(!err.to_string().contains("private.test"), "{err}");
     }
 
     #[tokio::test]
@@ -2462,6 +2529,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
                 source_group: grp.map(|s| s.to_string()),
                 awg_junk: None,
         dns_server: None,
+        warp_routing: None,
             }
         };
 
@@ -2633,6 +2701,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
             source_group: None,
             awg_junk: None,
         dns_server: None,
+        warp_routing: None,
         };
         let good_profile = test_awg_native_profile("awg-good");
         {
@@ -4026,6 +4095,71 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
     }
 
     #[tokio::test]
+    async fn warp_generator_pinned_cloudflare_address_survives_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        for addr in ["188.114.97.66:4500", "162.159.192.1:500"] {
+            let mut profile = serde_json::to_value(crate::warp::build_warp_amneziawg_singbox_profile(
+                "test-private".into(), "test-peer".into(), vec!["172.16.0.2/32".into()], None, addr,
+            )).unwrap();
+            profile["warp_routing"] = serde_json::json!({"pin_endpoint":true});
+            let id = profile["id"].as_str().unwrap().to_string();
+            *mgr.secrets.write().unwrap() = vec![serde_json::from_value(profile).unwrap()];
+            let session = mgr.prepare_vpn(Some(&id), "vpn").await.unwrap();
+            let peers = session._warp_relay.as_ref().unwrap().peer_ips();
+            assert_eq!(peers, vec![addr.parse::<std::net::SocketAddr>().unwrap().ip()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn warp_generator_legacy_split_settings_do_not_override_zhub_rules() {
+        use serde_json::{json, Value};
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        let mut profile = serde_json::to_value(crate::warp::build_warp_wireguard_profile(
+            base64::engine::general_purpose::STANDARD.encode([1; 32]),
+            base64::engine::general_purpose::STANDARD.encode([2; 32]), vec!["172.16.0.2/32".into()],
+            None, Some("192.0.2.1:500"),
+        )).unwrap();
+        profile["warp_routing"] = json!({"services":["youtube", "telegram"], "exclude_lan":true});
+        let id = profile["id"].as_str().unwrap().to_string();
+        {
+            let mut st = mgr.state.write().unwrap();
+            st.combined_default_route = "vpn".into();
+            st.domain_rules.push(DomainRouteRule {
+                domain_suffix: "studio.youtube.com".into(), route: "direct".into(), source: "manual".into(),
+            });
+        }
+        mgr.store_generated_warp_profile(serde_json::from_value(profile).unwrap()).unwrap();
+        *mgr.secrets.write().unwrap() = load_secrets_file(&mgr.paths).unwrap().unwrap();
+        for mode in ["vpn", "combined"] {
+            let start = mgr.prepare_vpn(Some(&id), mode).await.unwrap();
+            let cfg: Value = serde_json::from_slice(&start.bytes).unwrap();
+            let rules = cfg["route"]["rules"].as_array().unwrap();
+            let direct = if mode == "combined" { "bypass" } else { "direct" };
+            assert!(rules.iter().any(|r| r["domain_suffix"][0] == "studio.youtube.com"
+                && r["outbound"] == direct), "{mode}");
+            assert!(!cfg.to_string().contains("telegram.org"));
+            assert!(!cfg["inbounds"][1]["route_exclude_address"].to_string().contains("192.168.0.0/16"));
+            let sets = cfg["route"]["rule_set"].as_array().unwrap();
+            let vpn_default = sets.iter().find(|s| s["tag"] == "apps-default-vpn").unwrap();
+            let file = std::fs::read(vpn_default["path"].as_str().unwrap()).unwrap();
+            assert_ne!(serde_json::from_slice::<Value>(&file).unwrap()["rules"], json!([]));
+            let live = start.live_routes.as_ref().unwrap();
+            let staged = live.stage(&mgr.paths, &start.bytes, "vpn", &[]).await.unwrap();
+            assert!(!staged.has_changes(), "global VPN default already applies");
+            if let Some(bin) = std::env::var_os("ZHUB_TEST_SING_BOX") {
+                let path = dir.path().join("warp-check.json");
+                std::fs::write(&path, &*start.bytes).unwrap();
+                assert!(std::process::Command::new(bin).args(["check", "-c"])
+                    .arg(path).status().unwrap().success(), "{mode}");
+            }
+        }
+        assert_eq!(mgr.get_state().combined_default_route, "vpn");
+        assert_eq!(mgr.get_state().domain_rules.len(), 1);
+    }
+
+    #[tokio::test]
     async fn warp_amneziawg_profile_supports_combined_split_routing_and_relay() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = AppManager::new(test_paths(dir.path()));
@@ -4218,6 +4352,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
             source_group: Some("Alpha".to_string()),
             awg_junk: None,
             dns_server: None,
+            warp_routing: None,
         };
         let meta = SubscriptionMeta {
             subscription_id: sub_id.clone(),
@@ -4297,6 +4432,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
             source_group: Some("Manual".to_string()),
             awg_junk: None,
             dns_server: None,
+            warp_routing: None,
         };
 
         mgr.merge_vpn_profiles_with_meta(
