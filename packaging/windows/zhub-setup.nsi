@@ -16,28 +16,28 @@ SetCompressor /SOLID lzma
 
 !define RUNKEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define PRODUCT "ZHub"
-!define VERSION "1.4.5"
+!define VERSION "1.4.6"
 !define INSTPATH "$LOCALAPPDATA\Programs\ZHub"
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZHub"
 !define WEBVIEW2 "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
 Var BackupDir
 Var StartupCheckbox
-Name "ZHub 1.4.5"
+Name "ZHub 1.4.6"
 OutFile "${SETUP_OUT}"
 InstallDir "${INSTPATH}"
 RequestExecutionLevel user
 ShowInstDetails show
 ShowUninstDetails show
-BrandingText "ZHub 1.4.5"
+BrandingText "ZHub 1.4.6"
 Icon "..\..\src-tauri\icons\icon.ico"
 UninstallIcon "..\..\src-tauri\icons\icon.ico"
 
-VIProductVersion "1.4.5.0"
+VIProductVersion "1.4.6.0"
 VIAddVersionKey /LANG=1033 "ProductName" "ZHub"
-VIAddVersionKey /LANG=1033 "ProductVersion" "1.4.5"
-VIAddVersionKey /LANG=1033 "FileVersion" "1.4.5.0"
-VIAddVersionKey /LANG=1033 "FileDescription" "ZHub 1.4.5 Setup"
+VIAddVersionKey /LANG=1033 "ProductVersion" "1.4.6"
+VIAddVersionKey /LANG=1033 "FileVersion" "1.4.6.0"
+VIAddVersionKey /LANG=1033 "FileDescription" "ZHub 1.4.6 Setup"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "ZHub contributors"
 
 !define MUI_ABORTWARNING
@@ -280,6 +280,7 @@ resource_done:
   FileClose $1
   StrCmp $2 "ZHub 1.0.3-preview for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.1.3 for Windows 10/11 x64$\r$\n" confirm
+  StrCmp $2 "ZHub 1.4.6 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.4.5 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.4.4 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.4.3 for Windows 10/11 x64$\r$\n" confirm
@@ -297,6 +298,7 @@ resource_done:
   StrCmp $2 "ZHub 1.1 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.0.3-preview for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.1.3 for Windows 10/11 x64$\n" confirm
+  StrCmp $2 "ZHub 1.4.6 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.4.5 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.4.4 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.4.3 for Windows 10/11 x64$\n" confirm
@@ -421,8 +423,8 @@ install_runtime:
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   Delete "$SMPROGRAMS\Маршрутизация.lnk"
   CreateShortCut "$SMPROGRAMS\ZHub.lnk" "$INSTDIR\zhub.exe"
-  WriteRegStr HKCU "${ARP}" "DisplayName" "ZHub 1.4.5"
-  WriteRegStr HKCU "${ARP}" "DisplayVersion" "1.4.5"
+  WriteRegStr HKCU "${ARP}" "DisplayName" "ZHub 1.4.6"
+  WriteRegStr HKCU "${ARP}" "DisplayVersion" "1.4.6"
   WriteRegStr HKCU "${ARP}" "DisplayIcon" "$INSTDIR\zhub.exe"
   WriteRegStr HKCU "${ARP}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${ARP}" "UninstallString" '"$INSTDIR\Uninstall.exe"'

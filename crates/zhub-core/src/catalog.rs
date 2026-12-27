@@ -1082,6 +1082,14 @@ pub fn builtin_catalog() -> Vec<ServiceCatalogItem> {
     services
 }
 
+pub(crate) fn synced_flowseal_id(id: &str, strategies: &[StrategyItem]) -> Option<String> {
+    let builtin = builtin_strategies().iter().find(|entry| entry.id == id)?;
+    let stem = builtin.name.strip_prefix("Flowseal: ")?;
+    let slug = crate::zapret_config::slugify_strategy_name(stem).ok()?;
+    let synced = format!("custom-flowseal-{slug}");
+    strategies.iter().any(|s| s.id == synced && s.engine == "zapret2").then_some(synced)
+}
+
 pub fn list_strategies(custom_dir: Option<&Path>) -> Vec<StrategyItem> {
     let builtins = builtin_strategies();
     let mut items = Vec::with_capacity(builtins.len());
@@ -1358,7 +1366,9 @@ pub fn ensure_fake_bins_extracted(target_dir: &Path) -> ZhubResult<()> {
                 continue;
             }
             let dest = target_dir.join(name);
-            ensure_runtime_asset(&dest, file.contents())?;
+            crate::platform::FileChanges::apply(|changes| {
+                ensure_runtime_asset(changes, &dest, file.contents())
+            })?;
         }
     }
     Ok(())
@@ -1366,20 +1376,31 @@ pub fn ensure_fake_bins_extracted(target_dir: &Path) -> ZhubResult<()> {
 
 // An interrupted extraction can leave an empty file. Only repair bundled
 // runtime files: empty lists are valid and nonempty files may be customized.
-fn ensure_runtime_asset(dest: &Path, bundled: &[u8]) -> ZhubResult<()> {
+fn ensure_runtime_asset(changes: &mut crate::platform::FileChanges, dest: &Path, bundled: &[u8]) -> ZhubResult<()> {
     match std::fs::symlink_metadata(dest) {
         Ok(meta) if !meta.is_file() || meta.len() != 0 => return Ok(()),
         Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(ZhubError::Io(e)),
     }
-    crate::platform::atomic_write_bytes(dest, bundled, false)
+    changes.write(dest, bundled)
 }
 
 pub fn ensure_zapret2_assets_extracted(
     lua_dir: &Path,
     lists_dir: &Path,
     fake_dir: &Path,
+) -> ZhubResult<()> {
+    crate::platform::FileChanges::apply(|changes| {
+        install_zapret2_assets(lua_dir, lists_dir, fake_dir, changes)
+    })
+}
+
+pub(crate) fn install_zapret2_assets(
+    lua_dir: &Path,
+    lists_dir: &Path,
+    fake_dir: &Path,
+    changes: &mut crate::platform::FileChanges,
 ) -> ZhubResult<()> {
     std::fs::create_dir_all(lua_dir)?;
     std::fs::create_dir_all(lists_dir)?;
@@ -1393,7 +1414,7 @@ pub fn ensure_zapret2_assets_extracted(
             continue;
         }
         let dest = lua_dir.join(name);
-        ensure_runtime_asset(&dest, file.contents())?;
+        ensure_runtime_asset(changes, &dest, file.contents())?;
     }
 
     for file in ZAPRET2_LISTS_DIR.files() {
@@ -1407,7 +1428,7 @@ pub fn ensure_zapret2_assets_extracted(
         match std::fs::symlink_metadata(&dest) {
             Ok(_) => continue,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                std::fs::write(&dest, file.contents())?;
+                changes.write(&dest, file.contents())?;
             }
             Err(e) => return Err(ZhubError::Io(e)),
         }
@@ -1418,7 +1439,7 @@ pub fn ensure_zapret2_assets_extracted(
         match std::fs::symlink_metadata(&dest) {
             Ok(_) => continue,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                std::fs::write(&dest, b"")?;
+                changes.write(&dest, b"")?;
             }
             Err(e) => return Err(ZhubError::Io(e)),
         }
@@ -1432,7 +1453,7 @@ pub fn ensure_zapret2_assets_extracted(
             continue;
         }
         let dest = fake_dir.join(name);
-        ensure_runtime_asset(&dest, file.contents())?;
+        ensure_runtime_asset(changes, &dest, file.contents())?;
     }
 
     Ok(())

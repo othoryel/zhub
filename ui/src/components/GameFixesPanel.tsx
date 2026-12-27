@@ -426,6 +426,7 @@ export function GameFixesPanel() {
     gs.ipset_mode === 'none' &&
     gs.enabled_fixes.length === 0 &&
     gs.youtube_ws_mode === 'disabled' &&
+    gs.active_discord_udp_fake === 'ACTIVE_DISCORD_UDP.bin' &&
     activeGameProfile === 'default' &&
     twitchMode === 'off';
 
@@ -463,17 +464,6 @@ export function GameFixesPanel() {
     setBusyResetAll(true);
     try {
       await applyGameScenario('normal');
-      if (
-        gs.youtube_ws_mode !== 'disabled' ||
-        gs.active_discord_udp_fake !== 'ACTIVE_DISCORD_UDP.bin' ||
-        activeGameProfile !== 'default'
-      ) {
-        await updateGameSettings({
-          youtube_ws_mode: 'disabled',
-          active_discord_udp_fake: 'ACTIVE_DISCORD_UDP.bin',
-          game_profile: 'default',
-        });
-      }
     } finally {
       setBusyResetAll(false);
     }

@@ -379,6 +379,12 @@ export const extrasApi = {
       gs.game_filter_mode = 'disabled';
       gs.ipset_mode = 'none';
       gs.enabled_fixes = [];
+      gs.active_discord_udp_fake = 'ACTIVE_DISCORD_UDP.bin';
+      gs.game_profile = 'default';
+      gs.youtube_ws_mode = 'disabled';
+      gs.twitch_1080p_mode = 'off';
+      gs.twitch_sni_active_ip = null;
+      gs.twitch_sni_last_ms = null;
       gs.active_game_udp_fake = 'ACTIVE_GAME_UDP.bin';
     } else if (scenario === 'faceit_eu') {
       gs.game_filter_mode = 'udp';

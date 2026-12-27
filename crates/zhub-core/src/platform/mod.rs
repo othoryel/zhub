@@ -986,6 +986,64 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8], secret: bool) -> ZhubResult
     atomic_write_bytes_inner(path, bytes, mode, secret)
 }
 
+/// Revert completed writes if a later step fails. Only for manager-owned
+/// regular files, with the caller holding the operation lock.
+#[derive(Default)]
+pub(crate) struct FileChanges(Vec<(PathBuf, Option<(Vec<u8>, u32)>)>);
+
+impl FileChanges {
+    pub(crate) fn apply<T>(operation: impl FnOnce(&mut Self) -> ZhubResult<T>) -> ZhubResult<T> {
+        let mut files = Self::default();
+        let result = operation(&mut files);
+        files.finish(result)
+    }
+
+    pub(crate) fn finish<T>(self, result: ZhubResult<T>) -> ZhubResult<T> {
+        let files = self;
+        let error = match result {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let mut failures = Vec::new();
+        for (path, old) in files.0.into_iter().rev() {
+            let result = match old {
+                Some((bytes, mode)) => atomic_write_bytes_inner(&path, &bytes, mode, true),
+                None => fs::remove_file(&path).map_err(ZhubError::from),
+            };
+            if let Err(e) = result {
+                failures.push(format!("{}: {e}", path.display()));
+            }
+        }
+        if failures.is_empty() {
+            Err(error)
+        } else {
+            Err(ZhubError::Platform(format!("{error}; rollback failed: {}", failures.join(", "))))
+        }
+    }
+
+    pub(crate) fn change(&mut self, path: &Path, write: impl FnOnce() -> ZhubResult<()>) -> ZhubResult<()> {
+        let old = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                #[cfg(unix)]
+                let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777;
+                #[cfg(not(unix))]
+                let mode = 0o644;
+                Some((fs::read(path)?, mode))
+            }
+            Ok(_) => return Err(ZhubError::Platform(format!("Not a regular file: {}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        write()?;
+        self.0.push((path.to_owned(), old));
+        Ok(())
+    }
+
+    pub(crate) fn write(&mut self, path: &Path, bytes: &[u8]) -> ZhubResult<()> {
+        self.change(path, || atomic_write_bytes(path, bytes, false))
+    }
+}
+
 pub fn atomic_write_executable_bytes(path: &Path, bytes: &[u8]) -> ZhubResult<()> {
     atomic_write_bytes_inner(path, bytes, 0o755, true)
 }
@@ -1125,3 +1183,10 @@ pub use conflicts::*;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test,windows))]
+pub(crate) fn review_finished_child()->VpnProcessGuard {
+    let mut child=std::process::Command::new("cmd.exe").args(["/d","/c","exit 0"]).spawn().unwrap();
+    child.wait().unwrap();
+    VpnProcessGuard {child:Some(child),job_handle:0,awg_binary:None,awg_tunnel:None}
+}

@@ -375,6 +375,7 @@ impl SubProxyManager {
     }
 
     pub async fn ensure_running(&self) -> ZhubResult<u16> {
+        let mut guard = self.listener.lock().await;
         let (desired_port, allow_lan, has_entries) = {
             let cfg = self.config.read().await;
             let port = if cfg.port == 0 {
@@ -385,7 +386,6 @@ impl SubProxyManager {
             (port, cfg.allow_lan, !cfg.entries.is_empty())
         };
 
-        let mut guard = self.listener.lock().await;
         if !has_entries {
             if let Some(running) = guard.take() {
                 let _ = running.shutdown_tx.send(true);
@@ -408,6 +408,13 @@ impl SubProxyManager {
         let bind_host = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
         let listener = bind_first_available(bind_host, desired_port).await?;
         let actual_port = listener.local_addr()?.port();
+        // External clients keep the issued URL across restarts.
+        if actual_port != desired_port {
+            self.mutate_and_save_config(|cfg| {
+                cfg.port = actual_port;
+                Ok(())
+            }).await?;
+        }
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let config_arc = Arc::clone(&self.config);
         let cache_arc = Arc::clone(&self.cache);
@@ -2317,5 +2324,31 @@ mod tests {
         assert_eq!(lookup("hwid-old", "https://example.com/sub"), Some(b"old-body".as_slice()));
         assert_eq!(lookup("hwid-new", "https://example.com/sub"), None);
         assert_eq!(lookup("hwid-old", "https://example.com/other"), None);
+    }
+
+    #[tokio::test]
+    async fn fallback_port_survives_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("proxy.json");
+        let mgr = SubProxyManager::new(p.clone());
+        let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = busy.local_addr().unwrap().port();
+        mgr.config.write().await.port = port;
+        let created = mgr
+            .create_proxy("https://sub.example.com/sub/test".into(), None, None)
+            .await
+            .unwrap();
+        let served = created.status.port;
+        assert_ne!(served, port);
+        drop(busy);
+        let running = mgr.listener.lock().await.take().unwrap();
+        running.shutdown_tx.send(true).unwrap();
+        running.join_handle.await.unwrap();
+        drop(mgr);
+        let reopened = SubProxyManager::new(p);
+        let next = reopened.status().await;
+        assert_eq!(next.entries[0].id, created.entry.id);
+
+        assert_eq!(next.port, served);
     }
 }

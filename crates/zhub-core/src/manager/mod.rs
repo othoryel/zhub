@@ -244,6 +244,7 @@ enum ZapretStart {
 
 struct VpnStart {
     scan_proxy: Option<String>,
+    route_check_proxy: Option<String>,
     id: String,
     name: String,
     kind: String,
@@ -378,17 +379,17 @@ impl AppManager {
         state.undo_available = false;
         state.catalog = catalog::builtin_catalog();
         state.strategies = catalog::list_strategies(Some(&paths.custom_strategies_dir));
+        Self::remap_synced_strategies(&mut state);
         state.game_fixes_catalog = game_fixes::builtin_game_fixes();
         state.available_fakes = game_fixes::list_available_fakes(&paths.fake_dir);
         // Fallback defaults are for display only until the original file is recovered.
         if state_load_error.is_none() {
-            let exclude_existing = game_fixes::read_user_exclude_domains(&paths);
-            if let Ok(loaded_cnt) = game_fixes::apply_game_settings_to_disk(
+            if let Ok(loaded_cnt) = game_fixes::try_read_user_excludes(&paths).and_then(|exclude_existing| game_fixes::apply_game_settings_to_disk(
                 &paths,
                 &state.game_settings,
                 &state.custom_domains,
                 &exclude_existing,
-            ) {
+            )) {
                 state.game_settings.ipset_entries_count = loaded_cnt;
             }
         }
@@ -1236,6 +1237,24 @@ impl AppManager {
         self.write_persisted_state_unlocked(&target)
     }
 
+    // Configuration edits can be abandoned on write failure, unlike runtime
+    // observations (for example a stopped child) in mutate_and_persist.
+    fn commit_config_state(&self, edit: impl FnOnce(&mut AppState)) -> ZhubResult<AppState> {
+        self.require_profile_store_ready()?;
+        let _save = self.save_lock.lock().expect("save lock");
+        let mut current = self.state.write().expect("state lock");
+        let mut next = current.clone();
+        edit(&mut next);
+        normalize_site_state(&mut next);
+        next.tg_proxy = self.tg_proxy.status(&next.tg_proxy.settings);
+        next.revision = next.revision.saturating_add(1);
+        self.write_persisted_state_unlocked(&next)?;
+        *current = next.clone();
+        drop(current);
+        let _ = self.events.send(AppEvent::StateChanged(Box::new(next.clone())));
+        Ok(next)
+    }
+
     fn mutate_and_persist<F>(&self, f: F) -> ZhubResult<AppState>
     where
         F: FnOnce(&mut AppState),
@@ -1385,7 +1404,7 @@ impl AppManager {
             let _ = self.mutate_and_persist(|st| st.zapret_install = install);
             return Err(ZhubError::NotFound(format!("Install {engine} before enabling Zapret")));
         }
-        let exclude = game_fixes::read_user_exclude_domains(&self.paths);
+        let exclude = game_fixes::try_read_user_excludes(&self.paths)?;
         game_fixes::apply_game_settings_to_disk(&self.paths, &state.game_settings, &state.custom_domains, &exclude)?;
         if engine == "zapret2" {
             zapret_config::compile_zapret2_args_with_options(
@@ -1527,6 +1546,7 @@ impl AppManager {
             None
         };
         let mut scan_proxy = None;
+        let mut route_check_proxy = None;
         let mut live_routes = None;
         let masque = if profile.kind == "masque" {
             Some(crate::masque::prepare(&self.paths, &mut profile).await?)
@@ -1542,9 +1562,12 @@ impl AppManager {
             let (mut cfg, mut scope) = if combined {
                 let (mut cfg, scope) = crate::combined::prepare(&profile, vec![], domains.clone(), &fallback).await?;
                 scan_proxy = Some(crate::combined::add_scan_listener(&mut cfg)?);
+                route_check_proxy = Some(crate::combined::add_route_check_listener(&mut cfg)?);
                 (cfg, Some(scope))
             } else {
-                (crate::combined::vpn_only(&profile, vec![], domains.clone(), &fallback)?, None)
+                let mut cfg = crate::combined::vpn_only(&profile, vec![], domains.clone(), &fallback)?;
+                route_check_proxy = Some(crate::combined::add_route_check_listener(&mut cfg)?);
+                (cfg, None)
             };
             if let Some(tunnel) = &masque {
                 tunnel.exclude(&mut cfg)?;
@@ -1552,10 +1575,8 @@ impl AppManager {
                     sc.add_peers(tunnel.peer_ips());
                 }
             } else if profile.kind != "local-split" && awg_obf.is_none() && profile.awg_junk.is_none() && !cfg!(test) {
-                // Pre-resolve and exclude VPN server IPs from TUN route table + pin
-                // hostnames in sing-box's hosts resolver so Linux strict_route /
-                // systemd-resolved never loops Hysteria2/QUIC/VPN peer traffic.
-                let _ = crate::combined::pin_and_exclude_vpn_peers(&mut cfg).await;
+                // Resolve before enabling TUN, without excluding shared CDN IPs.
+                let _ = crate::combined::pin_vpn_peers(&mut cfg).await;
             }
             #[cfg(all(target_os = "linux", not(test)))]
             if platform::find_singbox(&self.paths)
@@ -1611,6 +1632,7 @@ impl AppManager {
         };
         Ok(VpnStart {
             scan_proxy,
+            route_check_proxy,
             id: profile.id.clone(), name: profile.name.clone(), kind: profile.kind.clone(),
             path, bytes: zeroize::Zeroizing::new(bytes), scope, live_routes,
             masque,
@@ -1621,6 +1643,15 @@ impl AppManager {
 
     fn scan_proxy(&self) -> Option<String> {
         self.running_vpn.read().expect("runtime lock").as_ref()?.scan_proxy.clone()
+    }
+
+    fn route_check_proxy(&self) -> Option<String> {
+        self.running_vpn
+            .read()
+            .expect("runtime lock")
+            .as_ref()?
+            .route_check_proxy
+            .clone()
     }
 
     fn capture_scope(&self) -> Option<crate::combined::CaptureScope> {
@@ -1812,6 +1843,7 @@ impl AppManager {
                 self.winws_guard.lock().await.as_mut().is_some_and(|p| p.exited())
             };
             if exited {
+                if mode == "vpn" { self.cleanup_runtime_vpn_configs(); }
                 *self.winws_guard.lock().await = None;
                 *self.vpn_guard.lock().await = None;
                 *self.running_vpn.write().expect("runtime lock") = None;
@@ -1854,6 +1886,7 @@ impl AppManager {
         *self.winws_guard.lock().await = None;
         *self.vpn_guard.lock().await = None;
         *self.running_vpn.write().expect("runtime lock") = None;
+        self.cleanup_runtime_vpn_configs();
         self.mutate_and_persist(|st| {
             clear_session(st);
             st.busy.clear();
@@ -1950,6 +1983,9 @@ impl AppManager {
             // Drop only the children of this attempt. Never start the old tunnel alongside a failed one.
             *self.winws_guard.lock().await = None;
             *self.vpn_guard.lock().await = None;
+            // A failed launch can already have staged credentials. Rollback
+            // writes its own config, possibly for a different tunnel type.
+            self.cleanup_runtime_vpn_configs();
             let rollback_zapret = if prev.zapret_active { previous_zapret.as_ref().or(zapret.as_ref()) } else { None };
             let restored = prev.mode != "off"
                 && (!prev.zapret_active || rollback_zapret.is_some())
@@ -1960,6 +1996,7 @@ impl AppManager {
             } else {
                 *self.winws_guard.lock().await = None;
                 *self.vpn_guard.lock().await = None;
+                self.cleanup_runtime_vpn_configs();
             }
             let _ = self.mutate_and_persist(|st| {
                 if !restored {
@@ -2018,12 +2055,22 @@ impl AppManager {
         hoisted_install: Option<(bool, bool)>,
     ) -> ZhubResult<()> {
         let raw = catalog::read_strategy_text(strategy_id, Some(&self.paths.custom_strategies_dir))?;
+        self.apply_strategy_text(strategy_id, game_settings, hoisted_install, raw).await
+    }
+
+    async fn apply_strategy_text(
+        &self,
+        strategy_id: &str,
+        game_settings: &GameSettings,
+        hoisted_install: Option<(bool, bool)>,
+        raw: String,
+    ) -> ZhubResult<()> {
         let engine = self.strategy_engine_for(strategy_id, &raw);
         self.ensure_no_foreign_zapret().await?;
 
         if hoisted_install.is_none() {
             let custom_domains = self.state.read().expect("state lock").custom_domains.clone();
-            let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
+            let exclude_domains = game_fixes::try_read_user_excludes(&self.paths)?;
             game_fixes::apply_game_settings_to_disk(
                 &self.paths,
                 game_settings,
@@ -2411,11 +2458,13 @@ impl AppManager {
                 };
             }
         };
-        let snapshot = if custom_domains_updated.is_some() {
-            self.commit_watchlist(&[], update)?
-        } else {
-            self.mutate_and_persist(update)?
-        };
+        let result = self.commit_watchlist(&[], update);
+        #[cfg(not(test))]
+        if autostart_changed && result.is_err() {
+            let st = self.state.read().expect("state lock");
+            platform::set_autostart(st.autostart, st.start_minimized)?;
+        }
+        let snapshot = result?;
 
         if schedule_touched {
             self.schedule_notify.notify_one();

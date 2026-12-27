@@ -120,7 +120,7 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 fn truncate_name(name: &str) -> String {
-    name.chars().take(100).collect()
+    name.chars().take(100).collect::<String>().trim_end().to_owned()
 }
 
 fn strip_ipv6_brackets(host: &str) -> &str {

@@ -36,6 +36,24 @@ export function processKey(value: string, linux: boolean, _combined = false): st
   return clean.replaceAll('/', '\\').toLowerCase();
 }
 
+export const PROTECTED_PROCESSES = [
+  'zhub',
+  'zhub-daemon',
+  'sing-box',
+  'winws',
+  'winws2',
+  'nfqws',
+  'nfqws2',
+] as const;
+
+export function isProtectedProcess(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const base = trimmed.split(/[\\/]/).pop() ?? trimmed;
+  const stem = base.replace(/\.exe$/i, '').toLowerCase();
+  return (PROTECTED_PROCESSES as readonly string[]).includes(stem);
+}
+
 export function validProcess(raw: string, linux: boolean): boolean {
   const name = raw.trim();
   if (!name || name === '.' || name === '..' || new TextEncoder().encode(name).length > 512 ||

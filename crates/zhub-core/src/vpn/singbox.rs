@@ -174,6 +174,7 @@ pub fn build_singbox_config(
         json!({ "inbound": ["hub-check"], "action": "route", "outbound": "vpn" }),
         json!({ "action": "sniff", "timeout": "100ms" }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
+        crate::combined::protected_process_route_rule("direct"),
         json!({ "ip_is_private": true, "action": "route", "outbound": "direct" }),
     ];
 
@@ -184,11 +185,17 @@ pub fn build_singbox_config(
                 format!("invalid app route: {:?}", rule.route),
             ));
         }
+        if crate::combined::is_protected_process(&rule.process) {
+            continue;
+        }
         let Some((key, normalized_process)) =
             normalize_rule_process_for_platform(&rule.process, cfg!(target_os = "linux"))
         else {
             continue;
         };
+        if crate::combined::is_protected_process(&normalized_process) {
+            continue;
+        }
         let mut obj = Map::new();
         obj.insert(key.to_string(), json!([normalized_process]));
         obj.insert("action".to_string(), json!("route"));
@@ -242,6 +249,7 @@ pub fn build_singbox_config(
     let mut route = Map::new();
     route.insert("rules".to_string(), Value::Array(route_rules));
     route.insert("final".to_string(), json!(default_route));
+    route.insert("find_process".to_string(), json!(true));
     route.insert("default_domain_resolver".to_string(), json!("bootstrap"));
     if let Some(name) = iface {
         route.insert("default_interface".to_string(), json!(name));
@@ -271,6 +279,7 @@ pub fn build_singbox_config(
         "inbound": ["hub-check"],
         "server": "dns"
     });
+    let protected_dns_rule = crate::combined::protected_process_dns_rule();
     let bootstrap_dns = json!({ "type": "local", "tag": "bootstrap" });
     cfg.insert(
         "dns".to_string(),
@@ -279,7 +288,7 @@ pub fn build_singbox_config(
                 primary_dns,
                 bootstrap_dns
             ],
-            "rules": [hub_check_dns_rule],
+            "rules": [hub_check_dns_rule, protected_dns_rule],
             "final": dns_final
         }),
     );

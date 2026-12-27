@@ -539,3 +539,16 @@ test('VPN page renders Favorites group at top and Home shows calm split-tunnelin
   assert.ok(homeHtml.includes('Раздельная маршрутизация'), 'Home should render calm split-tunneling info');
   assert.ok(!homeHtml.includes('Направить трафик по умолчанию через VPN'), 'Home must not show one-click switch button when VPN rules exist');
 });
+
+test('AppsPage locks protected ZHub processes to Always direct without route selector', async () => {
+  const state = structuredClone(sample);
+  state.combined_rules = [{ process: 'zhub.exe', route: 'direct' }];
+  const ruHtml = await render('Apps', 'ru', state);
+  assert.ok(ruHtml.includes('Всегда напрямую'), 'RU locked badge should render for zhub.exe');
+  assert.ok(!ruHtml.includes('role="radiogroup" aria-label="zhub.exe"'), 'zhub.exe must not render route selector');
+  assert.ok(!ruHtml.includes('Set VPN for zhub.exe'), 'zhub.exe must not appear in Direct exceptions action list');
+
+  const enHtml = await render('Apps', 'en', state);
+  assert.ok(enHtml.includes('Always direct'), 'EN locked badge should render for zhub.exe');
+  assert.ok(!enHtml.includes('role="radiogroup" aria-label="zhub.exe"'), 'zhub.exe must not render route selector in EN');
+});

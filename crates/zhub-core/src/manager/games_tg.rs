@@ -144,6 +144,26 @@ where
 }
 
 impl AppManager {
+    fn commit_game_settings(
+        &self,
+        mut settings: GameSettings,
+        domains: &[String],
+        edit: impl FnOnce(&mut AppState),
+    ) -> ZhubResult<AppState> {
+        let excludes = game_fixes::try_read_user_excludes(&self.paths)?;
+        platform::FileChanges::apply(|files| {
+            settings.ipset_entries_count = game_fixes::apply_game_settings_in(
+                files, &self.paths, &settings, domains, &excludes,
+            )?;
+            let fakes = game_fixes::list_available_fakes(&self.paths.fake_dir);
+            self.commit_config_state(|st| {
+                st.game_settings = settings;
+                st.available_fakes = fakes;
+                edit(st);
+            })
+        })
+    }
+
     pub async fn update_game_settings(&self, patch: GameSettingsPatch) -> ZhubResult<AppState> {
         let _op = self.op_lock.lock().await;
 
@@ -235,19 +255,8 @@ impl AppManager {
             next_settings.custom_game_exclude_ips = dedup_strings(normalized);
         }
 
-        let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
-        let loaded_cnt = game_fixes::apply_game_settings_to_disk(
-            &self.paths,
-            &next_settings,
-            &custom_domains,
-            &exclude_domains,
-        )?;
-        next_settings.ipset_entries_count = loaded_cnt;
-        let available_fakes = game_fixes::list_available_fakes(&self.paths.fake_dir);
-
-        let updated = self.mutate_and_persist(|st| {
-            st.game_settings = next_settings.clone();
-            st.available_fakes = available_fakes;
+        let updated = self.commit_game_settings(next_settings, &custom_domains, |st| {
+            let next_settings = st.game_settings.clone();
             push_history(
                 st,
                 "config",
@@ -346,19 +355,7 @@ impl AppManager {
             next_settings.enabled_fixes.retain(|id| id != &fix.id);
         }
 
-        let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
-        let loaded_cnt = game_fixes::apply_game_settings_to_disk(
-            &self.paths,
-            &next_settings,
-            &custom_domains,
-            &exclude_domains,
-        )?;
-        next_settings.ipset_entries_count = loaded_cnt;
-        let available_fakes = game_fixes::list_available_fakes(&self.paths.fake_dir);
-
-        let updated = self.mutate_and_persist(|st| {
-            st.game_settings = next_settings.clone();
-            st.available_fakes = available_fakes;
+        let updated = self.commit_game_settings(next_settings, &custom_domains, |st| {
             push_history(
                 st,
                 "config",
@@ -399,26 +396,10 @@ impl AppManager {
         next_settings.ipset_mode = "loaded".to_string();
         next_settings.ipset_updated_at = Some(now_unix_secs());
 
-        let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
-        let loaded_cnt = match game_fixes::apply_game_settings_to_disk(
-            &self.paths,
-            &next_settings,
-            &custom_domains,
-            &exclude_domains,
-        ) {
-            Ok(cnt) => cnt,
-            Err(err) => {
-                self.emit_ephemeral(|st| {
-                    st.busy = String::new();
-                });
-                return Err(err);
-            }
-        };
-        next_settings.ipset_entries_count = loaded_cnt.max(downloaded_count);
-
-        let updated = match self.mutate_and_persist(|st| {
-            st.busy = String::new();
-            st.game_settings = next_settings.clone();
+        let updated = match self.commit_game_settings(next_settings, &custom_domains, |st| {
+            st.busy.clear();
+            let loaded_cnt = st.game_settings.ipset_entries_count;
+            st.game_settings.ipset_entries_count = loaded_cnt.max(downloaded_count);
             push_history(
                 st,
                 "config",
@@ -443,6 +424,15 @@ impl AppManager {
         updater::check_strategy_updates(&self.paths).await
     }
 
+    pub(super) fn remap_synced_strategies(st: &mut AppState) {
+        for id in std::iter::once(&mut st.active_strategy).chain(&mut st.favorite_strategies) {
+            if let Some(synced) = catalog::synced_flowseal_id(id, &st.strategies) {
+                *id = synced;
+            }
+        }
+        st.favorite_strategies = dedup_strings(std::mem::take(&mut st.favorite_strategies));
+    }
+
     pub async fn sync_upstream_strategies(
         &self,
         filenames: Vec<String>,
@@ -453,6 +443,7 @@ impl AppManager {
         let refreshed = catalog::list_strategies(Some(&self.paths.custom_strategies_dir));
         let state = self.mutate_and_persist(|st| {
             st.strategies = refreshed;
+            Self::remap_synced_strategies(st);
             if added > 0 || updated > 0 {
                 push_history(
                     st,
@@ -581,17 +572,7 @@ impl AppManager {
             next_settings.custom_game_exclude_ips.push(cidr.clone());
         }
 
-        let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
-        let loaded_cnt = game_fixes::apply_game_settings_to_disk(
-            &self.paths,
-            &next_settings,
-            &custom_domains,
-            &exclude_domains,
-        )?;
-        next_settings.ipset_entries_count = loaded_cnt;
-
-        let updated = self.mutate_and_persist(|st| {
-            st.game_settings = next_settings.clone();
+        let updated = self.commit_game_settings(next_settings, &custom_domains, |st| {
             push_history(
                 st,
                 "config",
@@ -638,17 +619,7 @@ impl AppManager {
             entry != &trimmed && normalized_alt.as_deref() != Some(entry.as_str())
         });
 
-        let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
-        let loaded_cnt = game_fixes::apply_game_settings_to_disk(
-            &self.paths,
-            &next_settings,
-            &custom_domains,
-            &exclude_domains,
-        )?;
-        next_settings.ipset_entries_count = loaded_cnt;
-
-        let updated = self.mutate_and_persist(|st| {
-            st.game_settings = next_settings.clone();
+        let updated = self.commit_game_settings(next_settings, &custom_domains, |st| {
             push_history(
                 st,
                 "config",
@@ -1045,6 +1016,28 @@ impl AppManager {
         }
     }
 
+    async fn commit_geo_change(
+        &self,
+        remove: bool,
+        replacement: Option<(std::net::IpAddr, &[&str])>,
+        commit: impl FnOnce() -> ZhubResult<AppState>,
+    ) -> ZhubResult<AppState> {
+        #[cfg(test)]
+        let hosts = self.paths.config_dir.join("test-hosts");
+        #[cfg(not(test))]
+        let hosts = crate::twitch_1080p::system_hosts_path();
+        let saved = if let Some((ip, domains)) = replacement {
+            crate::twitch_1080p::with_hosts_entry(&hosts, ip, domains, commit)?
+        } else if remove {
+            crate::twitch_1080p::without_hosts_entry(&hosts, commit)?
+        } else {
+            return commit();
+        };
+        #[cfg(not(test))]
+        crate::twitch_1080p::flush_dns_cache_async().await;
+        Ok(saved)
+    }
+
     pub async fn set_twitch_1080p_mode(
         &self,
         mode: String,
@@ -1082,12 +1075,8 @@ impl AppManager {
         match effective_mode.as_str() {
             "off" => {
                 let quiet_selection_update = prev_mode == "off" && services.is_some() && custom_trimmed.is_empty();
-                if !quiet_selection_update {
-                    crate::twitch_1080p::remove_hosts_entry()?;
-                    crate::twitch_1080p::flush_dns_cache_async().await;
-                }
                 let running = self.running_vpn.read().expect("runtime lock").clone();
-                self.mutate_and_persist(|st| {
+                let commit = || self.commit_profile_update(None, |st| {
                     st.domain_rules
                         .retain(|r| r.source != crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE);
                     st.game_settings.twitch_1080p_mode = "off".to_string();
@@ -1107,35 +1096,30 @@ impl AppManager {
                     if !quiet_selection_update {
                         push_history(st, "config", "Disabled geo-bypass mode", true);
                     }
-                })
+                });
+                self.commit_geo_change(!quiet_selection_update, None, commit).await
             }
             "vpn" => {
-                if prev_mode == "sni_proxy" {
-                    crate::twitch_1080p::remove_hosts_entry()?;
-                    crate::twitch_1080p::flush_dns_cache_async().await;
-                }
                 let running = self.running_vpn.read().expect("runtime lock").clone();
-                self.mutate_and_persist(|st| {
-                    st.domain_rules
-                        .retain(|r| r.source != crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE);
-                    for domain in &active_domains {
-                        if !st
-                            .domain_rules
-                            .iter()
-                            .any(|r| r.domain_suffix.eq_ignore_ascii_case(domain))
-                        {
-                            st.domain_rules.push(DomainRouteRule {
-                                domain_suffix: (*domain).to_string(),
-                                route: "vpn".to_string(),
-                                source: crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE.to_string(),
-                            });
-                        }
+                let mut rules = self.state.read().expect("state lock").domain_rules.clone();
+                rules.retain(|r| r.source != crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE);
+                for domain in &active_domains {
+                    if !rules.iter().any(|r| r.domain_suffix.eq_ignore_ascii_case(domain)) {
+                        rules.push(DomainRouteRule {
+                            domain_suffix: (*domain).to_string(),
+                            route: "vpn".to_string(),
+                            source: crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE.to_string(),
+                        });
                     }
+                }
+                // Validate the final set before touching hosts or committing settings.
+                let rules = crate::combined::validate_domain_rules(rules)?;
+                let commit = || self.commit_profile_update(None, |st| {
+                    st.domain_rules = rules;
                     st.game_settings.twitch_1080p_mode = "vpn".to_string();
                     st.game_settings.geo_services = active_bundles.clone();
                     st.game_settings.twitch_sni_active_ip = None;
                     st.game_settings.twitch_sni_last_ms = None;
-                    crate::combined::sort_domain_rules(&mut st.domain_rules);
                     st.combined_pending = st.mode != "off"
                         && ((!active_domains.is_empty()
                             && running
@@ -1159,19 +1143,13 @@ impl AppManager {
                             true,
                         );
                     }
-                })
+                });
+                self.commit_geo_change(prev_mode == "sni_proxy", None, commit).await
             }
             "sni_proxy" => {
                 if active_domains.is_empty() {
-                    if prev_mode == "sni_proxy" {
-                        if let Err(err) = crate::twitch_1080p::remove_hosts_entry() {
-                            tracing::warn!("failed to remove geo-bypass SNI hosts block: {err}");
-                        } else {
-                            crate::twitch_1080p::flush_dns_cache_async().await;
-                        }
-                    }
                     let running = self.running_vpn.read().expect("runtime lock").clone();
-                    return self.mutate_and_persist(|st| {
+                    let commit = || self.commit_profile_update(None, |st| {
                         st.domain_rules
                             .retain(|r| r.source != crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE);
                         st.game_settings.twitch_1080p_mode = "sni_proxy".to_string();
@@ -1190,6 +1168,7 @@ impl AppManager {
                             true,
                         );
                     });
+                    return self.commit_geo_change(prev_mode == "sni_proxy", None, commit).await;
                 }
                 let probe = crate::twitch_1080p::find_best_sni_proxy_for_domains(
                     (!custom_trimmed.is_empty()).then_some(custom_trimmed.as_str()),
@@ -1197,10 +1176,8 @@ impl AppManager {
                 )
                 .await?;
                 let ip: std::net::IpAddr = crate::twitch_1080p::parse_sni_ip(&probe.ip)?;
-                crate::twitch_1080p::write_hosts_for_domains(ip, &active_domains)?;
-                crate::twitch_1080p::flush_dns_cache_async().await;
                 let running = self.running_vpn.read().expect("runtime lock").clone();
-                self.mutate_and_persist(|st| {
+                let commit = || self.commit_profile_update(None, |st| {
                     st.domain_rules
                         .retain(|r| r.source != crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE);
                     st.game_settings.twitch_1080p_mode = "sni_proxy".to_string();
@@ -1225,7 +1202,8 @@ impl AppManager {
                         ),
                         true,
                     );
-                })
+                });
+                self.commit_geo_change(false, Some((ip, &active_domains)), commit).await
             }
             _ => unreachable!(),
         }
@@ -1376,17 +1354,11 @@ impl AppManager {
                 next_settings.game_profile = "default".to_string();
                 next_settings.enabled_fixes.clear();
                 next_settings.active_game_udp_fake = "ACTIVE_GAME_UDP.bin".to_string();
-                match crate::twitch_1080p::remove_hosts_entry() {
-                    Ok(()) => {
-                        next_settings.twitch_1080p_mode = "off".to_string();
-                        next_settings.twitch_sni_active_ip = None;
-                        next_settings.twitch_sni_last_ms = None;
-                        crate::twitch_1080p::flush_dns_cache_async().await;
-                    }
-                    Err(err) => {
-                        return Err(err);
-                    }
-                }
+                next_settings.active_discord_udp_fake = "ACTIVE_DISCORD_UDP.bin".into();
+                next_settings.youtube_ws_mode = "disabled".into();
+                next_settings.twitch_1080p_mode = "off".into();
+                next_settings.twitch_sni_active_ip = None;
+                next_settings.twitch_sni_last_ms = None;
             }
             "faceit_eu" => {
                 next_settings.game_filter_mode = "udp".to_string();
@@ -1435,19 +1407,7 @@ impl AppManager {
             _ => unreachable!(),
         }
 
-        let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
-        let loaded_cnt = game_fixes::apply_game_settings_to_disk(
-            &self.paths,
-            &next_settings,
-            &custom_domains,
-            &exclude_domains,
-        )?;
-        next_settings.ipset_entries_count = loaded_cnt;
-        let available_fakes = game_fixes::list_available_fakes(&self.paths.fake_dir);
-
-        let updated = self.mutate_and_persist(|st| {
-            st.game_settings = next_settings.clone();
-            st.available_fakes = available_fakes;
+        let commit = || self.commit_game_settings(next_settings, &custom_domains, |st| {
             if scenario_norm == "normal" {
                 let before = st.domain_rules.len();
                 st.domain_rules
@@ -1462,7 +1422,19 @@ impl AppManager {
                 format!("Applied game scenario: {scenario_norm}"),
                 true,
             );
-        })?;
+        });
+        let updated = if scenario_norm == "normal" {
+            #[cfg(test)]
+            let hosts = self.paths.config_dir.join("test-hosts");
+            #[cfg(not(test))]
+            let hosts = crate::twitch_1080p::system_hosts_path();
+            let saved = crate::twitch_1080p::without_hosts_entry(&hosts, commit)?;
+            #[cfg(not(test))]
+            crate::twitch_1080p::flush_dns_cache_async().await;
+            saved
+        } else {
+            commit()?
+        };
 
         self.restart_zapret_if_active().await?;
         Ok(updated)
@@ -1531,6 +1503,17 @@ impl AppManager {
             next.tele2drive_bridge = tele2drive_bridge;
         }
 
+        self.commit_tg_settings(next, false).await
+    }
+
+    pub async fn regenerate_tg_proxy_secret(&self) -> ZhubResult<AppState> {
+        let _op = self.op_lock.lock().await;
+        let mut next = self.state.read().expect("state lock").tg_proxy.settings.clone();
+        next.secret = tg_proxy::generate_secret_hex();
+        self.commit_tg_settings(next, true).await
+    }
+
+    async fn commit_tg_settings(&self, next: TgProxySettings, regenerate: bool) -> ZhubResult<AppState> {
         self.require_profile_store_ready()?;
         let previous = self
             .state
@@ -1541,7 +1524,7 @@ impl AppManager {
             .clone();
         let was_running = self.tg_proxy.is_running();
 
-        if next.enabled {
+        if next.enabled || (regenerate && was_running) {
             if let Err(err) = self.tg_proxy.start(&next).await {
                 // A wildcard-to-loopback change on the same port may require
                 // releasing the old socket first. Restore it if that failed.
@@ -1562,7 +1545,11 @@ impl AppManager {
             push_history(
                 st,
                 "tg_proxy",
-                format!("Updated TG WS Proxy settings ({host}:{port})"),
+                if regenerate {
+                    "Regenerated TG WS Proxy secret".to_owned()
+                } else {
+                    format!("Updated TG WS Proxy settings ({host}:{port})")
+                },
                 true,
             );
         }) {
@@ -1577,28 +1564,6 @@ impl AppManager {
                 Err(err)
             }
         }
-    }
-
-    pub async fn regenerate_tg_proxy_secret(&self) -> ZhubResult<AppState> {
-        let _op = self.op_lock.lock().await;
-        let mut next = self
-            .state
-            .read()
-            .expect("state lock")
-            .tg_proxy
-            .settings
-            .clone();
-        next.secret = tg_proxy::generate_secret_hex();
-
-        if next.enabled || self.tg_proxy.is_running() {
-            self.tg_proxy.start(&next).await?;
-        }
-
-        self.refresh_tele2drive_status(&next);
-        self.mutate_and_persist(|st| {
-            st.tg_proxy.settings = next;
-            push_history(st, "tg_proxy", "Regenerated TG WS Proxy secret", true);
-        })
     }
 
     pub async fn test_tg_proxy(&self) -> ZhubResult<TgProxyTestReport> {
@@ -1636,7 +1601,7 @@ impl AppManager {
                 .and_then(|parsed| parsed.host_str().map(str::to_string))
                 .unwrap_or_default();
         }
-        let proxy = self.scan_proxy();
+        let proxy = self.route_check_proxy();
         let service = catalog::site_check_plan(&domain, &entry.url, &state.custom_domains);
         let known = service.as_ref().map(|s| s.checks.as_slice()).unwrap_or_default();
         let (resources, probe, control, mut related) = tokio::join!(

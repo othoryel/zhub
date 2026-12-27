@@ -8,7 +8,7 @@ impl AppManager {
             (st.custom_domains.clone(), st.game_settings.clone())
         };
         let custom_domains = state_domains;
-        let exclude_domains = game_fixes::read_user_exclude_domains(&self.paths);
+        let exclude_domains = game_fixes::try_read_user_excludes(&self.paths)?;
 
         if zapret_config::is_zapret2_text(&raw) {
             let win_args = zapret_config::compile_zapret2_args_with_options(
@@ -93,41 +93,32 @@ impl AppManager {
             return Err(ZhubError::Config("Switch to Zapret 1 before saving Zapret 1 rules".into()));
         }
         let custom_domains = dedup_strings(req.custom_domains);
-        game_fixes::write_user_exclude_domains(&self.paths, &req.exclude_domains)?;
-        game_fixes::apply_game_settings_to_disk(
-            &self.paths,
-            &game_settings,
-            &custom_domains,
-            &req.exclude_domains,
-        )?;
-        if engine != "zapret2" {
-            let rendered = render_strategy_config(&req.config, &self.paths)?;
-            platform::atomic_write_bytes(&self.current_config_path(), rendered.as_bytes(), false)?;
-        }
-
+        let rendered = render_strategy_config(&req.config, &self.paths)?;
         let should_restart = req.apply_now && zapret_active;
         if should_restart {
-            let zapret2_raw = if engine == "zapret2" {
-                Some(
-                    std::fs::read_to_string(self.current_zapret2_preset_path())
-                        .map_err(ZhubError::Io)?,
-                )
-            } else {
-                None
-            };
             self.ensure_no_foreign_zapret().await?;
+        }
+        let saved = platform::FileChanges::apply(|files| {
+            files.write(&self.current_config_path(), rendered.as_bytes())?;
+            game_fixes::write_user_excludes_in(files, &self.paths, &req.exclude_domains)?;
+            game_fixes::apply_game_settings_in(
+                files, &self.paths, &game_settings, &custom_domains, &req.exclude_domains,
+            )?;
+            self.commit_config_state(|st| {
+                st.custom_domains = custom_domains;
+                push_history(st, "config", "Saved Zapret configuration", true);
+            })
+        })?;
+
+        if should_restart {
             let mut guard = self.winws_guard.lock().await;
             platform::stop_zapret_process(&mut guard, &self.paths)?;
-            let start_res = if let Some(ref raw) = zapret2_raw {
-                platform::start_zapret2_scoped(&self.paths, raw, &game_settings, self.capture_scope().as_ref())
-            } else {
-                platform::start_zapret_scoped(
-                    &self.paths,
-                    &req.config,
-                    self.capture_scope().as_ref(),
-                    Some((&active_strategy, &game_settings)),
-                )
-            };
+            let start_res = platform::start_zapret_scoped(
+                &self.paths,
+                &req.config,
+                self.capture_scope().as_ref(),
+                Some((&active_strategy, &game_settings)),
+            );
             match start_res {
                 Ok(child) => {
                     *guard = child;
@@ -141,7 +132,6 @@ impl AppManager {
                         .as_mut()
                         .is_some_and(|p| !p.exited());
                     let _ = self.mutate_and_persist(|st| {
-                        st.custom_domains = custom_domains.clone();
                         clear_zapret_mode_after_failure(st, vpn_alive);
                         push_history(st, "config", format!("Failed to restart Zapret after save: {err}"), false);
                     });
@@ -150,22 +140,18 @@ impl AppManager {
             }
         }
 
-        self.mutate_and_persist(|st| {
-            st.custom_domains = custom_domains;
-            push_history(
-                st,
-                "config",
-                if should_restart {
-                    "Saved and applied Zapret configuration"
-                } else {
-                    "Saved Zapret configuration"
-                },
-                true,
-            );
-        })
+        Ok(saved)
+    }
+
+    pub fn create_custom_strategy(&self, name: String, config: ZapretConfig) -> ZhubResult<AppState> {
+        self.store_custom_strategy(name, config, false)
     }
 
     pub fn save_custom_strategy(&self, name: String, config: ZapretConfig) -> ZhubResult<AppState> {
+        self.store_custom_strategy(name, config, true)
+    }
+
+    fn store_custom_strategy(&self, name: String, config: ZapretConfig, overwrite: bool) -> ZhubResult<AppState> {
         let _op = self.op_lock.try_lock().map_err(|_| ZhubError::Busy("Another operation is in progress".into()))?;
         let slug = zapret_config::slugify_strategy_name(&name)?;
         if slug.is_empty() || slug.contains('/') || slug.contains('\\') || slug.contains("..") {
@@ -181,19 +167,19 @@ impl AppManager {
             .paths
             .custom_strategies_dir
             .join(format!("{slug}.config"));
+        if !overwrite && target.try_exists()? {
+            return Err(ZhubError::validation("name", format!("Strategy '{slug}' already exists. Choose another name.")));
+        }
         let previous = read_previous_strategy(&target)?;
-        platform::atomic_write_bytes(&target, rendered.as_bytes(), false)?;
 
-        let refreshed = catalog::list_strategies(Some(&self.paths.custom_strategies_dir));
-        self.mutate_and_persist(|st| {
-            st.strategies = refreshed;
-            restore_strategy_rating(st, format!("custom-{slug}"), &rendered, previous.as_deref());
-            push_history(
-                st,
-                "strategy",
-                format!("Saved custom strategy: custom-{slug}"),
-                true,
-            );
+        platform::FileChanges::apply(|files| {
+            files.write(&target, rendered.as_bytes())?;
+            let refreshed = catalog::list_strategies(Some(&self.paths.custom_strategies_dir));
+            self.commit_config_state(|st| {
+                st.strategies = refreshed;
+                restore_strategy_rating(st, format!("custom-{slug}"), &rendered, previous.as_deref());
+                push_history(st, "strategy", format!("Saved custom strategy: custom-{slug}"), true);
+            })
         })
     }
 
@@ -232,47 +218,38 @@ impl AppManager {
             .join(format!("{slug}.config"));
         let original = catalog::read_strategy_text(&id, Some(&self.paths.custom_strategies_dir))?;
         let key = strategy_rating_key(&id, &original);
-        let mut removed_any = false;
-        let current = self.get_state();
-        if current.active_strategy == id && current.zapret_engine == "zapret1" {
-            if let Some(best) = best_or_default_strategy_for_engine(
-                &current.strategies.into_iter().filter(|s| s.id != id).collect::<Vec<_>>(),
-                &current.ratings, "zapret1",
-            ) {
-                let raw = catalog::read_strategy_text(&best, Some(&self.paths.custom_strategies_dir))?;
-                let (cfg, _) = zapret_config::parse_config(&raw)?;
-                let rendered = render_strategy_config(&cfg, &self.paths)?;
-                platform::atomic_write_bytes(&self.current_config_path(), rendered.as_bytes(), false)?;
+        let discard_undo = self.undo_snapshot.read().expect("undo lock")
+            .as_ref().is_some_and(|(previous, _)| previous == &id);
+        let saved = platform::FileChanges::apply(|files| {
+            // Match catalog::read_strategy_text precedence for legacy duplicate IDs.
+            let path = if z2_target.try_exists()? { &z2_target } else { &v1_target };
+            files.change(path, || Ok(std::fs::remove_file(path)?))?;
+            let owner = self.paths.config_dir.join("zapret.config.strategy");
+            if std::fs::read_to_string(&owner).ok().as_ref() == Some(&id) {
+                files.change(&owner, || Ok(std::fs::remove_file(&owner)?))?;
             }
-        }
-        if z2_target.is_file() {
-            std::fs::remove_file(&z2_target)?;
-            removed_any = true;
-        }
-        if v1_target.is_file() {
-            std::fs::remove_file(&v1_target)?;
-            removed_any = true;
-        }
-        if !removed_any {
-            return Err(ZhubError::NotFound(format!("custom strategy '{id}' not found")));
-        }
-
-        let refreshed = catalog::list_strategies(Some(&self.paths.custom_strategies_dir));
-        self.mutate_and_persist(|st| {
-            st.strategies = refreshed;
-            if let Some(rating) = st.ratings.remove(&id) { st.ratings.insert(key, rating); }
-            st.favorite_strategies.retain(|s| s != &id);
-            if st.active_strategy == id {
-                if let Some(best_id) = best_or_default_strategy_for_engine(
-                    &st.strategies,
-                    &st.ratings,
-                    &st.zapret_engine,
-                ) {
-                    st.active_strategy = best_id;
+            let refreshed = catalog::list_strategies(Some(&self.paths.custom_strategies_dir));
+            self.commit_watchlist(&[], |st| {
+                st.strategies = refreshed;
+                if let Some(rating) = st.ratings.remove(&id) { st.ratings.insert(key, rating); }
+                if discard_undo { st.undo_available = false; }
+                st.favorite_strategies.retain(|s| s != &id);
+                if st.active_strategy == id {
+                    if let Some(best_id) = best_or_default_strategy_for_engine(
+                        &st.strategies,
+                        &st.ratings,
+                        &st.zapret_engine,
+                    ) {
+                        st.active_strategy = best_id;
+                    }
                 }
-            }
-            push_history(st, "strategy", format!("Deleted custom strategy: {id}"), true);
-        })
+                push_history(st, "strategy", format!("Deleted custom strategy: {id}"), true);
+            })
+        })?;
+        if discard_undo {
+            *self.undo_snapshot.write().expect("undo lock") = None;
+        }
+        Ok(saved)
     }
 
     pub async fn import_strategy(
@@ -290,59 +267,62 @@ impl AppManager {
             &self.paths.fake_dir,
         )?;
 
-        let (strategy_id, engine_label, previous) = match imported {
-            zapret_config::ImportedStrategy::Zapret2 {
-                name: suggested_name,
-                raw_preset,
-            } => {
-                let slug = slugify_imported_strategy(&suggested_name, &content);
-                let target = self
-                    .paths
-                    .custom_strategies_dir
-                    .join(format!("{slug}.z2"));
-                let stale_v1 = self
-                    .paths
-                    .custom_strategies_dir
-                    .join(format!("{slug}.config"));
-                if stale_v1.exists() { return Err(ZhubError::validation("name", "Strategy name already used by another engine")); }
-                let previous = read_previous_strategy(&target)?;
-                platform::atomic_write_bytes(&target, raw_preset.as_bytes(), false)?;
-                (format!("custom-{slug}"), "zapret2", previous)
-            }
-            zapret_config::ImportedStrategy::Zapret1 {
-                name: suggested_name,
-                config: cfg,
-            } => {
-                let slug = slugify_imported_strategy(&suggested_name, &content);
-                let rendered = zapret_config::render_linux_config(&cfg, "/opt/zapret")?;
-                let target = self
-                    .paths
-                    .custom_strategies_dir
-                    .join(format!("{slug}.config"));
-                let stale_v2 = self
-                    .paths
-                    .custom_strategies_dir
-                    .join(format!("{slug}.z2"));
-                if stale_v2.exists() { return Err(ZhubError::validation("name", "Strategy name already used by another engine")); }
-                let previous = read_previous_strategy(&target)?;
-                platform::atomic_write_bytes(&target, rendered.as_bytes(), false)?;
-                (format!("custom-{slug}"), "zapret1", previous)
-            }
-        };
+        let (state, strategy_id) = platform::FileChanges::apply(|files| {
+            let (strategy_id, engine_label, previous) = match imported {
+                zapret_config::ImportedStrategy::Zapret2 {
+                    name: suggested_name,
+                    raw_preset,
+                } => {
+                    let slug = slugify_imported_strategy(&suggested_name, &content);
+                    let target = self
+                        .paths
+                        .custom_strategies_dir
+                        .join(format!("{slug}.z2"));
+                    let stale_v1 = self
+                        .paths
+                        .custom_strategies_dir
+                        .join(format!("{slug}.config"));
+                    if stale_v1.exists() { return Err(ZhubError::validation("name", "Strategy name already used by another engine")); }
+                    let previous = read_previous_strategy(&target)?;
+                    files.change(&target, || platform::atomic_write_bytes(&target, raw_preset.as_bytes(), false))?;
+                    (format!("custom-{slug}"), "zapret2", previous)
+                }
+                zapret_config::ImportedStrategy::Zapret1 {
+                    name: suggested_name,
+                    config: cfg,
+                } => {
+                    let slug = slugify_imported_strategy(&suggested_name, &content);
+                    let rendered = zapret_config::render_linux_config(&cfg, "/opt/zapret")?;
+                    let target = self
+                        .paths
+                        .custom_strategies_dir
+                        .join(format!("{slug}.config"));
+                    let stale_v2 = self
+                        .paths
+                        .custom_strategies_dir
+                        .join(format!("{slug}.z2"));
+                    if stale_v2.exists() { return Err(ZhubError::validation("name", "Strategy name already used by another engine")); }
+                    let previous = read_previous_strategy(&target)?;
+                    files.change(&target, || platform::atomic_write_bytes(&target, rendered.as_bytes(), false))?;
+                    (format!("custom-{slug}"), "zapret1", previous)
+                }
+            };
 
-        let refreshed = catalog::list_strategies(Some(&self.paths.custom_strategies_dir));
-        let saved_text = catalog::read_strategy_text(&strategy_id, Some(&self.paths.custom_strategies_dir))?;
-        let state = self.mutate_and_persist(|st| {
-            st.strategies = refreshed;
-            restore_strategy_rating(st, strategy_id.clone(), &saved_text, previous.as_deref());
-            push_history(
-                st,
-                "strategy",
-                format!("Imported custom {engine_label} strategy: {strategy_id}"),
-                true,
-            );
+            let refreshed = catalog::list_strategies(Some(&self.paths.custom_strategies_dir));
+            let saved_text = catalog::read_strategy_text(&strategy_id, Some(&self.paths.custom_strategies_dir))?;
+            let state = self.commit_profile_update(None, |st| {
+                st.strategies = refreshed;
+                restore_strategy_rating(st, strategy_id.clone(), &saved_text, previous.as_deref());
+                push_history(
+                    st,
+                    "strategy",
+                    format!("Imported custom {engine_label} strategy: {strategy_id}"),
+                    true,
+                );
+            })?;
+
+            Ok((state, strategy_id))
         })?;
-
         drop(_op);
         if apply_now {
             self.run_failover(Some(strategy_id), true, false).await
@@ -550,13 +530,26 @@ impl AppManager {
         Ok(diagnostic)
     }
 
+    pub(super) fn restart_strategy_text(&self, id: &str) -> ZhubResult<String> {
+        if self.state.read().expect("state lock").zapret_engine == "zapret1" {
+            match std::fs::read_to_string(self.current_config_path()) {
+                Ok(text) => return Ok(text),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        catalog::read_strategy_text(id, Some(&self.paths.custom_strategies_dir))
+    }
+
     pub(super) async fn restart_zapret_if_active(&self) -> ZhubResult<()> {
         let (is_active, active_strategy) = {
             let st = self.state.read().expect("state lock");
             (st.zapret_active && matches!(st.mode.as_str(), "zapret" | "combined"), st.active_strategy.clone())
         };
         if is_active && !active_strategy.is_empty() {
-            if let Err(err) = self.apply_strategy_internal(&active_strategy).await {
+            let raw = self.restart_strategy_text(&active_strategy)?;
+            let settings = self.state.read().expect("state lock").game_settings.clone();
+            if let Err(err) = self.apply_strategy_text(&active_strategy, &settings, None, raw).await {
                 let vpn_alive = self
                     .vpn_guard
                     .lock()

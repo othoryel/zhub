@@ -68,6 +68,14 @@ fn is_safe_hostlist_domain(s: &str) -> bool {
 
 /// Persists only user-owned exclude domains so runtime merges stay reversible.
 pub fn write_user_exclude_domains(paths: &AppPaths, domains: &[String]) -> ZhubResult<()> {
+    platform::FileChanges::apply(|files| write_user_excludes_in(files, paths, domains))
+}
+
+pub(crate) fn write_user_excludes_in(
+    files: &mut platform::FileChanges,
+    paths: &AppPaths,
+    domains: &[String],
+) -> ZhubResult<()> {
     paths.ensure_dirs()?;
     let mut seen = HashSet::new();
     let mut clean = Vec::new();
@@ -82,11 +90,7 @@ pub fn write_user_exclude_domains(paths: &AppPaths, domains: &[String]) -> ZhubR
     } else {
         format!("{}\n", clean.join("\n"))
     };
-    platform::atomic_write_bytes(
-        &paths.lists_dir.join(USER_EXCLUDE_FILE),
-        content.as_bytes(),
-        false,
-    )
+    files.write(&paths.lists_dir.join(USER_EXCLUDE_FILE), content.as_bytes())
 }
 
 fn domain_excluded_by_entry(domain: &str, exclude_entry: &str) -> bool {
@@ -1035,11 +1039,16 @@ pub fn parse_game_server_address(raw: &str) -> ZhubResult<(String, u16)> {
     Ok((host, port))
 }
 
-fn copy_fake_if_selected(fake_dir: &Path, selected: &str, active_target: &str) -> ZhubResult<()> {
+fn copy_fake_if_selected(
+    files: &mut platform::FileChanges,
+    fake_dir: &Path,
+    selected: &str,
+    active_target: &str,
+) -> ZhubResult<()> {
     let safe_name = validate_fake_filename(selected)?;
     if safe_name.eq_ignore_ascii_case(active_target) {
         if let Some(default_bytes) = crate::catalog::read_fake_bin(active_target) {
-            platform::atomic_write_bytes(&fake_dir.join(active_target), default_bytes, false)?;
+            files.write(&fake_dir.join(active_target), default_bytes)?;
         }
         return Ok(());
     }
@@ -1054,7 +1063,7 @@ fn copy_fake_if_selected(fake_dir: &Path, selected: &str, active_target: &str) -
             format!("Fake payload {safe_name} has invalid size"),
         ));
     }
-    platform::atomic_write_bytes(&fake_dir.join(active_target), &bytes, false)?;
+    files.write(&fake_dir.join(active_target), &bytes)?;
     Ok(())
 }
 
@@ -1066,11 +1075,24 @@ pub fn apply_game_settings_to_disk(
     user_custom_domains: &[String],
     user_exclude_domains: &[String],
 ) -> ZhubResult<u32> {
+    platform::FileChanges::apply(|files| {
+        apply_game_settings_in(files, paths, settings, user_custom_domains, user_exclude_domains)
+    })
+}
+
+pub(crate) fn apply_game_settings_in(
+    files: &mut platform::FileChanges,
+    paths: &AppPaths,
+    settings: &GameSettings,
+    user_custom_domains: &[String],
+    user_exclude_domains: &[String],
+) -> ZhubResult<u32> {
     paths.ensure_dirs()?;
-    crate::catalog::ensure_zapret2_assets_extracted(
+    crate::catalog::install_zapret2_assets(
         &paths.lua_dir,
         &paths.lists_dir,
         &paths.fake_dir,
+        files,
     )?;
 
     let catalog = builtin_game_fixes();
@@ -1115,7 +1137,7 @@ pub fn apply_game_settings_to_disk(
     let merged_excludes = dedup(merged_excludes);
 
     // Keep both Zapret v1 (zapret-hosts-user*.txt) and Zapret 2 Flowseal (list-*-user.txt) synced
-    platform::write_hostlists(paths, &merged_domains, &merged_excludes)?;
+    platform::write_hostlists_in(files, paths, &merged_domains, &merged_excludes)?;
 
     let z2_general = if merged_domains.is_empty() {
         format!("{LIST_PLACEHOLDER_DOMAIN}\n")
@@ -1127,15 +1149,13 @@ pub fn apply_game_settings_to_disk(
     } else {
         format!("{}\n", merged_excludes.join("\n"))
     };
-    platform::atomic_write_bytes(
+    files.write(
         &paths.lists_dir.join("list-general-user.txt"),
         z2_general.as_bytes(),
-        false,
     )?;
-    platform::atomic_write_bytes(
+    files.write(
         &paths.lists_dir.join("list-exclude-user.txt"),
         z2_exclude.as_bytes(),
-        false,
     )?;
 
     // Filter stock list-exclude.txt so built-in exclusions (e.g. riotgames.com,
@@ -1149,7 +1169,7 @@ pub fn apply_game_settings_to_disk(
             !entry.is_empty() && !merged_domains.iter().any(|dom| domain_excluded_by_entry(dom, entry))
         }).collect::<Vec<_>>();
         let body = format!("{}\n", entries.join("\n"));
-        platform::atomic_write_bytes(&paths.lists_dir.join(name), body.as_bytes(), false)?;
+        files.write(&paths.lists_dir.join(name), body.as_bytes())?;
     }
 
     // Write ipset-exclude-user.txt from custom_game_exclude_ips (placeholder only when empty)
@@ -1167,7 +1187,7 @@ pub fn apply_game_settings_to_disk(
     } else {
         format!("{}\n", excl_lines.join("\n"))
     };
-    platform::atomic_write_bytes(&ipset_exclude_user, excl_body.as_bytes(), false)?;
+    files.write(&ipset_exclude_user, excl_body.as_bytes())?;
 
     // Write ipset-all.txt strictly per Flowseal semantics:
     // - "none"   -> single TEST-NET-3 placeholder 203.0.113.113/32 (matches nothing real)
@@ -1176,7 +1196,7 @@ pub fn apply_game_settings_to_disk(
     let ipset_all_path = paths.lists_dir.join("ipset-all.txt");
     let loaded_count: u32 = match settings.ipset_mode.as_str() {
         "any" => {
-            platform::atomic_write_bytes(&ipset_all_path, b"", false)?;
+            files.write(&ipset_all_path, b"")?;
             0
         }
         "loaded" => {
@@ -1212,26 +1232,24 @@ pub fn apply_game_settings_to_disk(
             }
             let count = lines.len() as u32;
             let body = format!("{}\n", lines.join("\n"));
-            platform::atomic_write_bytes(&ipset_all_path, body.as_bytes(), false)?;
+            files.write(&ipset_all_path, body.as_bytes())?;
             count
         }
         _ => {
-            platform::atomic_write_bytes(
-                &ipset_all_path,
-                IPSET_NONE_PLACEHOLDER.as_bytes(),
-                false,
-            )?;
+            files.write(&ipset_all_path, IPSET_NONE_PLACEHOLDER.as_bytes())?;
             0
         }
     };
 
     // Sync selected UDP fake binaries
     copy_fake_if_selected(
+        files,
         &paths.fake_dir,
         &settings.active_game_udp_fake,
         "ACTIVE_GAME_UDP.bin",
     )?;
     copy_fake_if_selected(
+        files,
         &paths.fake_dir,
         &settings.active_discord_udp_fake,
         "ACTIVE_DISCORD_UDP.bin",

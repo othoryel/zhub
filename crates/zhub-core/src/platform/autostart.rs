@@ -592,7 +592,7 @@ pub(super) fn validate_autostart_target(
 }
 
 #[cfg(not(windows))]
-fn write_session_config(path: &Path, expected: &str, updated: &str) -> ZhubResult<()> {
+fn write_session_config(path: &Path, expected: &str, updated: &str) -> ZhubResult<PathBuf> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::io::Write;
     let target = fs::canonicalize(path)?;
@@ -621,8 +621,8 @@ fn write_session_config(path: &Path, expected: &str, updated: &str) -> ZhubResul
         || fs::canonicalize(path)? != target || fs::read(&target)? != expected.as_bytes() {
         return Err(ZhubError::Config("Session config changed while saving".into()));
     }
-    tmp.persist(target).map_err(|e| e.error)?;
-    Ok(())
+    tmp.persist(&target).map_err(|e| e.error)?;
+    Ok(target)
 }
 
 #[cfg(all(test, unix))]
@@ -644,7 +644,33 @@ fn session_config_keeps_private_symlink_target() {
 }
 
 #[cfg(not(windows))]
-pub(super) fn remove_managed_session_entries(
+#[derive(Default)]
+struct SessionChanges(Vec<(PathBuf, String, String)>);
+
+#[cfg(not(windows))]
+impl SessionChanges {
+    fn write(&mut self, path: &Path, old: String, new: String) -> ZhubResult<()> {
+        let target = write_session_config(path, &old, &new)?;
+        self.0.push((target, old, new));
+        Ok(())
+    }
+
+    fn apply(operation: impl FnOnce(&mut Self) -> ZhubResult<()>) -> ZhubResult<()> {
+        let mut changes = Self::default();
+        let Err(mut error) = operation(&mut changes) else { return Ok(()) };
+        for (target, old, written) in changes.0.into_iter().rev() {
+            // Use the same ownership, permissions and content checks on rollback.
+            if let Err(e) = write_session_config(&target, &written, &old) {
+                error = ZhubError::Platform(format!("{error}; rollback failed: {e}"));
+            }
+        }
+        Err(error)
+    }
+}
+
+#[cfg(not(windows))]
+fn remove_managed_session_entries(
+    changes: &mut SessionChanges,
     env: &AutostartEnv,
     except: Option<AutostartKind>,
 ) -> ZhubResult<()> {
@@ -661,7 +687,7 @@ pub(super) fn remove_managed_session_entries(
         if let Some(content) = read_managed_candidate(&path)? {
             let cleaned = remove_managed_block(&content, comment_prefix(candidate_kind));
             if cleaned != content {
-                write_session_config(&path, &content, &cleaned)?;
+                changes.write(&path, content, cleaned)?;
             }
         }
     }
@@ -802,46 +828,58 @@ pub(super) fn reconcile_autostart_with_env(
             .as_deref()
             .map(|content| contains_manual_autostart(content, kind, &exe))
             .unwrap_or(false);
-        match kind {
-            AutostartKind::Xdg => {}
-            AutostartKind::SystemdUser => write_systemd_autostart(env, minimized)?,
-            AutostartKind::Ryoku
-            | AutostartKind::Hyprland
-            | AutostartKind::Sway
-            | AutostartKind::Niri => {
-                if !manual {
-                    let path = autostart_session_path(env, kind).expect("session path");
-                    let existing = target_content.clone().unwrap_or_default();
-                    let updated = upsert_managed_block(
-                        &existing,
-                        comment_prefix(kind),
-                        &session_body(env, kind, minimized),
-                    );
-                    if target_content.is_some() {
-                        write_session_config(&path, &existing, &updated)?;
-                    } else {
-                        // Ryoku loads an optional user.lua. Never replace a file or
-                        // dangling symlink created after validation.
-                        use std::io::Write;
-                        let parent = path.parent().ok_or_else(|| ZhubError::Config("Missing Ryoku directory".into()))?;
-                        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-                        tmp.write_all(updated.as_bytes())?;
-                        tmp.as_file().sync_all()?;
-                        tmp.persist_noclobber(&path).map_err(|e| e.error)?;
+        crate::platform::FileChanges::apply(|files| {
+            let path = autostart_xdg_path(env);
+            let entry = format_autostart_desktop_entry(&env.exe_path.to_string_lossy(), minimized);
+            files.change(&path, || atomic_write_bytes(&path, entry.as_bytes(), false))?;
+            SessionChanges::apply(|changes| {
+                match kind {
+                    AutostartKind::Xdg | AutostartKind::SystemdUser => {}
+                    AutostartKind::Ryoku
+                    | AutostartKind::Hyprland
+                    | AutostartKind::Sway
+                    | AutostartKind::Niri => {
+                        if !manual {
+                            let path = autostart_session_path(env, kind).expect("session path");
+                            let existing = target_content.clone().unwrap_or_default();
+                            let updated = upsert_managed_block(
+                                &existing,
+                                comment_prefix(kind),
+                                &session_body(env, kind, minimized),
+                            );
+                            if target_content.is_some() {
+                                changes.write(&path, existing, updated)?;
+                            } else {
+                                // Ryoku loads an optional user.lua. Never replace a file or
+                                // dangling symlink created after validation.
+                                use std::io::Write;
+                                let parent = path.parent().ok_or_else(|| ZhubError::Config("Missing Ryoku directory".into()))?;
+                                let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+                                tmp.write_all(updated.as_bytes())?;
+                                tmp.as_file().sync_all()?;
+                                files.change(&path, || {
+                                    tmp.persist_noclobber(&path).map_err(|e| e.error)?;
+                                    Ok(())
+                                })?;
+                            }
+                        }
                     }
                 }
-            }
-        }
-        remove_managed_session_entries(env, Some(kind))?;
-        let entry = format_autostart_desktop_entry(&env.exe_path.to_string_lossy(), minimized);
-        atomic_write_bytes(&autostart_xdg_path(env), entry.as_bytes(), false)?;
+                remove_managed_session_entries(changes, env, Some(kind))?;
+                if kind == AutostartKind::SystemdUser {
+                    write_systemd_autostart(env, minimized)?;
+                }
+                Ok(())
+            })
+        })?;
     } else {
-        remove_managed_session_entries(env, None)?;
-        match fs::remove_file(autostart_xdg_path(env)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        crate::platform::FileChanges::apply(|files| {
+            let path = autostart_xdg_path(env);
+            if path.try_exists()? {
+                files.change(&path, || Ok(fs::remove_file(&path)?))?;
+            }
+            SessionChanges::apply(|changes| remove_managed_session_entries(changes, env, None))
+        })?;
     }
     Ok(autostart_report_with_env(env))
 }

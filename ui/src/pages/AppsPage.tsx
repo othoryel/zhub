@@ -10,13 +10,20 @@ import {
   Trash2,
   X,
   Globe,
+  Lock,
   Zap,
   Shield,
 } from 'lucide-react';
 import { Hint } from '../components/Hint';
 import { Button, PageHeader, StatusBadge, Tabs, Tooltip } from '../components/ui';
 import { api } from '../api';
-import { normalizeDomainRule, processKey as normalizeKey, validDomain, validProcess } from '../utils/routing';
+import {
+  isProtectedProcess,
+  normalizeDomainRule,
+  processKey as normalizeKey,
+  validDomain,
+  validProcess,
+} from '../utils/routing';
 import { t } from '../i18n';
 import { useZhubStore } from '../store';
 import type { AppRouteRule, DomainRouteRule, InstalledApp } from '../types';
@@ -196,7 +203,7 @@ export function AppsPage() {
   const rules = state?.combined_rules ?? [];
   const domainRules = state?.domain_rules ?? [];
   const defaultRoute = state?.combined_default_route ?? 'zapret';
-  const directApps = rules.filter((r) => r.route === 'direct');
+  const directApps = rules.filter((r) => r.route === 'direct' && !isProtectedProcess(r.process));
   const directDomains = domainRules.filter((r) => r.route === 'direct');
   useEffect(() => {
     setCustomRoute(defaultRoute === 'vpn' ? 'zapret' : 'vpn');
@@ -306,6 +313,10 @@ export function AppsPage() {
     await commitRules(rules, nextDefault, '__default__');
   };
 
+  const protectedProcessToast = ru
+    ? 'Служебные процессы ZHub (zhub, zhub-daemon, sing-box, winws, nfqws) всегда идут напрямую и недоступны для изменения.'
+    : 'ZHub internal processes (zhub, zhub-daemon, sing-box, winws, nfqws) always route directly and cannot be changed.';
+
   // Direct 1-click toggle:
   // Choosing the same route as `defaultRoute` removes any redundant override (clean default);
   // Choosing the opposite route stores an explicit override rule.
@@ -314,6 +325,10 @@ export function AppsPage() {
     targetRoute: AppTarget,
     isManualOnly = false,
   ) => {
+    if (isProtectedProcess(processName)) {
+      showToast(protectedProcessToast, 'error');
+      return;
+    }
     const key = processKey(processName);
     const filtered = rules.filter((r) => processKey(r.process) !== key);
     const nextRules =
@@ -340,6 +355,10 @@ export function AppsPage() {
     if (!cleaned || locked) return;
     if (!validProcess(cleaned, isLinux)) {
       showToast(t(lang, 'combined.multi'), 'error');
+      return;
+    }
+    if (isProtectedProcess(cleaned)) {
+      showToast(protectedProcessToast, 'error');
       return;
     }
     const key = processKey(cleaned);
@@ -654,7 +673,11 @@ export function AppsPage() {
         )}
         {rows.map(({ name, path, process, manual, detected, isRunning }, idx) => {
           const key = processKey(process);
-          const override = rulesByKey.get(key);
+          const isProtected =
+            isProtectedProcess(process) ||
+            isProtectedProcess(path.replace(/[\\/]+$/, '')) ||
+            (!detected && isProtectedProcess(name));
+          const override = isProtected ? undefined : rulesByKey.get(key);
           const Icon = manual ? Terminal : AppWindow;
           return (
             <div
@@ -702,7 +725,23 @@ export function AppsPage() {
                   {manual ? <Trash2 size={14} aria-hidden="true" /> : <RotateCcw size={14} aria-hidden="true" />}
                 </Button>
               )}
-              {detected && process ? (
+              {isProtected ? (
+                <Tooltip
+                  content={
+                    ru
+                      ? 'Служебный процесс ZHub всегда идёт напрямую, чтобы избежать зацикливания трафика.'
+                      : 'ZHub internal processes always route directly to prevent routing loops.'
+                  }
+                >
+                  <span
+                    aria-label={ru ? `${name}: всегда напрямую (заблокировано)` : `${name}: always direct (locked)`}
+                    className="inline-flex shrink-0 items-center gap-1.5 px-2.5 py-1.5 rounded-[10px] bg-[var(--bg-input)] border border-[var(--border-subtle)] text-[12px] font-medium text-[var(--text-tertiary)] select-none"
+                  >
+                    <Lock size={12.5} aria-hidden="true" />
+                    <span>{ru ? 'Всегда напрямую' : 'Always direct'}</span>
+                  </span>
+                </Tooltip>
+              ) : detected && process ? (
                 <Routes
                   name={name}
                   value={override?.route ?? defaultRoute}

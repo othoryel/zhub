@@ -1433,6 +1433,8 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         assert_eq!(s_norm.game_settings.game_filter_mode, "disabled");
         assert_eq!(s_norm.game_settings.ipset_mode, "none");
         assert!(s_norm.game_settings.enabled_fixes.is_empty());
+        assert_eq!(s_norm.game_settings.active_discord_udp_fake, "ACTIVE_DISCORD_UDP.bin");
+        assert_eq!(s_norm.game_settings.youtube_ws_mode, "disabled");
         assert_eq!(
             s_norm.game_settings.active_game_udp_fake,
             "ACTIVE_GAME_UDP.bin"
@@ -3002,7 +3004,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         manager.restore_backup_payload(serde_json::json!({"schema":1,"profiles":[profile],"startup_vpn_profile":"native"})).unwrap();
         // A synthetic managed session descriptor only. No process, service or network is started.
         *manager.running_vpn.write().unwrap() = Some(Arc::new(VpnStart {
-            scan_proxy: None, id: "native".into(), name: "Local native".into(), kind: "amneziawg".into(),
+            scan_proxy: None, route_check_proxy: None, id: "native".into(), name: "Local native".into(), kind: "amneziawg".into(),
             path: paths.config_dir.join("fixture.conf"), bytes: zeroize::Zeroizing::new(Vec::new()),
             scope: None, live_routes: None, masque: None, _warp_relay: None, domains: Vec::new(),
         }));
@@ -3033,7 +3035,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
         manager.update_ui_prefs(UiPrefsPatch { language: Some("en".into()), ..Default::default() }).unwrap();
         // This is the descriptor emitted when the native-format profile uses sing-box.
         *manager.running_vpn.write().unwrap() = Some(Arc::new(VpnStart {
-            scan_proxy: None, id: "converted".into(), name: "Local".into(), kind: "wireguard".into(),
+            scan_proxy: None, route_check_proxy: None, id: "converted".into(), name: "Local".into(), kind: "wireguard".into(),
             path: paths.config_dir.join("fixture.json"), bytes: zeroize::Zeroizing::new(Vec::new()),
             scope: None, live_routes: None, masque: None, _warp_relay: None, domains: Vec::new(),
         }));
@@ -4525,7 +4527,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
             st.profiles = vec![profile.to_summary(None)];
             st.combined_default_route = "direct".to_string();
             st.combined_rules = vec![AppRouteRule {
-                process: "zhub.exe".to_string(),
+                process: "browser.exe".to_string(),
                 route: "direct".to_string(),
             }];
             st.domain_rules = vec![DomainRouteRule {
@@ -4573,6 +4575,7 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
             assert_eq!(hub_route["inbound"], serde_json::json!(["hub-check"]), "mode={mode}");
             assert_eq!(hub_route["action"], "resolve", "mode={mode}");
             assert_eq!(hub_route["strategy"], "ipv4_only", "mode={mode}");
+            assert!(start.route_check_proxy.is_some(), "route-check proxy must be prepared in mode={mode}");
 
             if let Some(bin) = std::env::var_os("ZHUB_TEST_SING_BOX") {
                 let path = dir.path().join(format!("awg-dns-{mode}.json"));
@@ -5392,5 +5395,901 @@ mod review_regressions {
             game_fixes::read_user_exclude_domains(&p),
             vec!["example.org"]
         );
+    }
+
+    #[tokio::test]
+    async fn protected_zhub_rules_are_rejected_on_save_and_stripped_on_state_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            &paths.state_file,
+            serde_json::json!({
+                "unified_routes": true,
+                "combined_default_route": "vpn",
+                "combined_rules": [
+                    { "process": "zhub.exe", "route": "vpn" },
+                    { "process": "sing-box", "route": "vpn" },
+                    { "process": "firefox.exe", "route": "direct" }
+                ],
+                "rules": [
+                    { "process": "zhub-daemon", "route": "vpn" },
+                    { "process": "discord.exe", "route": "vpn" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mgr = AppManager::new(paths);
+        let st = mgr.get_state();
+        assert_eq!(st.combined_rules.len(), 1);
+        assert_eq!(st.combined_rules[0].process, "firefox.exe");
+        assert_eq!(st.rules.len(), 1);
+        assert_eq!(st.rules[0].process, "discord.exe");
+
+        let err = mgr
+            .save_combined_rules(
+                vec![AppRouteRule {
+                    process: "zhub.exe".into(),
+                    route: "vpn".into(),
+                }],
+                "zapret".into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ZHub internal processes"), "{err}");
+
+        let err_legacy = mgr
+            .save_app_rules(
+                vec![AppRouteRule {
+                    process: "zhub-daemon".into(),
+                    route: "vpn".into(),
+                }],
+                "vpn".into(),
+            )
+            .unwrap_err();
+        assert!(
+            err_legacy.to_string().contains("ZHub internal processes"),
+            "{err_legacy}"
+        );
+    }
+
+}
+
+mod strategy_storage {
+    use super::*;
+
+    async fn select_unique_strategy(m: &AppManager) {
+        m.update_settings(SettingsPatch {
+            zapret_engine: Some("zapret1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut cfg = m.get_zapret_config(None).unwrap().config;
+        cfg.nfqws_ports_tcp = "10027".into();
+        m.save_custom_strategy("unique".into(), cfg.clone())
+            .unwrap();
+        {
+            let mut s = m.state.write().unwrap();
+            s.monitored_services = vec!["absent".into()];
+            s.catalog.clear();
+        }
+        let s = m
+            .run_failover(Some("custom-unique".into()), false, false)
+            .await
+            .unwrap();
+        assert!(!s.zapret_active);
+        assert_eq!(s.active_strategy, "custom-unique");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn locked_strategy_delete_preserves_active_config() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        select_unique_strategy(&m).await;
+
+        use std::os::windows::fs::OpenOptionsExt;
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(p.custom_strategies_dir.join("unique.config"))
+            .unwrap();
+        assert_eq!(
+            m.get_zapret_config(None).unwrap().config.nfqws_ports_tcp,
+            "10027"
+        );
+        let err = m
+            .delete_custom_strategy("custom-unique".into())
+            .unwrap_err();
+        assert!(matches!(err, ZhubError::Io(_)));
+        assert_eq!(m.get_state().active_strategy, "custom-unique");
+        assert_eq!(
+            m.get_zapret_config(None).unwrap().config.nfqws_ports_tcp,
+            "10027"
+        );
+    }
+    #[cfg(windows)]
+    #[test]
+    fn failed_settings_write_does_not_leak_into_next_save() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        m.update_settings(SettingsPatch {
+            auto_check: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&p.state_file)
+            .unwrap();
+        let err = m
+            .update_settings(SettingsPatch {
+                auto_check: Some(true),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(matches!(err, ZhubError::Io(_)));
+        assert!(!m.get_state().auto_check);
+        drop(lock);
+        m.update_settings(SettingsPatch {
+            check_interval_minutes: Some(15),
+            ..Default::default()
+        })
+        .unwrap();
+        drop(m);
+        assert!(!AppManager::new(p).get_state().auto_check);
+    }
+    #[tokio::test]
+    async fn deleted_classic_strategy_is_not_reused_after_engine_switch() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        select_unique_strategy(&m).await;
+
+        m.update_settings(SettingsPatch {
+            zapret_engine: Some("zapret2".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        m.delete_custom_strategy("custom-unique".into()).unwrap();
+        let st = m
+            .update_settings(SettingsPatch {
+                zapret_engine: Some("zapret1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_ne!(st.active_strategy, "custom-unique");
+        let selected = m
+            .get_zapret_config(Some(st.active_strategy))
+            .unwrap()
+            .config;
+        assert_eq!(
+            m.get_zapret_config(None).unwrap().config.nfqws_ports_tcp,
+            selected.nfqws_ports_tcp
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_delete_state_save_restores_strategy_and_live_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let manager = AppManager::new(paths.clone());
+        select_unique_strategy(&manager).await;
+        let file = paths.custom_strategies_dir.join("unique.config");
+        let original = std::fs::read(&file).unwrap();
+        let live = std::fs::read(manager.current_config_path()).unwrap();
+        std::fs::remove_file(&paths.state_file).unwrap();
+        std::fs::create_dir(&paths.state_file).unwrap();
+        manager
+            .delete_custom_strategy("custom-unique".into())
+            .unwrap_err();
+        assert_eq!(std::fs::read(file).unwrap(), original);
+        assert_eq!(std::fs::read(manager.current_config_path()).unwrap(), live);
+        assert_eq!(manager.get_state().active_strategy, "custom-unique");
+    }
+
+    #[test]
+    fn classic_edits_survive_round_trip_to_same_strategy() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = AppManager::new(test_paths(dir.path()));
+        let switch = |name: &str| {
+            m.update_settings(SettingsPatch {
+                zapret_engine: Some(name.into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .active_strategy
+        };
+        let id = switch("zapret1");
+        let mut cfg = m.get_zapret_config(None).unwrap().config;
+        cfg.nfqws_ports_tcp = "10027".into();
+        std::fs::write(
+            m.current_config_path(),
+            render_strategy_config(&cfg, &m.paths).unwrap(),
+        )
+        .unwrap();
+        switch("zapret2");
+        assert_eq!(switch("zapret1"), id);
+        assert_eq!(
+            m.get_zapret_config(None).unwrap().config.nfqws_ports_tcp,
+            "10027"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn locked_zapret_config_preserves_excludes() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        m.update_settings(SettingsPatch {
+            zapret_engine: Some("zapret1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        game_fixes::write_user_exclude_domains(&p, &["old.example.org".into()]).unwrap();
+        let cfg = m.get_zapret_config(None).unwrap().config;
+        use std::os::windows::fs::OpenOptionsExt;
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(m.current_config_path())
+            .unwrap();
+        let err = m
+            .save_zapret_config(SaveZapretConfigRequest {
+                config: cfg,
+                custom_domains: vec![],
+                exclude_domains: vec!["new.example.org".into()],
+                apply_now: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ZhubError::Io(_)));
+        assert_eq!(
+            game_fixes::read_user_exclude_domains(&p),
+            vec!["old.example.org"]
+        );
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn failed_game_settings_save_preserves_previous_state() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        m.update_settings(SettingsPatch::default()).unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&p.state_file)
+            .unwrap();
+        let err = m
+            .update_game_settings(GameSettingsPatch {
+                game_filter_tcp_ports: Some("10027".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ZhubError::Io(_)));
+        drop(lock);
+        m.update_settings(SettingsPatch {
+            check_interval_minutes: Some(15),
+            ..Default::default()
+        })
+        .unwrap();
+        drop(m);
+        assert_ne!(
+            AppManager::new(p)
+                .get_state()
+                .game_settings
+                .game_filter_tcp_ports,
+            "10027"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_config_failure_restores_both_engines_and_user_excludes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let manager = AppManager::new(paths.clone());
+        manager.update_settings(SettingsPatch {
+            zapret_engine: Some("zapret1".into()),
+            ..Default::default()
+        }).unwrap();
+        let mut req = SaveZapretConfigRequest {
+            config: manager.get_zapret_config(None).unwrap().config,
+            custom_domains: vec!["old.example.org".into()],
+            exclude_domains: vec!["old.exclude.org".into()],
+            apply_now: false,
+        };
+        manager.save_zapret_config(req.clone()).await.unwrap();
+        let targets = [
+            manager.current_config_path(),
+            paths.lists_dir.join("zhub-user-exclude.txt"),
+            paths.lists_dir.join("zapret-hosts-user.txt"),
+            paths.lists_dir.join("zapret-hosts-user-exclude.txt"),
+            paths.lists_dir.join("list-general-user.txt"),
+            paths.lists_dir.join("list-exclude-user.txt"),
+        ];
+        let read_all = || targets.each_ref().map(|p| std::fs::read(p).unwrap());
+        let original = read_all();
+        req.config.nfqws_ports_tcp = "10027".into();
+        req.custom_domains = vec!["new.example.org".into()];
+        req.exclude_domains = vec!["new.exclude.org".into()];
+        std::fs::remove_file(&paths.state_file).unwrap();
+        std::fs::create_dir(&paths.state_file).unwrap();
+        manager.save_zapret_config(req).await.unwrap_err();
+        assert_eq!(read_all(), original);
+        assert_eq!(manager.get_state().custom_domains, ["old.example.org"]);
+    }
+
+    #[tokio::test]
+    async fn deleted_strategy_cannot_be_restored_by_undo() {
+        let a = tempfile::tempdir().unwrap();
+        let m = AppManager::new(test_paths(a.path()));
+        select_unique_strategy(&m).await;
+        let alt = m.get_state().strategies.into_iter()
+            .find(|x| x.engine == "zapret1" && !x.custom).unwrap().id;
+        assert!(m.run_failover(Some(alt.clone()), false, false).await.unwrap().undo_available);
+        let state = m.delete_custom_strategy("custom-unique".into()).unwrap();
+        assert!(!state.undo_available);
+        assert!(m.undo_strategy().await.is_err());
+        assert_eq!(m.get_state().active_strategy, alt);
+    }
+
+    #[tokio::test]
+    async fn failed_secret_change_is_not_published() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        let secret = m.get_state().tg_proxy.settings.secret;
+        if p.state_file.is_file() { std::fs::remove_file(&p.state_file).unwrap(); }
+        std::fs::create_dir_all(&p.state_file).unwrap();
+        assert!(m.regenerate_tg_proxy_secret().await.is_err());
+        assert!(m.get_state().tg_proxy.settings.secret == secret);
+        std::fs::remove_dir(&p.state_file).unwrap();
+        m.update_settings(SettingsPatch::default()).unwrap();
+        drop(m);
+        assert!(AppManager::new(p).get_state().tg_proxy.settings.secret == secret);
+    }
+
+    #[test]
+    fn legacy_collision_deletes_only_visible_strategy() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        m.save_custom_strategy("sample".into(), ZapretConfig::default()).unwrap();
+        let classic = p.custom_strategies_dir.join("sample.config");
+        let before = std::fs::read(&classic).unwrap();
+        let v2 = classic.with_extension("z2");
+        std::fs::write(&v2, "--wf-tcp-out=443").unwrap();
+        let state = m.delete_custom_strategy("custom-sample".into()).unwrap();
+        assert!(!v2.exists());
+        assert_eq!(std::fs::read(classic).unwrap(), before);
+        assert!(state.strategies.iter().any(|s| s.id == "custom-sample" && s.engine == "zapret1"));
+    }
+
+    #[test]
+    fn save_as_never_overwrites_a_matching_slug() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        let mut cfg = ZapretConfig::default();
+        cfg.nfqws_ports_tcp = "10027".into();
+        m.create_custom_strategy("my-strategy".into(), cfg.clone()).unwrap();
+        cfg.nfqws_ports_tcp = "10028".into();
+        assert!(m.create_custom_strategy("my-strategy".into(), cfg).is_err());
+        assert_eq!(m.get_zapret_config(Some("custom-my-strategy".into())).unwrap().config.nfqws_ports_tcp, "10027");
+    }
+
+    #[tokio::test]
+    async fn game_restart_uses_edited_classic_config() {
+        let a = tempfile::tempdir().unwrap();
+        let m = AppManager::new(test_paths(a.path()));
+        select_unique_strategy(&m).await;
+        let mut cfg = m.get_zapret_config(None).unwrap().config;
+        cfg.nfqws_ports_tcp = "10028".into();
+        m.save_zapret_config(SaveZapretConfigRequest {
+            config: cfg, custom_domains: vec![], exclude_domains: vec![], apply_now: false,
+        }).await.unwrap();
+        let raw = m.restart_strategy_text("custom-unique").unwrap();
+        assert_eq!(zapret_config::parse_config(&raw).unwrap().0.nfqws_ports_tcp, "10028");
+        assert_eq!(m.get_zapret_config(Some("custom-unique".into())).unwrap().config.nfqws_ports_tcp, "10027");
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn regression_failed_import() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        select_unique_strategy(&m).await;
+        let mut cfg = m.get_zapret_config(None).unwrap().config;
+        cfg.nfqws_ports_tcp = "10028".into();
+        let link = zapret_config::encode_strategy_link("unique", &cfg).unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&p.state_file)
+            .unwrap();
+        let _err = m
+            .import_strategy("unique".into(), link, false)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            m.get_zapret_config(Some("custom-unique".into()))
+                .unwrap()
+                .config
+                .nfqws_ports_tcp,
+            "10027"
+        );
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn regression_failed_undo() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        select_unique_strategy(&m).await;
+        let alt = m
+            .get_state()
+            .strategies
+            .into_iter()
+            .find(|x| x.engine == "zapret1" && !x.custom)
+            .unwrap()
+            .id;
+        assert!(
+            m.run_failover(Some(alt.clone()), false, false)
+                .await
+                .unwrap()
+                .undo_available
+        );
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&p.state_file)
+            .unwrap();
+        let _err = m.undo_strategy().await.unwrap_err();
+        drop(lock);
+        assert!(m.get_state().undo_available);
+        drop(m);
+        let reopened = AppManager::new(p);
+
+        assert!(
+            reopened.get_state().active_strategy != "custom-unique"
+                && reopened
+                    .get_zapret_config(None)
+                    .unwrap()
+                    .config
+                    .nfqws_ports_tcp
+                    != "10027"
+        );
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn regression_failed_switch() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        select_unique_strategy(&m).await;
+        let alt = m
+            .get_state()
+            .strategies
+            .into_iter()
+            .find(|x| x.engine == "zapret1" && !x.custom)
+            .unwrap()
+            .id;
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&p.state_file)
+            .unwrap();
+        let _err = m
+            .run_failover(Some(alt.clone()), false, false)
+            .await
+            .unwrap_err();
+        drop(lock);
+
+        drop(m);
+        let reopened = AppManager::new(p);
+
+        assert_eq!(
+            reopened
+                .get_zapret_config(None)
+                .unwrap()
+                .config
+                .nfqws_ports_tcp,
+            "10027"
+        );
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn regression_failed_geo() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        assert_eq!(m.get_state().game_settings.twitch_1080p_mode, "off");
+        m.update_settings(SettingsPatch::default()).unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&p.state_file)
+            .unwrap();
+        let _err = m
+            .set_twitch_1080p_mode("vpn".into(), None, Some(vec!["twitch_1080p".into()]))
+            .await
+            .unwrap_err();
+        drop(lock);
+
+        m.update_settings(SettingsPatch {
+            check_interval_minutes: Some(37),
+            ..Default::default()
+        })
+        .unwrap();
+        drop(m);
+        let reopened = AppManager::new(p).get_state();
+
+        assert_eq!(reopened.game_settings.twitch_1080p_mode, "off");
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn regression_pin_duplicate() {
+        let a = tempfile::tempdir().unwrap();
+        let m = AppManager::new(test_paths(a.path()));
+        m.save_domain_rules(vec![DomainRouteRule {
+            domain_suffix: "youtube.com".into(),
+            route: "direct".into(),
+            source: "manual".into(),
+        }])
+        .await
+        .unwrap();
+        let watch = |id: &str, route: Option<String>| WatchEntry {
+            id: format!("catalog:{id}"),
+            catalog_id: Some(id.into()),
+            url: String::new(),
+            label: id.into(),
+            excluded: false,
+            pinned_route: route,
+        };
+        let s = m
+            .save_watchlist(vec![watch("youtube", Some("direct".into()))])
+            .await
+            .unwrap();
+
+        assert_eq!(s.domain_rules.len(), 1);
+        let s = m.save_domain_rules(vec![]).await.unwrap();
+        assert!(s.domain_rules.is_empty());
+
+        let mut list = s.watchlist;
+        list.push(watch("discord", None));
+        let s = m.save_watchlist(list).await.unwrap();
+        assert!(s.domain_rules.is_empty(), "recreated: {:?}", s.domain_rules);
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn regression_failed_site_rollback() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        m.mutate_and_persist(|st| {
+            st.domain_rules = vec![DomainRouteRule {
+                domain_suffix: "example.org".into(),
+                route: "vpn".into(),
+                source: "auto_fix".into(),
+            }];
+            st.site_fix_decisions = vec![SiteFixDecision {
+                watch_id: "watch-1".into(),
+                domain: "example.org".into(),
+                route: Some("vpn".into()),
+                source: "auto_fix".into(),
+                status: "fixed".into(),
+                ..Default::default()
+            }];
+        })
+        .unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&p.state_file)
+            .unwrap();
+        let _err = m.rollback_site_fix("watch-1").await.unwrap_err();
+        drop(lock);
+
+        m.update_settings(SettingsPatch {
+            check_interval_minutes: Some(37),
+            ..Default::default()
+        })
+        .unwrap();
+        drop(m);
+        let st = AppManager::new(p).get_state();
+
+        assert_eq!(st.domain_rules.len(), 1);
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn regression_exclusion_read() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        select_unique_strategy(&m).await;
+        game_fixes::write_user_exclude_domains(&p, &["important.example.org".into()]).unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(p.lists_dir.join("zhub-user-exclude.txt"))
+            .unwrap();
+        assert!(m.get_zapret_config(None).is_err());
+        drop(lock);
+        let mut editor = m.get_zapret_config(None).unwrap();
+
+        editor.config.nfqws_ports_tcp = "10028".into();
+        m.save_zapret_config(SaveZapretConfigRequest {
+            config: editor.config,
+            custom_domains: editor.custom_domains,
+            exclude_domains: editor.exclude_domains,
+            apply_now: false,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            game_fixes::try_read_user_excludes(&p).unwrap(),
+            ["important.example.org"]
+        );
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn regression_exclusion_runtime() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        select_unique_strategy(&m).await;
+        let cfg = m.get_zapret_config(None).unwrap().config;
+        m.save_zapret_config(SaveZapretConfigRequest {
+            config: cfg,
+            custom_domains: vec![],
+            exclude_domains: vec!["important.example.org".into()],
+            apply_now: false,
+        })
+        .await
+        .unwrap();
+        let list = p.lists_dir.join("zapret-hosts-user-exclude.txt");
+        assert!(std::fs::read_to_string(&list)
+            .unwrap()
+            .contains("important.example.org"));
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(p.lists_dir.join("zhub-user-exclude.txt"))
+            .unwrap();
+        m.update_settings(SettingsPatch {
+            custom_domains: Some(vec!["other.example.org".into()]),
+            ..Default::default()
+        })
+        .unwrap_err();
+        drop(lock);
+
+        assert!(std::fs::read_to_string(&list)
+            .unwrap()
+            .contains("important.example.org"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn regression_group_spaces() {
+        let a = tempfile::tempdir().unwrap();
+        let m = AppManager::new(test_paths(a.path()));
+        let group = format!("{} extra", "g".repeat(99));
+        let res = m
+            .import_vpn_smart(
+                "trojan://demo@one.example.org:443#First".into(),
+                Some(group),
+            )
+            .await
+            .unwrap();
+        let raw = res.state.profiles[0].source_group.as_ref().unwrap();
+        let key = format!("group:{}", raw.trim());
+
+        m.delete_vpn_group(key).await.unwrap();
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn regression_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+        let res = mgr.import_vpn_profiles(
+                "vless://11111111-2222-3333-4444-555555555555@192.0.2.1:443?security=tls&sni=example.com#Lab".into(), None,
+            ).unwrap();
+        let id = res.state.profiles[0].id.clone();
+        let file = paths.config_dir.join("sing-box.json");
+        mgr.connect_vpn(id.clone()).await.unwrap();
+        assert!(file.exists());
+        mgr.set_mode("off".into()).await.unwrap();
+        assert!(!file.exists());
+        mgr.connect_vpn(id).await.unwrap();
+        *mgr.vpn_guard.lock().await = Some(platform::review_finished_child());
+        mgr.reconcile_combined_session().await.unwrap();
+        assert_eq!(mgr.get_state().mode, "off");
+        assert!(
+            !std::fs::read_to_string(file)
+                .unwrap_or_default()
+                .contains("11111111-2222-3333-4444-555555555555"),
+            "runtime config retains test UUID after VPN exit"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_geo_changes_preserve_routes_and_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let manager = AppManager::new(paths.clone());
+        let services = Some(vec!["twitch_1080p".to_owned()]);
+        let vpn = manager.set_twitch_1080p_mode("vpn".into(), None, services.clone()).await.unwrap();
+        assert_eq!(vpn.domain_rules.len(), 2);
+        let saved = paths.config_dir.join("saved-state");
+        std::fs::rename(&paths.state_file, &saved).unwrap();
+        std::fs::create_dir(&paths.state_file).unwrap();
+        for mode in ["off", "sni_proxy"] {
+            assert!(manager.set_twitch_1080p_mode(mode.into(), None, Some(vec![])).await.is_err());
+            assert_eq!(manager.get_state().game_settings.twitch_1080p_mode, "vpn");
+            assert_eq!(manager.get_state().domain_rules, vpn.domain_rules);
+        }
+        let hosts = paths.config_dir.join("test-hosts");
+        std::fs::write(&hosts, "127.0.0.1 localhost\n").unwrap();
+        crate::twitch_1080p::with_hosts_entry(
+            &hosts, "1.1.1.1".parse().unwrap(), &["example.org"], || Ok(())
+        ).unwrap();
+        let before = std::fs::read(&hosts).unwrap();
+        manager.emit_ephemeral(|st| {
+            st.game_settings.twitch_1080p_mode = "sni_proxy".into();
+            st.domain_rules.clear();
+        });
+        assert!(manager.set_twitch_1080p_mode("vpn".into(), None, services).await.is_err());
+        assert_eq!(std::fs::read(hosts).unwrap(), before);
+        assert_eq!(manager.get_state().game_settings.twitch_1080p_mode, "sni_proxy");
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn locked_hostlist_preserves_game_domains() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        m.update_settings(SettingsPatch {
+            zapret_engine: Some("zapret1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        m.apply_game_fix("roblox_bypass".into(), true, false)
+            .await
+            .unwrap();
+        let host = p.lists_dir.join("zapret-hosts-user.txt");
+        let before = platform::read_hostlist_file(&host);
+        assert!(!before.is_empty());
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(p.lists_dir.join("list-general-user.txt"))
+            .unwrap();
+        let _ = m
+            .update_settings(SettingsPatch {
+                custom_domains: Some(vec!["example.org".into()]),
+                ..Default::default()
+            })
+            .unwrap_err();
+        drop(lock);
+        assert_eq!(before, platform::read_hostlist_file(&host));
+    }
+    #[tokio::test]
+    async fn twitch_respects_backup_rule_limit() {
+        let a = tempfile::tempdir().unwrap();
+        let m = AppManager::new(test_paths(a.path()));
+        let rules = (0..4095)
+            .map(|i| DomainRouteRule {
+                domain_suffix: format!("d{i}.example.org"),
+                route: "vpn".into(),
+                source: "manual".into(),
+            })
+            .collect();
+        m.save_domain_rules(rules).await.unwrap();
+        let before = m.get_state();
+        let err = m
+            .set_twitch_1080p_mode("vpn".into(), None, Some(vec!["twitch_1080p".into()]))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ZhubError::Validation { field, .. } if field == "domain_rules"
+        ));
+        assert_eq!(m.get_state().domain_rules, before.domain_rules);
+        assert_eq!(
+            m.get_state().game_settings.twitch_1080p_mode,
+            before.game_settings.twitch_1080p_mode
+        );
+        let mut rules = before.domain_rules;
+        rules.pop();
+        m.save_domain_rules(rules).await.unwrap();
+        let st = m
+            .set_twitch_1080p_mode("vpn".into(), None, Some(vec!["twitch_1080p".into()]))
+            .await
+            .unwrap();
+        assert_eq!(st.domain_rules.len(), 4096);
+        let pw = "fixture-password".to_owned();
+        let b = m.export_encrypted_backup(pw.clone()).unwrap();
+        m.import_encrypted_backup(b, pw).unwrap();
+    }
+
+    #[test]
+    fn synced_flowseal_preserves_selection_and_favorite_on_refresh_and_restart() {
+        let a = tempfile::tempdir().unwrap();
+        let p = test_paths(a.path());
+        let m = AppManager::new(p.clone());
+        let id = m
+            .get_state()
+            .strategies
+            .into_iter()
+            .find(|s| s.name == "Flowseal: general (ALT10)")
+            .unwrap()
+            .id;
+        m.mutate_and_persist(|st| {
+            st.zapret_engine = "zapret2".into();
+            st.active_strategy = id.clone();
+            st.favorite_strategies = vec![id.clone()];
+        })
+        .unwrap();
+        std::fs::create_dir_all(&p.custom_strategies_dir).unwrap();
+        std::fs::write(
+            p.custom_strategies_dir.join("flowseal-general-alt10.z2"),
+            catalog::read_strategy_text(&id, None).unwrap(),
+        )
+        .unwrap();
+        let password = "fixture-password".to_owned();
+        let backup = m.export_encrypted_backup(password.clone()).unwrap();
+        let mut refreshed = m.get_state();
+        refreshed.strategies = catalog::list_strategies(Some(&p.custom_strategies_dir));
+        AppManager::remap_synced_strategies(&mut refreshed);
+        drop(m);
+        let reopened = AppManager::new(p);
+        for st in [refreshed, reopened.get_state()] {
+            assert_eq!(st.active_strategy, "custom-flowseal-general-alt10");
+            assert_eq!(st.favorite_strategies, [st.active_strategy]);
+        }
+        reopened.import_encrypted_backup(backup, password).unwrap();
+        assert_eq!(reopened.get_state().favorite_strategies, ["custom-flowseal-general-alt10"]);
+    }
+    #[tokio::test]
+    async fn backup_merge_with_active_twitch_rules_obeys_domain_limit() {
+        let a = tempfile::tempdir().unwrap();
+        let m = AppManager::new(test_paths(a.path()));
+        let current = m
+            .set_twitch_1080p_mode("vpn".into(), None, Some(vec!["twitch_1080p".into()]))
+            .await
+            .unwrap();
+        let rules: Vec<_> = (0..4095)
+            .map(|i| DomainRouteRule {
+                domain_suffix: format!("d{i}.example.org"),
+                route: "vpn".into(),
+                source: "manual".into(),
+            })
+            .collect();
+        let result = m.restore_backup_payload(serde_json::json!({
+            "schema": 1,
+            "domain_rules": rules,
+        }));
+        assert!(matches!(result, Err(ZhubError::Validation { .. })));
+        assert_eq!(m.get_state().domain_rules, current.domain_rules);
     }
 }

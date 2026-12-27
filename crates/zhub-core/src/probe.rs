@@ -1299,15 +1299,25 @@ pub async fn probe_service(
     };
 
     let udp_fut = async {
-        if item.supports_udp && proxy_url.is_none() {
-            let (r1, r2) = tokio::join!(
-                probe_udp_stun("stun.cloudflare.com", 3478, STUN_TIMEOUT_MS),
-                probe_udp_stun("stun.l.google.com", 19302, STUN_TIMEOUT_MS),
-            );
-            Some(r1.0 || r2.0)
-        } else {
-            None
+        if !item.supports_udp {
+            return None;
         }
+        let proxy = match proxy_url {
+            Some(url) => Some(route_check_proxy(url)?),
+            None => None,
+        };
+        let check = |host, port| async move {
+            if let Some((listener, password)) = proxy {
+                stun_via_route_check(listener, password, host, port).await
+            } else {
+                probe_udp_stun(host, port, STUN_TIMEOUT_MS).await.0
+            }
+        };
+        let (a, b) = tokio::join!(
+            check("stun.cloudflare.com", 3478),
+            check("stun.l.google.com", 19302),
+        );
+        Some(a || b)
     };
 
     let (mut results, cdn_res, udp_ok) = tokio::join!(checks_fut, cdn_fut, udp_fut);
@@ -1509,6 +1519,65 @@ pub async fn probe_services_parallel(
     });
 
     join_all(futs).await.into_iter().collect()
+}
+
+// Only the session's authenticated mixed listener supports routed UDP.
+// In particular, do not send a direct probe when a strategy proxy is active.
+fn route_check_proxy(url: &str) -> Option<(SocketAddr, &str)> {
+    let (password, port) = url.strip_prefix("http://route:")?.split_once("@127.0.0.1:")?;
+    if password.len() != 32 || !password.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((SocketAddr::from((Ipv4Addr::LOCALHOST, port.parse::<u16>().ok()?)), password))
+}
+
+async fn stun_via_route_check(listener: SocketAddr, password: &str, host: &str, port: u16) -> bool {
+    let exchange = async {
+        let mut control = TcpStream::connect(listener).await?;
+        control.write_all(&[5, 1, 2]).await?;
+        let mut reply = [0; 2];
+        control.read_exact(&mut reply).await?;
+        if reply != [5, 2] { return Ok(false); }
+        let mut auth = b"\x01\x05route".to_vec();
+        auth.push(password.len() as u8);
+        auth.extend_from_slice(password.as_bytes());
+        control.write_all(&auth).await?;
+        control.read_exact(&mut reply).await?;
+        if reply != [1, 0] { return Ok(false); }
+
+        // SOCKS5 UDP ASSOCIATE. Keep the control stream open for the entire exchange.
+        control.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        let mut bound = [0; 10];
+        control.read_exact(&mut bound).await?;
+        if bound[..4] != [5, 0, 0, 1] { return Ok(false); }
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        socket.connect((Ipv4Addr::LOCALHOST, u16::from_be_bytes([bound[8], bound[9]]))).await?;
+
+        // Pass the hostname through unchanged for domain routing and tunnel DNS.
+        let mut packet = vec![0, 0, 0, 3, host.len() as u8];
+        packet.extend_from_slice(host.as_bytes());
+        packet.extend_from_slice(&port.to_be_bytes());
+        packet.extend_from_slice(&[0, 1, 0, 0]);
+        packet.extend_from_slice(&STUN_MAGIC_COOKIE);
+        let id = rand::random::<[u8; 12]>();
+        packet.extend_from_slice(&id);
+        socket.send(&packet).await?;
+        let mut buf = [0; 1024];
+        let n = socket.recv(&mut buf).await?;
+        if n < 7 || buf[..3] != [0, 0, 0] { return Ok(false); }
+        let offset = match buf[3] {
+            1 => 10,
+            3 => 7 + usize::from(buf[4]),
+            4 => 22,
+            _ => return Ok(false),
+        };
+        Ok::<bool, std::io::Error>(n >= offset + 20
+            && buf[offset-2..offset] == port.to_be_bytes()
+            && buf[offset..offset+2] == [1, 1]
+            && buf[offset+4..offset+8] == STUN_MAGIC_COOKIE
+            && buf[offset+8..offset+20] == id)
+    };
+    matches!(tokio::time::timeout(Duration::from_millis(STUN_TIMEOUT_MS), exchange).await, Ok(Ok(true)))
 }
 
 pub async fn probe_udp_stun(
@@ -2586,6 +2655,46 @@ mod tests {
 
         assert!(!res.ok);
         assert_eq!(res.failure_stage, "isp_redirect");
+    }
+
+    #[tokio::test]
+    async fn route_check_stun_uses_authenticated_mixed_listener() {
+        assert!(route_check_proxy("http://scan:pass@127.0.0.1:1234").is_none());
+        let Some(bin) = std::env::var_os("ZHUB_TEST_SING_BOX") else { return };
+        let mut cfg = serde_json::json!({
+            "log": {"level":"error"},
+            "dns": {"servers":[{"type":"hosts","tag":"fixture",
+                "predefined":{"stun.test":["127.0.0.1"]}}]},
+            "inbounds":[],
+            "outbounds":[{"type":"direct","tag":"direct","domain_resolver":"fixture"}],
+            "route":{"rules":[
+                {"domain":["stun.test"],"action":"route","outbound":"direct"},
+                {"network":"udp","action":"reject"}
+            ]}
+        });
+        let proxy = crate::combined::add_route_check_listener(&mut cfg).unwrap();
+        let (addr, pass) = route_check_proxy(&proxy).unwrap();
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let mut child = tokio::process::Command::new(bin)
+            .args(["run", "-c", "stdin"]).stdin(std::process::Stdio::piped())
+            .kill_on_drop(true).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(cfg.to_string().as_bytes()).await.unwrap();
+        for _ in 0..100 {
+            if TcpStream::connect(addr).await.is_ok() { break; }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let reply = tokio::spawn(async move {
+            let mut data = [0; 64];
+            let (n, src) = server.recv_from(&mut data).await.unwrap();
+            assert_eq!(n, 20);
+            data[0] = 1;
+            server.send_to(&data[..n], src).await.unwrap();
+        });
+        let ok = stun_via_route_check(addr, pass, "stun.test", port).await;
+        let _ = child.kill().await;
+        assert!(ok);
+        reply.await.unwrap();
     }
 
     #[tokio::test]

@@ -247,23 +247,6 @@ async fn close_affected_connections_at(
     };
     let auth = format!("Bearer {secret}");
     let list_url = format!("{base_url}/connections");
-    if default_changed && unchanged_processes.is_empty() {
-        match client
-            .delete(&list_url)
-            .header("Authorization", &auth)
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => {}
-            Ok(r) => tracing::warn!(
-                "live_routes: Clash API DELETE /connections returned HTTP {}",
-                r.status()
-            ),
-            Err(err) => tracing::warn!("live_routes: Clash API DELETE /connections failed: {err}"),
-        }
-        return;
-    }
-
     let resp = match client
         .get(&list_url)
         .header("Authorization", &auth)
@@ -310,6 +293,15 @@ async fn close_affected_connections_at(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
 
+            if combined::is_protected_process(proc_path) || combined::is_protected_process(proc_name) {
+                return None;
+            }
+
+            // Clash reports the matched rule, e.g. "rule_set=apps-default-vpn => route(vpn)".
+            // Domain, LAN and inbound rules do not change with the default. Older
+            // controllers may omit the rule; retain process-based selection then.
+            let matched = conn.get("rule").and_then(Value::as_str).unwrap_or("").trim();
+            let uses_default = matched.is_empty() || matched.starts_with("rule_set=apps-default-");
             let is_full_path = |p: &str| p.contains('/') || p.contains('\\');
             let unchanged_full_path = unchanged_processes
                 .iter()
@@ -318,7 +310,7 @@ async fn close_affected_connections_at(
                 (!unchanged_full_path || is_full_path(p))
                     && process_matches_rule(p, proc_path, proc_name)
             });
-            let affected_by_default = default_changed
+            let affected_by_default = default_changed && uses_default
                 && !unchanged_processes
                     .iter()
                     .any(|p| process_matches_rule(p, proc_path, proc_name));
@@ -496,7 +488,16 @@ mod tests {
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let first_line = req.lines().next().unwrap_or("");
                     if first_line.starts_with("GET /connections ") {
-                        let body = r#"{"connections":[{"id":"conn-chrome","metadata":{"process":"chrome.exe","processPath":"C:\\Program Files\\Chrome\\chrome.exe"}},{"id":"../bad-id","metadata":{"process":"chrome.exe","processPath":"C:\\Program Files\\Chrome\\chrome.exe"}},{"id":"bad?q=1","metadata":{"process":"chrome.exe","processPath":"C:\\Program Files\\Chrome\\chrome.exe"}},{"id":"conn-ssh","metadata":{"process":"ssh.exe","processPath":"C:\\Windows\\System32\\OpenSSH\\ssh.exe"}}]}"#;
+                        let body = r#"{"connections":[
+                            {"id":"conn-chrome","rule":"rule_set=apps-default-vpn => route(vpn)","metadata":{"process":"chrome.exe","processPath":"C:\\Program Files\\Chrome\\chrome.exe"}},
+                            {"id":"../bad-id","metadata":{"process":"chrome.exe"}},
+                            {"id":"bad?q=1","metadata":{"process":"chrome.exe"}},
+                            {"id":"conn-ssh","rule":"domain_suffix=example.org => route(direct)","metadata":{"process":"ssh.exe"}},
+                            {"id":"conn-lan","rule":"ip_is_private=true => route(direct)","metadata":{"process":"other.exe"}},
+                            {"id":"conn-zhub","metadata":{"processPath":"/opt/ZHub/ZHub"}},
+                            {"id":"conn-box","metadata":{"process":"SING-BOX.EXE"}},
+                            {"id":"conn-app","rule":"rule_set=apps-name-direct => route(direct)","metadata":{"process":"editor.exe"}}
+                        ]}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                             body.len(),
@@ -524,6 +525,88 @@ mod tests {
 
         let calls = deleted_paths.lock().unwrap().clone();
         assert_eq!(calls, vec!["/connections/conn-chrome".to_string()]);
+        for unchanged in [vec![], vec!["editor.exe".to_string()]] {
+            deleted_paths.lock().unwrap().clear();
+            close_affected_connections_at(&base, "test-secret", &[], true, &unchanged).await;
+            assert_eq!(*deleted_paths.lock().unwrap(), ["/connections/conn-chrome"]);
+        }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn live_routes_keeps_protected_zhub_rules_before_user_and_default_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_path_buf();
+        let paths = platform::AppPaths {
+            config_dir: base.join("config"),
+            data_dir: base.join("data"),
+            state_file: base.join("config/state.json"),
+            secrets_file: base.join("config/secrets.json"),
+            custom_strategies_dir: base.join("config/strategies"),
+            zapret_dir: base.join("data/zapret"),
+            zapret2_dir: base.join("data/zapret2"),
+            lua_dir: base.join("data/zapret2/lua"),
+            lists_dir: base.join("data/lists"),
+            fake_dir: base.join("data/fake"),
+            backup_dir: base.join("data/backups"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let profile = crate::vpn::import_profiles_report(
+            "vless://11111111-2222-3333-4444-555555555555@192.0.2.1:443?security=tls&sni=example.com#Lab",
+            None,
+        )
+        .unwrap()
+        .0
+        .remove(0);
+        let (mut cfg, _scope) = combined::prepare(
+            &profile,
+            vec![],
+            vec![crate::DomainRouteRule {
+                domain_suffix: "example.org".into(),
+                route: "vpn".into(),
+                source: "manual".into(),
+            }],
+            "vpn",
+        )
+        .await
+        .unwrap();
+        let _scan = combined::add_scan_listener(&mut cfg).unwrap();
+        let _live = LiveRoutes::prepare(
+            &paths,
+            "combined",
+            "vpn",
+            &[AppRouteRule {
+                process: "browser.exe".into(),
+                route: "vpn".into(),
+            }],
+            1,
+            &mut cfg,
+        )
+        .await
+        .unwrap();
+
+        let route_rules = cfg["route"]["rules"].as_array().unwrap();
+        let prot_route_idx = route_rules
+            .iter()
+            .position(combined::is_protected_process_rule)
+            .expect("protected route rule");
+        let first_ruleset_idx = route_rules
+            .iter()
+            .position(|r| r.get("rule_set").is_some())
+            .expect("first live rule_set");
+        assert!(prot_route_idx < first_ruleset_idx);
+        assert_eq!(route_rules[prot_route_idx]["outbound"], "bypass");
+
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        let prot_dns_idx = dns_rules
+            .iter()
+            .position(combined::is_protected_process_rule)
+            .expect("protected dns rule");
+        let first_dns_ruleset_idx = dns_rules
+            .iter()
+            .position(|r| r.get("rule_set").is_some())
+            .expect("first live dns rule_set");
+        assert!(prot_dns_idx < first_dns_ruleset_idx);
+        assert_eq!(dns_rules[prot_dns_idx]["server"], "bootstrap");
     }
 }
