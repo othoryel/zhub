@@ -66,12 +66,23 @@ impl LiveRoutes {
             .ok_or_else(|| ZhubError::Config("Missing domain routes".into()))?;
         let mut process_dns_rules = Vec::new();
         let mut default_dns_rules = Vec::new();
+        let mut need_dns_zapret = false;
         for set in sets(mode, default, rules)? {
             let path = dir.path().join(&set.tag);
             platform::atomic_write_bytes(&path, &set.bytes, true)?;
             sources.push(json!({"type":"local", "tag":set.tag, "format":"source", "path":path}));
             let entry = json!({"rule_set":[set.tag], "action":"route", "outbound":set.outbound});
-            let dns_server = if set.outbound == "vpn" { "dns" } else { "bootstrap" };
+            // In combined/local-split mode, apps routed through Zapret (`outbound == "direct"`)
+            // use `dns-zapret` (1.1.1.1 via the Zapret outbound) so ISP DNS poisoning cannot
+            // break Zapret apps, while Direct/Bypass apps keep local `bootstrap` DNS.
+            let dns_server = if set.outbound == "vpn" {
+                "dns"
+            } else if mode != "vpn" && set.outbound == "direct" {
+                need_dns_zapret = true;
+                "dns-zapret"
+            } else {
+                "bootstrap"
+            };
             if set.tag.starts_with("apps-default-") {
                 routes.push(entry);
                 // Keep default DNS policy synchronized with live default-route changes
@@ -80,7 +91,7 @@ impl LiveRoutes {
             } else {
                 // Process-level DNS rules mirror route priority so apps routed
                 // to VPN resolve through VPN DNS while Zapret/Direct apps use
-                // local bootstrap DNS (avoiding ISP DNS poisoning or CDN mismatch).
+                // their corresponding DNS servers.
                 process_dns_rules.push(json!({"rule_set": [set.tag], "server": dns_server}));
                 routes.insert(process_index, entry);
                 process_index += 1;
@@ -88,6 +99,9 @@ impl LiveRoutes {
         }
         cfg["route"]["rule_set"] = Value::Array(sources);
         cfg["route"]["find_process"] = json!(true);
+        if need_dns_zapret {
+            combined::ensure_dns_server(cfg, "dns-zapret", "direct");
+        }
         if !process_dns_rules.is_empty() || !default_dns_rules.is_empty() {
             if cfg["dns"].get("rules").is_none() {
                 cfg["dns"]["rules"] = json!([]);
@@ -608,5 +622,33 @@ mod tests {
             .expect("first live dns rule_set");
         assert!(prot_dns_idx < first_dns_ruleset_idx);
         assert_eq!(dns_rules[prot_dns_idx]["server"], "bootstrap");
+
+        // Zapret process/default rule sets in combined mode must resolve via `dns-zapret`
+        // (1.1.1.1 over Zapret outbound), while bypass/direct keeps `bootstrap`.
+        assert!(cfg["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["tag"] == "dns-zapret"));
+        assert!(dns_rules
+            .iter()
+            .any(|r| r["rule_set"] == json!(["apps-name-zapret"]) && r["server"] == "dns-zapret"));
+        assert!(dns_rules
+            .iter()
+            .any(|r| r["rule_set"] == json!(["apps-default-zapret"]) && r["server"] == "dns-zapret"));
+        assert!(dns_rules
+            .iter()
+            .any(|r| r["rule_set"] == json!(["apps-name-direct"]) && r["server"] == "bootstrap"));
+
+        if let Some(bin) = std::env::var_os("ZHUB_TEST_SING_BOX") {
+            let check_path = dir.path().join("live-routes-check.json");
+            std::fs::write(&check_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+            let status = std::process::Command::new(bin)
+                .args(["check", "-c"])
+                .arg(&check_path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "sing-box check failed for live_routes combined config");
+        }
     }
 }

@@ -451,6 +451,13 @@ export function TelegramPage() {
           </div>
         ) : null}
 
+        {running ? (
+          <div role="alert" className="mx-4 mt-3 flex items-start gap-2.5 rounded-lg border border-[var(--status-warn)]/30 bg-[var(--status-warn-soft)] px-3.5 py-3 text-[12px] text-[var(--text-secondary)]">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" strokeWidth={1.6} />
+            <span>{ru ? 'Если в Telegram не загружаются картинки, видео или стикеры, откройте «Настройки прокси» ниже и включите «Медиа и фото через CF», затем сохраните настройки.' : 'If Telegram images, videos, or stickers do not load, open “Proxy settings” below, enable “Media & photos via CF”, and save the settings.'}</span>
+          </div>
+        ) : null}
+
         <div className="divide-y divide-[var(--border-subtle)]">
           {/* Row 1: Quick Connect on PC + Access Mode Toggle */}
           <div className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">

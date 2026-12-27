@@ -32,9 +32,9 @@ const GITHUB_ACCEPT: &str = "application/vnd.github+json";
 const API_TIMEOUT_SECS: u64 = 12;
 const DOWNLOAD_TIMEOUT_SECS: u64 = 180;
 const MAX_SHA256SUM_BYTES: usize = 64 * 1024;
-const MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_BINARY_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_SINGBOX_BYTES: u64 = 80 * 1024 * 1024;
+const MAX_SINGBOX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_FAKE_BIN_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_LUA_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const PROGRESS_EMIT_INTERVAL_BYTES: u64 = 256 * 1024;
@@ -512,6 +512,17 @@ async fn fetch_zhub_latest_from(
                 return Ok(info);
             }
         }
+    } else if matches!(resp.status().as_u16(), 403 | 429) {
+        if let Some(rel) = fetch_release_page_fallback(client, releases).await {
+            if let Some(info) = app_release_info(
+                &rel,
+                ZHUB_VERSION,
+                crate::app_update::host_target(),
+            ) {
+                return Ok(info);
+            }
+        }
+        return Err(format!("zhub release API returned HTTP {}", resp.status()));
     } else if resp.status() != reqwest::StatusCode::NOT_FOUND {
         return Err(format!("zhub release API returned HTTP {}", resp.status()));
     }
@@ -552,6 +563,11 @@ pub(super) async fn fetch_release_latest(
         .map_err(|e| format!("{label} release check failed: {e}"))?;
 
     if !resp.status().is_success() {
+        if matches!(resp.status().as_u16(), 403 | 429) {
+            if let Some(release) = fetch_release_page_fallback(client, api_url).await {
+                return Ok(release);
+            }
+        }
         return Err(format!(
             "{label} release API returned HTTP {}",
             resp.status()
@@ -569,12 +585,69 @@ pub(super) async fn fetch_release_latest(
     Ok(rel)
 }
 
+async fn fetch_release_page_fallback(
+    client: &reqwest::Client,
+    api_url: &str,
+) -> Option<GithubRelease> {
+    let page_url = github_release_page_url(api_url)?;
+    let page = client.get(page_url).send().await.ok()?;
+    if !page.status().is_success() {
+        return None;
+    }
+    let tag = release_tag_from_url(page.url())?;
+    Some(GithubRelease {
+        tag_name: tag,
+        draft: false,
+        prerelease: false,
+        html_url: page.url().to_string(),
+        body: None,
+        assets: Vec::new(),
+    })
+}
+
+fn github_release_page_url(api_url: &str) -> Option<String> {
+    let repo = api_url
+        .strip_prefix("https://api.github.com/repos/")?
+        .strip_suffix("/releases/latest")?;
+    if repo.is_empty() || repo.contains('/') && repo.split('/').count() != 2 {
+        return None;
+    }
+    Some(format!("https://github.com/{repo}/releases/latest"))
+}
+
+fn release_tag_from_url(url: &Url) -> Option<String> {
+    if url.scheme() != "https" || url.host_str() != Some("github.com") {
+        return None;
+    }
+    let parts: Vec<_> = url.path_segments()?.collect();
+    if parts.len() >= 4
+        && parts[parts.len() - 2] == "tag"
+        && parts[0] != ""
+        && parts[1] != ""
+        && parts[2] == "releases"
+    {
+        let tag = parts.last()?.trim();
+        if !tag.is_empty() {
+            return Some(tag.to_string());
+        }
+    }
+    None
+}
+
+fn is_github_rate_limit_error(error: &str) -> bool {
+    error.contains("HTTP 403") || error.contains("HTTP 429")
+}
+
 async fn fetch_zapret_latest(client: &reqwest::Client) -> Result<GithubRelease, String> {
     fetch_release_latest(client, ZAPRET_REPO_API, "zapret").await
 }
 
 async fn fetch_zapret2_latest(client: &reqwest::Client) -> Result<GithubRelease, String> {
     fetch_release_latest(client, ZAPRET2_REPO_API, "zapret2").await
+}
+
+async fn fetch_singbox_latest(client: &reqwest::Client) -> Result<GithubRelease, String> {
+    fetch_release_latest(client, SINGBOX_REPO_API, "sing-box").await
 }
 
 fn find_release_archive_asset_with_ext<'a>(
@@ -683,6 +756,10 @@ pub async fn check_all_updates_for_engine(
         ..UpdateStatus::default()
     };
 
+    let (singbox_ver, singbox_needs_lx) = crate::components::installed_singbox_version(paths).await;
+    status.singbox_installed = singbox_ver.clone();
+    status.singbox_release_url = "https://github.com/Leadaxe/sing-box-lx/releases".to_string();
+
     let client = match build_api_client() {
         Ok(c) => c,
         Err(e) => {
@@ -691,10 +768,11 @@ pub async fn check_all_updates_for_engine(
         }
     };
 
-    let (zhub_res, zapret2_res, zapret1_res) = tokio::join!(
+    let (zhub_res, zapret2_res, zapret1_res, singbox_res) = tokio::join!(
         fetch_zhub_latest(&client),
         fetch_zapret2_latest(&client),
-        fetch_zapret_latest(&client)
+        fetch_zapret_latest(&client),
+        fetch_singbox_latest(&client)
     );
 
     let mut errors = Vec::new();
@@ -707,27 +785,31 @@ pub async fn check_all_updates_for_engine(
             status.zhub_release_notes = info.notes;
             status.zhub_installable_tag = info.installable_tag;
         }
-        Err(err) => errors.push(err),
+        Err(err) if !is_github_rate_limit_error(&err) => errors.push(err),
+        Err(_) => {}
     }
 
     let mut v2_asset_name = String::new();
     match zapret2_res {
         Ok(rel) => {
             let tag = rel.tag_name.trim().to_string();
+            let asset = find_zapret2_archive_asset(&rel);
             status.zapret2_update_available = status
                 .zapret2_installed
                 .as_deref()
                 .map(|cur| is_newer_version(cur, &tag))
-                .unwrap_or(false);
+                .unwrap_or(false)
+                && asset.is_some();
             status.zapret2_latest = Some(tag);
             if !rel.html_url.trim().is_empty() {
                 status.zapret2_release_url = rel.html_url.clone();
             }
-            if let Some(asset) = find_zapret2_archive_asset(&rel) {
+            if let Some(asset) = asset {
                 v2_asset_name = asset.name.clone();
             }
         }
-        Err(err) => errors.push(err),
+        Err(err) if !is_github_rate_limit_error(&err) => errors.push(err),
+        Err(_) => {}
     }
 
     let mut v1_latest: Option<String> = None;
@@ -737,19 +819,22 @@ pub async fn check_all_updates_for_engine(
     match zapret1_res {
         Ok(rel) => {
             let tag = rel.tag_name.trim().to_string();
+            let asset = find_zapret_archive_asset(&rel);
             v1_update_available = v1_ver
                 .as_deref()
                 .map(|cur| is_newer_version(cur, &tag))
-                .unwrap_or(false);
+                .unwrap_or(false)
+                && asset.is_some();
             v1_latest = Some(tag);
             if !rel.html_url.trim().is_empty() {
                 v1_release_url = rel.html_url.clone();
             }
-            if let Some(asset) = find_zapret_archive_asset(&rel) {
+            if let Some(asset) = asset {
                 v1_asset_name = asset.name.clone();
             }
         }
-        Err(err) => errors.push(err),
+        Err(err) if !is_github_rate_limit_error(&err) => errors.push(err),
+        Err(_) => {}
     }
 
     // Mirror active engine into primary zapret_* fields
@@ -765,6 +850,29 @@ pub async fn check_all_updates_for_engine(
         status.zapret_update_available = v1_update_available;
         status.zapret_release_url = v1_release_url;
         status.zapret_asset_name = v1_asset_name;
+    }
+
+    match singbox_res {
+        Ok(rel) => {
+            let latest = crate::components::version(&rel.tag_name)
+                .unwrap_or_else(|| rel.tag_name.trim().to_string());
+            status.singbox_update_available = singbox_needs_lx
+                || singbox_ver
+                    .as_deref()
+                    .is_some_and(|cur| is_newer_version(cur, &latest));
+            status.singbox_update_available &= !rel.assets.is_empty();
+            status.singbox_latest = Some(latest);
+            if !rel.html_url.trim().is_empty() {
+                status.singbox_release_url = rel.html_url;
+            }
+        }
+        Err(err) if !is_github_rate_limit_error(&err) => {
+            status.singbox_update_available = singbox_needs_lx;
+            errors.push(err);
+        }
+        Err(_) => {
+            status.singbox_update_available = singbox_needs_lx;
+        }
     }
 
     if !errors.is_empty() {
@@ -1846,7 +1954,8 @@ pub(super) fn parse_github_asset_sha256_digest(digest: Option<&str>) -> Option<S
 fn find_singbox_checksum_asset(rel: &GithubRelease) -> Option<&GithubAsset> {
     rel.assets.iter().find(|a| {
         let n = a.name.to_ascii_lowercase();
-        (n.contains("checksums") || n.contains("sha256")) && n.ends_with(".txt")
+        (n.contains("checksums") || n.contains("sha256"))
+            && (n.ends_with(".txt") || !n.contains('.'))
     })
 }
 
@@ -2726,6 +2835,25 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn github_release_page_fallback_maps_api_url_and_redirect_tag() {
+        assert_eq!(
+            github_release_page_url(SINGBOX_REPO_API).as_deref(),
+            Some("https://github.com/Leadaxe/sing-box-lx/releases/latest")
+        );
+        assert!(github_release_page_url("https://api.github.com/repos/a/b/issues/latest").is_none());
+        let url = Url::parse("https://github.com/Leadaxe/sing-box-lx/releases/tag/1.14.11-lx.61").unwrap();
+        assert_eq!(release_tag_from_url(&url).as_deref(), Some("1.14.11-lx.61"));
+        assert!(release_tag_from_url(&Url::parse("https://evil.example/Leadaxe/sing-box-lx/releases/tag/1.14.11-lx.61").unwrap()).is_none());
+    }
+
+    #[test]
+    fn github_rate_limit_errors_are_silent_for_update_banner() {
+        assert!(is_github_rate_limit_error("sing-box release API returned HTTP 403 Forbidden"));
+        assert!(is_github_rate_limit_error("zapret release API returned HTTP 429 Too Many Requests"));
+        assert!(!is_github_rate_limit_error("timeout"));
+    }
 
     #[test]
     fn flowseal_skips_classic_strategy_names() {

@@ -102,14 +102,10 @@ async fn destination(buf: &[u8]) -> io::Result<(SocketAddr, usize)> {
     Ok((SocketAddr::new(ip, port), offset))
 }
 
-// Select the physical default route, skipping our TUN even during reconnect.
-pub(crate) fn pin(socket: &impl std::os::windows::io::AsRawSocket, ip: IpAddr) -> io::Result<()> {
-    if ip.is_loopback() {
-        return Ok(());
-    }
-    let v4 = ip.is_ipv4();
+// Select the physical default route interface index, skipping our TUN even during reconnect.
+pub(crate) fn physical_default_interface_index(v4: bool) -> io::Result<u32> {
     // SAFETY: IP Helper allocates a contiguous table containing NumEntries rows.
-    // Copy the chosen index, release the table, and pass a four-byte option to Winsock.
+    // Copy the chosen index and release the table immediately.
     unsafe {
         let mut table = std::ptr::null_mut();
         let err = GetIpForwardTable2(if v4 { AF_INET } else { AF_INET6 }, &mut table);
@@ -143,8 +139,70 @@ pub(crate) fn pin(socket: &impl std::os::windows::io::AsRawSocket, ip: IpAddr) -
             })
             .min();
         FreeMibTable(table.cast());
-        let (_, index) =
-            selected.ok_or_else(|| io::Error::from(io::ErrorKind::NetworkUnreachable))?;
+        selected
+            .map(|(_, index)| index)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NetworkUnreachable))
+    }
+}
+
+/// Returns a routable unicast source IP belonging to the physical default interface
+/// (never `zh-tun`), so Windows Strong Host Send forces ICMP echo probes directly
+/// out the physical NIC instead of into `zh-tun`.
+pub(crate) fn physical_default_source_ip(v4: bool) -> io::Result<IpAddr> {
+    let index = physical_default_interface_index(v4)?;
+    // SAFETY: IP Helper allocates a contiguous MIB_UNICASTIPADDRESS_TABLE freed via FreeMibTable.
+    unsafe {
+        let mut table = std::ptr::null_mut();
+        let err = GetUnicastIpAddressTable(if v4 { AF_INET } else { AF_INET6 }, &mut table);
+        if err != 0 {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+        let rows =
+            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        let mut best: Option<(u8, IpAddr)> = None;
+        for row in rows {
+            if row.InterfaceIndex != index {
+                continue;
+            }
+            let ip = if v4 {
+                let raw = row.Address.Ipv4.sin_addr.S_un.S_addr;
+                let v4_addr = std::net::Ipv4Addr::from(raw.to_ne_bytes());
+                if v4_addr.is_loopback() || v4_addr.is_unspecified() || v4_addr.is_link_local() {
+                    continue;
+                }
+                IpAddr::V4(v4_addr)
+            } else {
+                let bytes = row.Address.Ipv6.sin6_addr.u.Byte;
+                let v6_addr = std::net::Ipv6Addr::from(bytes);
+                let seg0 = v6_addr.segments()[0];
+                if v6_addr.is_loopback()
+                    || v6_addr.is_unspecified()
+                    || (seg0 & 0xffc0) == 0xfe80
+                {
+                    continue;
+                }
+                IpAddr::V6(v6_addr)
+            };
+            // Prefer IpDadStatePreferred (4) over tentative/deprecated addresses.
+            let rank = if row.DadState == 4 { 0u8 } else { 1u8 };
+            if best.as_ref().is_none_or(|(r, _)| rank < *r) {
+                best = Some((rank, ip));
+            }
+        }
+        FreeMibTable(table.cast());
+        best.map(|(_, ip)| ip)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))
+    }
+}
+
+// Select the physical default route, skipping our TUN even during reconnect.
+pub(crate) fn pin(socket: &impl std::os::windows::io::AsRawSocket, ip: IpAddr) -> io::Result<()> {
+    if ip.is_loopback() {
+        return Ok(());
+    }
+    let v4 = ip.is_ipv4();
+    let index = physical_default_interface_index(v4)?;
+    unsafe {
         let (level, key, idx) = if v4 {
             (IPPROTO_IP, IP_UNICAST_IF, index.to_be())
         } else {

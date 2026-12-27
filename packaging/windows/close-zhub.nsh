@@ -125,6 +125,12 @@ Function CloseInstalledZHub
     ${OrIf} $3 == "zhub-daemon.exe"
     ${OrIf} $3 == "tg-ws-proxy.exe"
     ${OrIf} $3 == "zhub-startup.exe"
+    ${OrIf} $3 == "sing-box.exe"
+    ${OrIf} $3 == "sing-box-lx.exe"
+    ${OrIf} $3 == "winws.exe"
+    ${OrIf} $3 == "winws2.exe"
+    ${OrIf} $3 == "nfqws.exe"
+    ${OrIf} $3 == "nfqws2.exe"
       System::Call 'kernel32::ProcessIdToSessionId(i r2, *i .r4) i.r5'
       ${If} $5 != 0
       ${AndIf} $4 == $R0
@@ -156,7 +162,11 @@ Function CloseMatchingProcess
   ${EndIf}
   System::Call 'kernel32::QueryFullProcessImageNameW(p r6, i 0, w .r4, *i ${NSIS_MAX_STRLEN}) i.r5'
   StrCmp $5 0 release
-  StrCmp $4 "$INSTDIR\$3" 0 release
+  ; Engine helpers live below the installation root (usually data\bin).
+  ; Match the verified path prefix so they are stopped before the folder is replaced.
+  StrLen $5 "$INSTDIR\"
+  StrCpy $7 $4 $5
+  StrCmp $7 "$INSTDIR\" 0 release
   System::Call 'kernel32::OpenEventW(i 2, i 0, w "io.github.othoryel.zhub-exit-$2") p.r7'
   ${If} $7 != 0
     System::Call 'kernel32::SetEvent(p r7) i.r5'

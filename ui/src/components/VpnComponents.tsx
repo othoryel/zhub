@@ -56,7 +56,7 @@ export function VpnComponents() {
     }
   }
   useEffect(() => {
-    void check(false);
+    void check(true);
     return () => {
       generation.current++;
     };

@@ -504,12 +504,24 @@ pub struct UpdateStatus {
     pub zapret2_update_available: bool,
     #[serde(default = "default_zapret2_release_url")]
     pub zapret2_release_url: String,
+    #[serde(default)]
+    pub singbox_installed: Option<String>,
+    #[serde(default)]
+    pub singbox_latest: Option<String>,
+    #[serde(default)]
+    pub singbox_update_available: bool,
+    #[serde(default = "default_singbox_release_url")]
+    pub singbox_release_url: String,
     pub checked_at: Option<u64>,
     pub error: String,
 }
 
 fn default_zapret2_release_url() -> String {
     "https://github.com/bol-van/zapret2/releases".to_string()
+}
+
+fn default_singbox_release_url() -> String {
+    "https://github.com/Leadaxe/sing-box-lx/releases".to_string()
 }
 
 impl Default for UpdateStatus {
@@ -530,6 +542,10 @@ impl Default for UpdateStatus {
             zapret2_latest: None,
             zapret2_update_available: false,
             zapret2_release_url: "https://github.com/bol-van/zapret2/releases".to_string(),
+            singbox_installed: None,
+            singbox_latest: None,
+            singbox_update_available: false,
+            singbox_release_url: default_singbox_release_url(),
             checked_at: None,
             error: String::new(),
         }

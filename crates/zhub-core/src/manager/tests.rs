@@ -4122,6 +4122,71 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
     }
 
     #[tokio::test]
+    async fn warp_start_cancelled_while_staging_does_not_publish_stale_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        let profile = crate::warp::build_warp_wireguard_profile(
+            "test".into(), "peer".into(), vec!["172.16.0.2/32".into()], None, Some("192.0.2.1:500"),
+        );
+        let id = profile.id.clone();
+        *mgr.secrets.write().unwrap() = vec![profile];
+        let guard = mgr.vpn_guard.lock().await;
+        let connect = mgr.connect_vpn(id);
+        let off = async {
+            while mgr.switch_epoch.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            let request = mgr.set_mode("off".into());
+            tokio::pin!(request);
+            tokio::select! {
+                biased;
+                _ = &mut request => panic!("operation lock was not held"),
+                _ = tokio::task::yield_now() => {}
+            }
+            drop(guard);
+            request.await.unwrap()
+        };
+        let (first, last) = tokio::join!(connect, off);
+        assert!(matches!(first, Err(ZhubError::Cancelled)));
+        assert_eq!(last.mode, "off");
+        assert!(!mgr.paths.config_dir.join("sing-box.json").exists());
+    }
+
+    #[tokio::test]
+    async fn warp_start_generated_profiles_use_fast_handshakes_on_supported_lx() {
+        let Some(bin) = std::env::var_os("ZHUB_TEST_SING_BOX_LX") else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AppManager::new(test_paths(dir.path()));
+        let local = mgr.paths.data_dir.join("bin").join(format!("sing-box{}", std::env::consts::EXE_SUFFIX));
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::copy(&bin, &local).unwrap();
+        let key = base64::engine::general_purpose::STANDARD.encode([1; 32]);
+        let peer = base64::engine::general_purpose::STANDARD.encode([2; 32]);
+        let address = vec!["172.16.0.2/32".into()];
+        let wg = crate::warp::build_warp_wireguard_profile(
+            key.clone(), peer.clone(), address.clone(), None, Some("192.0.2.1:500"),
+        );
+        let awg = crate::warp::build_warp_amneziawg_singbox_profile(
+            key, peer, address, None, "192.0.2.1:500",
+        );
+        let mut imported = wg.clone();
+        imported.id = "imported-wireguard".into();
+        for (profile, generated) in [(wg, true), (awg, true), (imported, false)] {
+            let id = profile.id.clone();
+            *mgr.secrets.write().unwrap() = vec![profile];
+            for mode in ["vpn", "combined"] {
+                let start = mgr.prepare_vpn(Some(&id), mode).await.unwrap();
+                let cfg: serde_json::Value = serde_json::from_slice(&start.bytes).unwrap();
+                assert_eq!(cfg.pointer("/endpoints/0/rekey_timeout"), generated.then_some(&serde_json::json!(1)));
+                let path = dir.path().join("warp-check.json");
+                std::fs::write(&path, &*start.bytes).unwrap();
+                assert!(std::process::Command::new(&bin).args(["check", "-c"])
+                    .arg(path).status().unwrap().success(), "{mode}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn warp_generator_legacy_split_settings_do_not_override_zhub_rules() {
         use serde_json::{json, Value};
         let dir = tempfile::tempdir().unwrap();

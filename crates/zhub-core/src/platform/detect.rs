@@ -493,23 +493,43 @@ pub fn parse_singbox_has_native_awg(version_output: &str) -> bool {
     version_output.contains("with_awg") || version_output.contains("-lx.")
 }
 
+type SingboxFeatureCache = std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<
+    (PathBuf, u64, Option<std::time::SystemTime>), bool,
+>>>;
+
 pub fn singbox_supports_native_awg(bin: &Path) -> bool {
-    type CacheKey = (PathBuf, u64, Option<std::time::SystemTime>);
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<CacheKey, bool>>> =
-        std::sync::OnceLock::new();
+    static CACHE: SingboxFeatureCache = std::sync::OnceLock::new();
+    singbox_feature(bin, &CACHE, "version", |bytes| {
+        parse_singbox_has_native_awg(&String::from_utf8_lossy(bytes))
+    })
+}
+
+// Older AWG forks reject unknown endpoint fields. Probe once per binary revision.
+pub fn singbox_supports_warp_rekey(bin: &Path) -> bool {
+    static CACHE: SingboxFeatureCache = std::sync::OnceLock::new();
+    singbox_feature(bin, &CACHE, "schema", |bytes| {
+        let Ok(schema) = serde_json::from_slice::<serde_json::Value>(bytes) else { return false };
+        schema.pointer("/$defs/Endpoint/oneOf").and_then(|v| v.as_array())
+            .is_some_and(|variants| variants.iter().any(|ep| {
+                ep.pointer("/properties/rekey_timeout").is_some()
+            }))
+    })
+}
+
+fn singbox_feature(bin: &Path, cache: &SingboxFeatureCache, command: &str, inspect: fn(&[u8]) -> bool) -> bool {
     let meta = fs::metadata(bin).ok();
     let key = meta
         .as_ref()
         .map(|m| (bin.to_path_buf(), m.len(), m.modified().ok()));
     if let Some(ref k) = key {
-        if let Ok(guard) = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock() {
+        if let Ok(guard) = cache.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock() {
             if let Some(&cached) = guard.get(k) {
                 return cached;
             }
         }
     }
     let mut cmd = Command::new(bin);
-    cmd.arg("version").stdin(Stdio::null());
+    cmd.arg(command).stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -519,10 +539,10 @@ pub fn singbox_supports_native_awg(bin: &Path) -> bool {
         .output()
         .ok()
         .filter(|out| out.status.success())
-        .map(|out| parse_singbox_has_native_awg(&String::from_utf8_lossy(&out.stdout)))
+        .map(|out| inspect(&out.stdout))
         .unwrap_or(false);
     if let Some(k) = key {
-        if let Ok(mut guard) = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock() {
+        if let Ok(mut guard) = cache.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock() {
             guard.insert(k, supported);
         }
     }

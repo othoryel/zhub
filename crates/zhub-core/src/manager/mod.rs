@@ -289,6 +289,7 @@ pub struct AppManager {
     undo_snapshot: RwLock<Option<(String, String)>>,
     subscription_gen_seq: AtomicU64,
     subscription_generations: RwLock<HashMap<String, u64>>,
+    switch_epoch: AtomicU64,
     events: broadcast::Sender<AppEvent>,
 }
 
@@ -540,6 +541,7 @@ impl AppManager {
             undo_snapshot: RwLock::new(None),
             subscription_gen_seq: AtomicU64::new(0),
             subscription_generations: RwLock::new(HashMap::new()),
+            switch_epoch: AtomicU64::new(0),
             events,
         });
 
@@ -830,8 +832,20 @@ impl AppManager {
                 let Some(manager) = weak.upgrade() else { break };
                 let mut delay = updater::RELEASE_POLL;
                 if Instant::now() >= full_due {
-                    if let Err(err) = manager.check_updates().await {
-                        tracing::debug!("scheduled check_updates failed: {err}");
+                    match manager.check_updates().await {
+                        Ok(st) => {
+                            if st.updates.singbox_update_available
+                                && st.tunnel_started_at.is_none()
+                                && st.busy.is_empty()
+                            {
+                                if let Err(err) = manager.install_singbox().await {
+                                    tracing::debug!("auto-update sing-box failed: {err}");
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!("scheduled check_updates failed: {err}");
+                        }
                     }
                     full_due = Instant::now() + Duration::from_secs(6 * 3600);
                 } else {
@@ -1389,10 +1403,21 @@ impl AppManager {
     }
 
     async fn stop_vpn_internal(&self) -> ZhubResult<()> {
-        let mut guard = self.vpn_guard.lock().await;
-        platform::stop_vpn_process(&mut guard)?;
+        let guard = self.vpn_guard.lock().await.take();
+        if let Some(g) = guard {
+            let mut slot = Some(g);
+            tokio::task::spawn_blocking(move || platform::stop_vpn_process(&mut slot))
+                .await
+                .map_err(|e| ZhubError::Platform(format!("VPN stop task panicked: {e}")))??;
+        }
         self.cleanup_runtime_vpn_configs();
         Ok(())
+    }
+
+    async fn drop_vpn_guard_async(&self) {
+        if let Some(guard) = self.vpn_guard.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+        }
     }
 
     fn prepare_zapret(&self) -> ZhubResult<ZapretStart> {
@@ -1584,11 +1609,12 @@ impl AppManager {
             {
                 vpn::enable_linux_bootstrap_prefer_go(&mut cfg);
             }
-            #[cfg(test)]
-            let use_native_awg = false;
             #[cfg(not(test))]
-            let use_native_awg = platform::find_singbox(&self.paths)
-                .is_some_and(|bin| platform::singbox_supports_native_awg(&bin));
+            let singbox = platform::find_singbox(&self.paths);
+            #[cfg(test)]
+            let singbox = Some(self.paths.data_dir.join("bin")
+                .join(format!("sing-box{}", std::env::consts::EXE_SUFFIX))).filter(|bin| bin.is_file());
+            let use_native_awg = singbox.as_deref().is_some_and(platform::singbox_supports_native_awg);
 
             let allow_warp_fallback = profile.id.starts_with("warp-awg-")
                 && !profile.warp_routing.as_ref().is_some_and(|r| r.pin_endpoint);
@@ -1623,6 +1649,15 @@ impl AppManager {
                         sc.add_peers(relay.peer_ips());
                     }
                     warp_relay = Some(relay);
+                }
+            }
+            // Apply this at launch so existing generator profiles benefit too.
+            // Keep explicit timing from imported AWG configurations intact.
+            if profile.kind == "wireguard" && profile.id.starts_with("warp-")
+                && use_native_awg && singbox.as_deref().is_some_and(platform::singbox_supports_warp_rekey)
+            {
+                if let Some(ep) = cfg.pointer_mut("/endpoints/0").and_then(|v| v.as_object_mut()) {
+                    ep.entry("rekey_timeout").or_insert(serde_json::json!(1));
                 }
             }
             live_routes = Some(crate::live_routes::LiveRoutes::prepare(
@@ -1666,7 +1701,17 @@ impl AppManager {
         spawn_zapret_sync(&self.paths, start, scope)
     }
 
-    async fn launch_stack(&self, zapret: Option<&ZapretStart>, vpn: Option<&VpnStart>) -> ZhubResult<()> {
+    fn check_switch(&self, expected_epoch: u64) -> ZhubResult<()> {
+        if self.switch_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return Err(ZhubError::Cancelled);
+        }
+        Ok(())
+    }
+
+    async fn launch_stack(
+        &self, zapret: Option<&ZapretStart>, vpn: Option<&VpnStart>, expected_epoch: u64,
+    ) -> ZhubResult<()> {
+        self.check_switch(expected_epoch)?;
         if zapret.is_some() {
             self.ensure_no_foreign_zapret().await?;
         }
@@ -1676,26 +1721,78 @@ impl AppManager {
             *guard = self.spawn_zapret_sync(start, scope)?;
         }
         if let Some(start) = vpn {
+            self.check_switch(expected_epoch)?;
             platform::atomic_write_bytes(&start.path, &start.bytes, true)?;
-            let paths = self.paths.clone();
-            let kind = start.kind.clone();
-            let guard = tokio::task::spawn_blocking(move || platform::start_vpn_process(&paths, &kind))
-                .await
-                .map_err(|e| ZhubError::Platform(format!("VPN launch task panicked: {e}")))??;
-            *self.vpn_guard.lock().await = guard;
+            let spawn_vpn = || {
+                let paths = self.paths.clone();
+                let kind = start.kind.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || platform::start_vpn_process(&paths, &kind))
+                        .await
+                        .map_err(|e| ZhubError::Platform(format!("VPN launch task panicked: {e}")))?
+                }
+            };
+            *self.vpn_guard.lock().await = spawn_vpn().await?;
+            self.check_switch(expected_epoch)?;
             #[cfg(not(test))]
             if start.path.ends_with("sing-box.json") && start.kind != "local-split" {
-                let hub_check = serde_json::from_slice::<serde_json::Value>(&start.bytes)
-                    .ok()
-                    .and_then(|v| vpn::extract_hub_check_proxy(&v));
-                if let Err(err) = self.verify_singbox_tunnel(&start.name, &start.kind, hub_check).await {
+                let (hub_check, fast_rekey) = {
+                    let cfg = serde_json::from_slice::<serde_json::Value>(&start.bytes)?;
+                    (vpn::extract_hub_check_proxy(&cfg),
+                     cfg.pointer("/endpoints/0/rekey_timeout").and_then(|v| v.as_u64()) == Some(1))
+                };
+                // Allow lx to rebind itself (~3-4s) and complete the HTTP probe.
+                // Stock WG retries at ~5s and ~10s. Give the backup launch both retries.
+                let windows: &[Option<u64>] = if start.kind == "wireguard" && start.id.starts_with("warp-") {
+                    if fast_rekey { &[Some(6), Some(7)] } else { &[Some(6), Some(12)] }
+                } else {
+                    &[None]
+                };
+                let mut last_err = None;
+                for (attempt_idx, &window_secs) in windows.iter().enumerate() {
+                    if attempt_idx > 0 {
+                        self.check_switch(expected_epoch)?;
+                        self.drop_vpn_guard_async().await;
+                        self.check_switch(expected_epoch)?;
+                        if let Some(relay) = &start._warp_relay {
+                            relay.request_rebind();
+                        }
+                        *self.vpn_guard.lock().await = spawn_vpn().await?;
+                    }
+                    match self
+                        .verify_singbox_tunnel_with_window(
+                            &start.name,
+                            &start.kind,
+                            hub_check.clone(),
+                            window_secs,
+                            expected_epoch,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            last_err = None;
+                            break;
+                        }
+                        Err(err) => {
+                            let retryable = matches!(err, ZhubError::Network(_))
+                                && attempt_idx + 1 < windows.len();
+                            if !retryable {
+                                last_err = Some(err);
+                                break;
+                            }
+                            last_err = Some(err);
+                        }
+                    }
+                }
+                if let Some(err) = last_err {
                     // A rollback starts sing-box again and truncates its log. Keep only the
-                    // latest failed probe's bounded tail, private to the Linux daemon.
-                    #[cfg(target_os = "linux")]
-                    if let Ok(tail) = platform::read_bounded_log_tail(&self.paths.data_dir.join("sing-box.log")) {
-                        let _ = platform::atomic_write_bytes(
-                            &self.paths.data_dir.join("sing-box-failed.log"), &tail, true,
-                        );
+                    // latest failed probe's bounded tail for post-mortem diagnostics on both OSes.
+                    if !matches!(err, ZhubError::Cancelled) {
+                        if let Ok(tail) = platform::read_bounded_log_tail(&self.paths.data_dir.join("sing-box.log")) {
+                            let _ = platform::atomic_write_bytes(
+                                &self.paths.data_dir.join("sing-box-failed.log"), &tail, true,
+                            );
+                        }
                     }
                     return Err(err);
                 }
@@ -1709,16 +1806,30 @@ impl AppManager {
                 return Err(ZhubError::Platform(format!("{name} exited during combined startup")));
             }
         }
-        Ok(())
+        self.check_switch(expected_epoch)
     }
 
+    #[cfg(test)]
     async fn verify_singbox_tunnel(
         &self,
         profile_name: &str,
         kind: &str,
         hub_check: Option<(u16, String, String)>,
     ) -> ZhubResult<()> {
+        let epoch = self.switch_epoch.load(Ordering::SeqCst);
+        self.verify_singbox_tunnel_with_window(profile_name, kind, hub_check, None, epoch).await
+    }
+
+    async fn verify_singbox_tunnel_with_window(
+        &self,
+        profile_name: &str,
+        kind: &str,
+        hub_check: Option<(u16, String, String)>,
+        window_secs: Option<u64>,
+        expected_epoch: u64,
+    ) -> ZhubResult<()> {
         use tokio::time::{sleep, timeout, timeout_at, Instant};
+        self.check_switch(expected_epoch)?;
 
         let Some((port, user, pass)) = hub_check else {
             return Err(ZhubError::Config(format!(
@@ -1728,6 +1839,7 @@ impl AppManager {
         let addr = format!("127.0.0.1:{port}");
         let ru = self.state.read().expect("state lock").ui_prefs.language == "ru";
         let check_process = || async {
+            self.check_switch(expected_epoch)?;
             if self.vpn_guard.lock().await.as_mut().is_some_and(|p| p.exited()) {
                 return Err(ZhubError::Platform(if ru {
                     format!("sing-box завершился при запуске «{profile_name}». Проверьте sing-box.log.")
@@ -1752,14 +1864,33 @@ impl AppManager {
             format!("Local sing-box proxy for '{profile_name}' did not start within 5s.")
         }))??;
 
+        let wireguard = kind == "wireguard";
         let proxy = reqwest::Proxy::all(format!("http://{addr}"))
             .map_err(|e| ZhubError::Network(format!("hub-check proxy error: {e}")))?
             .basic_auth(&user, &pass);
+        // WireGuard/AWG handshakes normally complete in <1s; keeping per-attempt
+        // timeouts short lets verify_singbox_tunnel either confirm immediately or
+        // trigger a fast fresh-UDP-port restart in launch_stack.
+        let (conn_timeout, req_timeout, total_secs, max_delay_ms) = if wireguard {
+            (
+                Duration::from_secs(2),
+                Duration::from_millis(2500),
+                window_secs.unwrap_or(18),
+                600u64,
+            )
+        } else {
+            (
+                Duration::from_secs(4),
+                Duration::from_secs(5),
+                window_secs.unwrap_or(12),
+                1500u64,
+            )
+        };
         let client = reqwest::Client::builder()
             .proxy(proxy)
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(5))
+            .connect_timeout(conn_timeout)
+            .timeout(req_timeout)
             .build()
             .map_err(|e| ZhubError::Network(format!("hub-check client error: {e}")))?;
 
@@ -1771,14 +1902,22 @@ impl AppManager {
         // sing-box binds its inbounds before WireGuard's PostStart. Early 502s
         // can exhaust a fixed retry count in milliseconds. Give WG (including
         // converted AWG) a bounded readiness window, still requiring a real 204.
-        let wireguard = kind == "wireguard";
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let deadline = Instant::now() + Duration::from_secs(total_secs);
         let mut delay = Duration::from_millis(300);
         let mut attempts = 0;
         let detail = loop {
             check_process().await?;
             attempts += 1;
-            let result = timeout_at(deadline, probe_tunnel_endpoints(&client, &probes)).await;
+            let probe_fut = timeout_at(deadline, probe_tunnel_endpoints(&client, &probes));
+            tokio::pin!(probe_fut);
+            let result = loop {
+                tokio::select! {
+                    res = &mut probe_fut => break res,
+                    _ = sleep(Duration::from_millis(120)) => {
+                        self.check_switch(expected_epoch)?;
+                    }
+                }
+            };
             check_process().await?;
             let error = match result {
                 Ok(Ok(())) => return Ok(()),
@@ -1791,7 +1930,7 @@ impl AppManager {
                 break error;
             }
             sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_millis(1500));
+            delay = (delay * 2).min(Duration::from_millis(max_delay_ms));
         };
         // Never show unrelated traffic or stale errors from the shared log in a toast.
         let tunnel = if wireguard { "WireGuard" } else { "VPN" };
@@ -1949,6 +2088,13 @@ impl AppManager {
     /// Caller holds op_lock. Prepare before teardown and retain the exact running
     /// VPN config for rollback, including any not-yet-applied routing changes.
     async fn switch_unlocked(&self, mode: &str, id: Option<&str>) -> ZhubResult<AppState> {
+        self.switch_unlocked_at(mode, id, self.switch_epoch.load(Ordering::SeqCst)).await
+    }
+
+    async fn switch_unlocked_at(
+        &self, mode: &str, id: Option<&str>, expected_epoch: u64,
+    ) -> ZhubResult<AppState> {
+        self.check_switch(expected_epoch)?;
         if mode == "off" {
             self.stop_stack().await?;
             return self.mutate_and_persist(|st| {
@@ -1978,24 +2124,27 @@ impl AppManager {
         let previous_zapret = if prev.zapret_active && !needs_zapret {
             self.prepare_zapret().ok()
         } else { None };
+        self.check_switch(expected_epoch)?;
         self.stop_stack().await?;
-        if let Err(err) = self.launch_stack(zapret.as_ref(), vpn.as_deref()).await {
+        if let Err(err) = self.launch_stack(zapret.as_ref(), vpn.as_deref(), expected_epoch).await {
             // Drop only the children of this attempt. Never start the old tunnel alongside a failed one.
             *self.winws_guard.lock().await = None;
-            *self.vpn_guard.lock().await = None;
+            self.drop_vpn_guard_async().await;
             // A failed launch can already have staged credentials. Rollback
             // writes its own config, possibly for a different tunnel type.
             self.cleanup_runtime_vpn_configs();
+            let superseded = self.switch_epoch.load(Ordering::SeqCst) != expected_epoch;
             let rollback_zapret = if prev.zapret_active { previous_zapret.as_ref().or(zapret.as_ref()) } else { None };
-            let restored = prev.mode != "off"
+            let restored = !superseded
+                && prev.mode != "off"
                 && (!prev.zapret_active || rollback_zapret.is_some())
                 && (prev.active_profile.is_none() || previous_vpn.is_some())
-                && self.launch_stack(rollback_zapret, previous_vpn.as_deref()).await.is_ok();
+                && self.launch_stack(rollback_zapret, previous_vpn.as_deref(), expected_epoch).await.is_ok();
             if restored {
                 *self.running_vpn.write().expect("runtime lock") = previous_vpn;
             } else {
                 *self.winws_guard.lock().await = None;
-                *self.vpn_guard.lock().await = None;
+                self.drop_vpn_guard_async().await;
                 self.cleanup_runtime_vpn_configs();
             }
             let _ = self.mutate_and_persist(|st| {
@@ -2005,7 +2154,13 @@ impl AppManager {
                         mark_auto_fix_vpn_disconnected_in_state(st, now_unix_secs());
                     }
                 } else if st.tunnel_started_at.is_some() { st.tunnel_started_at = Some(now_unix_secs()); }
-                let detail = if restored { "Start failed, previous mode restored" } else { "Start failed, protection off" };
+                let detail = if superseded {
+                    "Switch superseded by newer request"
+                } else if restored {
+                    "Start failed, previous mode restored"
+                } else {
+                    "Start failed, protection off"
+                };
                 push_history(st, "mode", detail, false);
             });
             return Err(err);
@@ -2136,8 +2291,9 @@ impl AppManager {
         if !matches!(mode.as_str(), "zapret" | "vpn" | "combined" | "off") {
             return Err(ZhubError::validation("mode", "expected zapret, vpn, combined or off"));
         }
+        let my_epoch = self.switch_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let _op = self.op_lock.lock().await;
-        let state = self.switch_unlocked(&mode, None).await?;
+        let state = self.switch_unlocked_at(&mode, None, my_epoch).await?;
         if mode == "off" {
             // An explicit manual off suppresses the boot rise and auto-fix
             // until the next boot or a manual enable.

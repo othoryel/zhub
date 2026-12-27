@@ -1605,6 +1605,10 @@ pub fn start_vpn_process(
             use windows_sys::Win32::Foundation::HANDLE;
             use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 
+            // Ensure no leftover zh-tun adapter or route is still tearing down
+            // before spawning a new sing-box instance.
+            super::wait_for_interface_removed("zh-tun", Duration::from_millis(2000));
+
             cmd.creation_flags(CREATE_NO_WINDOW);
             let mut child = cmd.spawn().map_err(|e| {
                 ZhubError::Platform(format!("failed to start {label}: {e}"))
@@ -1628,7 +1632,7 @@ pub fn start_vpn_process(
                     "failed to assign {label} to Job Object: {err}"
                 )));
             }
-            std::thread::sleep(Duration::from_millis(600));
+            std::thread::sleep(Duration::from_millis(250));
             if let Ok(Some(status)) = child.try_wait() {
                 let tail = fresh_log.map(read_log_tail).unwrap_or_default();
                 let _ = VpnProcessGuard {

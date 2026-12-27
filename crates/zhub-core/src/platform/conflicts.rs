@@ -1391,11 +1391,43 @@ pub fn parse_icmp_ping_ms(output: &str) -> Option<u32> {
 }
 
 // Use IP Helper for IPv4: localized ping.exe output often uses an OEM codepage.
+// Bind the physical default NIC's source IP (via IcmpSendEcho2Ex) for non-local
+// destinations so Windows Strong Host Send bypasses `zh-tun` and avoids fake
+// <1ms local replies from sing-box's gVisor stack.
 #[cfg(windows)]
 pub(super) fn windows_echo(ip: std::net::Ipv4Addr, timeout_ms: u32) -> Result<u32, String> {
-    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,
-        NetworkManagement::IpHelper::{IcmpCreateFile, IcmpSendEcho, IcmpCloseHandle, ICMP_ECHO_REPLY}};
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, INVALID_HANDLE_VALUE},
+        NetworkManagement::IpHelper::{
+            IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMP_ECHO_REPLY,
+        },
+    };
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn IcmpSendEcho2Ex(
+            icmp_handle: HANDLE,
+            event: HANDLE,
+            apc_routine: *const std::ffi::c_void,
+            apc_context: *const std::ffi::c_void,
+            source_address: u32,
+            destination_address: u32,
+            request_data: *const std::ffi::c_void,
+            request_size: u16,
+            request_options: *const std::ffi::c_void,
+            reply_buffer: *mut std::ffi::c_void,
+            reply_size: u32,
+            timeout: u32,
+        ) -> u32;
+    }
     let addr = u32::from_ne_bytes(ip.octets());
+    let src_addr = if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
+        match crate::direct_relay::physical_default_source_ip(true) {
+            Ok(std::net::IpAddr::V4(src)) => Some(u32::from_ne_bytes(src.octets())),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let payload = [0x5au8; 32];
     // Naturally aligned storage for the reply header, payload and ICMP error data.
     let mut buffer = [0usize; 64];
@@ -1404,8 +1436,33 @@ pub(super) fn windows_echo(ip: std::net::Ipv4Addr, timeout_ms: u32) -> Result<u3
     unsafe {
         let handle = IcmpCreateFile();
         if handle == INVALID_HANDLE_VALUE { return Err(std::io::Error::last_os_error().to_string()); }
-        let count = IcmpSendEcho(handle, addr, payload.as_ptr().cast(), payload.len() as u16,
-            std::ptr::null(), buffer.as_mut_ptr().cast(), std::mem::size_of_val(&buffer) as u32, timeout_ms);
+        let count = if let Some(src) = src_addr {
+            IcmpSendEcho2Ex(
+                handle,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                src,
+                addr,
+                payload.as_ptr().cast(),
+                payload.len() as u16,
+                std::ptr::null(),
+                buffer.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buffer) as u32,
+                timeout_ms,
+            )
+        } else {
+            IcmpSendEcho(
+                handle,
+                addr,
+                payload.as_ptr().cast(),
+                payload.len() as u16,
+                std::ptr::null(),
+                buffer.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buffer) as u32,
+                timeout_ms,
+            )
+        };
         let error = std::io::Error::last_os_error();
         IcmpCloseHandle(handle);
         if count == 0 { return Err(format!("ICMP {ip}: {error}")); }
@@ -1439,8 +1496,13 @@ pub async fn icmp_ping_ip(ip: std::net::IpAddr, timeout_ms: u32) -> Result<u32, 
             "-w",
             &timeout_ms.to_string(),
             if ip.is_ipv6() { "-6" } else { "-4" },
-            &ip_str,
         ]);
+        if !ip.is_loopback() && !ip.is_unspecified() {
+            if let Ok(src) = crate::direct_relay::physical_default_source_ip(ip.is_ipv4()) {
+                cmd.args(["-S", &src.to_string()]);
+            }
+        }
+        cmd.arg(&ip_str);
         cmd.kill_on_drop(true);
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         tokio::time::timeout(wall_timeout, cmd.output())
@@ -1459,8 +1521,14 @@ pub async fn icmp_ping_ip(ip: std::net::IpAddr, timeout_ms: u32) -> Result<u32, 
             "-W",
             &secs.to_string(),
             if ip.is_ipv6() { "-6" } else { "-4" },
-            &ip_str,
         ]);
+        #[cfg(target_os = "linux")]
+        if !ip.is_loopback() && !ip.is_unspecified() {
+            if let Some(iface) = crate::combined::linux_physical_default_iface_for(ip.is_ipv6()) {
+                cmd.args(["-I", &iface]);
+            }
+        }
+        cmd.arg(&ip_str);
         cmd.kill_on_drop(true);
         tokio::time::timeout(wall_timeout, cmd.output())
             .await
@@ -1518,6 +1586,16 @@ mod process_detection_tests {
             parse_icmp_ping_ms("Reply from 192.168.1.1: Destination host unreachable."),
             None
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_echo_and_physical_source_ip_work_without_tun() {
+        let lo = windows_echo(std::net::Ipv4Addr::LOCALHOST, 1000).expect("loopback ICMP echo");
+        assert!(lo < 500, "unexpected loopback RTT: {lo}ms");
+        if let Ok(src) = crate::direct_relay::physical_default_source_ip(true) {
+            assert!(src.is_ipv4() && !src.is_loopback() && !src.is_unspecified());
+        }
     }
 
     #[test]

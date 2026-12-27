@@ -25,6 +25,8 @@ pub struct DiscordRpcConfig {
     #[serde(default)]
     pub show_vpn: bool,
     #[serde(default = "default_true")]
+    pub show_connection_status: bool,
+    #[serde(default = "default_true")]
     pub show_timer: bool,
     #[serde(default = "default_large_image")]
     pub large_image: String,
@@ -49,6 +51,7 @@ impl Default for DiscordRpcConfig {
             client_id: default_client_id(),
             show_strategy: false,
             show_vpn: false,
+            show_connection_status: true,
             show_timer: true,
             large_image: default_large_image(),
         }
@@ -558,8 +561,8 @@ fn build_payload_key(cfg: &DiscordRpcConfig, st: &AppState) -> String {
     };
     let (details, state_line) = format_presence(cfg, st);
     format!(
-        "{}|{}|{}|{}|{}|{}",
-        details, state_line, cfg.show_timer, cfg.large_image, large_text, st.version
+        "{}|{}|{}|{}|{}|{}|{}",
+        details, state_line, cfg.show_connection_status, cfg.show_timer, cfg.large_image, large_text, st.version
     )
 }
 
@@ -581,6 +584,10 @@ fn format_presence(cfg: &DiscordRpcConfig, st: &AppState) -> (String, String) {
         .find(|item| item.id == st.active_strategy)
         .map(|item| item.name.as_str());
     let engine = if st.zapret_engine == "zapret1" { "Zapret 1" } else { "Zapret 2" };
+
+    if !cfg.show_connection_status {
+        return (String::new(), truncate_rpc(tagline.to_string()));
+    }
 
     let build_state = |include_strategy: bool, include_vpn: bool| -> String {
         let mut parts: Vec<&str> = Vec::new();
@@ -859,6 +866,21 @@ mod tests {
         assert!(mgr.should_poll_sync(&st));
         assert!(!status.state_line.contains("203.0.113.10"));
         assert!(!status.state_line.contains("TG Proxy"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connection_status_toggle_hides_dynamic_presence_lines() {
+        let dir = unique_temp_dir("hide-status");
+        let mgr = DiscordRpcManager::new(dir.clone());
+        let st = sample_state();
+        let cfg = DiscordRpcConfig {
+            show_connection_status: false,
+            ..Default::default()
+        };
+        let status = mgr.update_config(cfg, Some(&st)).unwrap();
+        assert!(status.details.is_empty());
+        assert_eq!(status.state_line, "Лучший менеджер Zapret и VPN");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -16,28 +16,28 @@ SetCompressor /SOLID lzma
 
 !define RUNKEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define PRODUCT "ZHub"
-!define VERSION "1.4.6"
+!define VERSION "1.5.0"
 !define INSTPATH "$LOCALAPPDATA\Programs\ZHub"
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZHub"
 !define WEBVIEW2 "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
 Var BackupDir
 Var StartupCheckbox
-Name "ZHub 1.4.6"
+Name "ZHub 1.5.0"
 OutFile "${SETUP_OUT}"
 InstallDir "${INSTPATH}"
 RequestExecutionLevel user
 ShowInstDetails show
 ShowUninstDetails show
-BrandingText "ZHub 1.4.6"
+BrandingText "ZHub 1.5.0"
 Icon "..\..\src-tauri\icons\icon.ico"
 UninstallIcon "..\..\src-tauri\icons\icon.ico"
 
-VIProductVersion "1.4.6.0"
+VIProductVersion "1.5.0.0"
 VIAddVersionKey /LANG=1033 "ProductName" "ZHub"
-VIAddVersionKey /LANG=1033 "ProductVersion" "1.4.6"
-VIAddVersionKey /LANG=1033 "FileVersion" "1.4.6.0"
-VIAddVersionKey /LANG=1033 "FileDescription" "ZHub 1.4.6 Setup"
+VIAddVersionKey /LANG=1033 "ProductVersion" "1.5.0"
+VIAddVersionKey /LANG=1033 "FileVersion" "1.5.0.0"
+VIAddVersionKey /LANG=1033 "FileDescription" "ZHub 1.5.0 Setup"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "ZHub contributors"
 
 !define MUI_ABORTWARNING
@@ -233,19 +233,17 @@ Function .onInit
   ${EndIf}
   Return
 check_copy:
-  ; A portable or orphaned install must match a known shipped layout.
-  ; Never adopt it silently or redirect an existing registration elsewhere.
-  StrCmp $0 "" 0 foreign
-  IfFileExists "$INSTDIR\tg-ws-proxy.exe" +2
-  IfFileExists "$INSTDIR\zhub-daemon.exe" 0 foreign
-  IfFileExists "$INSTDIR\THIRD_PARTY_NOTICES.md" 0 foreign
+  ; A valid ZHub executable is sufficient to update this fixed per-user path.
+  ; Older installers did not ship every helper beside zhub.exe, so requiring
+  ; zhub-daemon.exe, README.txt or a matching registry record caused needless
+  ; backup prompts for perfectly valid installations.
   ClearErrors
   GetDLLVersion "$INSTDIR\zhub.exe" $1 $2
   IfErrors foreign
   ; GetDLLVersion returns major and minor packed in the high DWORD.
-  ; Allow 1.0, 1.1, 1.2, 1.3 and 1.4; the exact README signature is still checked below.
+  ; Allow 1.0, 1.1, 1.2, 1.3, 1.4 and 1.5; the exact README signature is still checked below.
   IntCmpU $1 65536 0 foreign 0
-  IntCmpU $1 65540 0 0 foreign
+  IntCmpU $1 65541 0 0 foreign
   ; Check the PE's own product identity as well as the surrounding layout.
   ; Read version resources only: do not load or run the candidate image.
   System::Call 'version::GetFileVersionInfoSizeW(w "$INSTDIR\zhub.exe", p 0) i.r3'
@@ -275,11 +273,12 @@ resource_done:
   StrCmp $8 1 0 foreign
   ClearErrors
   FileOpen $1 "$INSTDIR\README.txt" r
-  IfErrors foreign
+  IfErrors confirm
   FileRead $1 $2
   FileClose $1
   StrCmp $2 "ZHub 1.0.3-preview for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.1.3 for Windows 10/11 x64$\r$\n" confirm
+  StrCmp $2 "ZHub 1.5.0 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.4.6 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.4.5 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.4.4 for Windows 10/11 x64$\r$\n" confirm
@@ -298,6 +297,7 @@ resource_done:
   StrCmp $2 "ZHub 1.1 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.0.3-preview for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.1.3 for Windows 10/11 x64$\n" confirm
+  StrCmp $2 "ZHub 1.5.0 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.4.6 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.4.5 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.4.4 for Windows 10/11 x64$\n" confirm
@@ -317,10 +317,8 @@ resource_done:
   StrCmp $2 "ZHub 1.0 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.0 for Windows 10/11 x64$\n" confirm foreign
 confirm:
-  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "$(RepairCopy)" /SD IDNO IDYES repair
-  SetErrorLevel 1
-  Abort
-repair:
+  ; A validated ZHub executable is safe to update in place. Do not ask the
+  ; user to adopt a missing or stale uninstall record.
   Return
 foreign:
   ; Only plan the move here. Cancelling the wizard must leave the folder intact.
@@ -423,8 +421,8 @@ install_runtime:
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   Delete "$SMPROGRAMS\Маршрутизация.lnk"
   CreateShortCut "$SMPROGRAMS\ZHub.lnk" "$INSTDIR\zhub.exe"
-  WriteRegStr HKCU "${ARP}" "DisplayName" "ZHub 1.4.6"
-  WriteRegStr HKCU "${ARP}" "DisplayVersion" "1.4.6"
+  WriteRegStr HKCU "${ARP}" "DisplayName" "ZHub 1.5.0"
+  WriteRegStr HKCU "${ARP}" "DisplayVersion" "1.5.0"
   WriteRegStr HKCU "${ARP}" "DisplayIcon" "$INSTDIR\zhub.exe"
   WriteRegStr HKCU "${ARP}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${ARP}" "UninstallString" '"$INSTDIR\Uninstall.exe"'

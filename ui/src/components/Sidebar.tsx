@@ -85,6 +85,7 @@ export function Sidebar() {
   const missingZapret = state ? !state.zapret_install.installed : false;
   const hasUpdate = Boolean(
     state?.updates.zhub_update_available ||
+      state?.updates.singbox_update_available ||
       (state?.zapret_engine === 'zapret2'
         ? state?.updates.zapret2_update_available
         : state?.updates.zapret_update_available),
@@ -295,7 +296,7 @@ export function Sidebar() {
       {/* Quiet version + detected OS accent footer */}
       <div className="px-4 py-2.5 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2">
         <span className="text-[11.5px] font-mono tabular-nums text-[var(--text-tertiary)] shrink-0">
-          v{state?.version ?? '1.4.6'}
+          v{state?.version ?? '1.5.0'}
         </span>
         {state?.detected_theme ? (
           <Tooltip content={state.detected_theme.accent}>

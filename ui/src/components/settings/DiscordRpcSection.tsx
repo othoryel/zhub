@@ -174,6 +174,23 @@ export function DiscordRpcSection({ lang, active }: DiscordRpcSectionProps) {
         <div className="flex items-center justify-between gap-4">
           <div className="min-w-0">
             <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+              {ru ? 'Показывать статус подключения' : 'Show connection status'}
+            </div>
+            <div className="text-[11px] text-[var(--text-tertiary)]">
+              {ru ? 'Одна настройка для VPN, Zapret и Telegram. Выключите, чтобы оставить только ZHub и описание.' : 'One setting for VPN, Zapret, and Telegram. Turn it off to keep only ZHub and its description.'}
+            </div>
+          </div>
+          <Switch
+            checked={rpcStatus?.config.show_connection_status ?? true}
+            disabled={controlsDisabled}
+            onChange={(checked) => void saveRpc({ show_connection_status: checked })}
+            ariaLabel={ru ? 'Показывать статус подключения' : 'Show connection status'}
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
               {ru ? 'Показывать стратегию Zapret' : 'Show Zapret strategy'}
             </div>
             <div className="text-[11px] text-[var(--text-tertiary)]">

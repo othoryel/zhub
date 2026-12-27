@@ -776,9 +776,13 @@ impl AppManager {
         };
 
         let caps = self.detect_capabilities_live();
+        let installed_ver = crate::components::version(&tag).unwrap_or_else(|| tag.clone());
         self.mutate_and_persist(|st| {
             st.busy = String::new();
             st.capabilities = caps;
+            st.updates.singbox_installed = Some(installed_ver.clone());
+            st.updates.singbox_latest = Some(installed_ver);
+            st.updates.singbox_update_available = false;
             push_history(st, "vpn", format!("Installed official sing-box {tag}"), true);
         })
     }
@@ -904,22 +908,40 @@ impl AppManager {
     }
 
     pub async fn connect_vpn(&self, id: String) -> ZhubResult<AppState> {
+        let my_epoch = self.switch_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let _op = self.op_lock.lock().await;
-        self.switch_unlocked("vpn", Some(&id)).await
+        self.switch_unlocked_at("vpn", Some(&id), my_epoch).await
     }
 
     pub async fn connect_combined(&self, id: String) -> ZhubResult<AppState> {
+        let my_epoch = self.switch_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let _op = self.op_lock.lock().await;
-        self.switch_unlocked("combined", Some(&id)).await
+        self.switch_unlocked_at("combined", Some(&id), my_epoch).await
     }
 
     pub async fn ping_vpn(&self, id: String) -> ZhubResult<AppState> {
         self.ping_vpn_batch(vec![id]).await
     }
 
-    pub(super) async fn resolve_ping_ip(host: &str, port: u16, timeout_secs: u64) -> Result<std::net::IpAddr, String> {
+    pub(super) async fn resolve_ping_ip(
+        host: &str,
+        port: u16,
+        timeout_secs: u64,
+        bypass_tun: bool,
+    ) -> Result<std::net::IpAddr, String> {
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             return Ok(ip);
+        }
+        if bypass_tun && !cfg!(test) && !host.eq_ignore_ascii_case("localhost") {
+            let direct_ips = crate::combined::resolve_host_direct_udp(host).await;
+            if let Some(ip) = direct_ips
+                .iter()
+                .find(|ip| ip.is_ipv4())
+                .or_else(|| direct_ips.first())
+                .copied()
+            {
+                return Ok(ip);
+            }
         }
         let addrs = tokio::time::timeout(
             Duration::from_secs(timeout_secs),
@@ -940,10 +962,14 @@ impl AppManager {
         fallback.ok_or_else(|| "DNS returned no addresses".to_string())
     }
 
-    pub(super) async fn probe_vpn_profile_ping(server: &str, port: u16) -> PingResult {
+    pub(super) async fn probe_vpn_profile_ping(
+        server: &str,
+        port: u16,
+        bypass_tun: bool,
+    ) -> PingResult {
         let host = server.trim().trim_matches(&['[', ']'][..]);
         let mut result = PingResult { target: host.into(), method: "ICMP".into(), ..Default::default() };
-        match Self::resolve_ping_ip(host, port, VPN_PING_TIMEOUT_SECS).await {
+        match Self::resolve_ping_ip(host, port, VPN_PING_TIMEOUT_SECS, bypass_tun).await {
             Err(error) => result.error = error,
             Ok(ip) => {
                 result.target = ip.to_string();
@@ -980,6 +1006,7 @@ impl AppManager {
         if profiles.len()==1 && profiles[0].server.is_empty() {
             return Err(ZhubError::validation("server","VPN profile has no server address"));
         }
+        let vpn_running = self.running_vpn.read().expect("runtime lock").is_some();
         let active = self.running_vpn.read().expect("runtime lock").as_ref()
             .and_then(|v| v._warp_relay.as_ref().map(|r| (v.id.clone(), Arc::downgrade(r))));
         let edge = self.running_vpn.read().expect("runtime lock").as_ref()
@@ -993,7 +1020,8 @@ impl AppManager {
             .map(|summary| async move {
                 let host = edge.as_ref().filter(|(id,_)| id == &summary.id)
                     .map(|(_,ip)|ip).unwrap_or(&summary.server);
-                let mut ping_res = Self::probe_vpn_profile_ping(host, summary.port.unwrap_or(0)).await;
+                let mut ping_res =
+                    Self::probe_vpn_profile_ping(host, summary.port.unwrap_or(0), vpn_running).await;
                 if !ping_res.ok {
                     if let Some((_, relay)) = active.as_ref().filter(|(id, _)| id == &summary.id) {
                         if let Some(sample) = relay.upgrade().and_then(|r| r.recent_response()) {

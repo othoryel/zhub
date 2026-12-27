@@ -235,6 +235,7 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
   const [draft, updateDraft] = useReducer(reduceVpnImportDraft, blankVpnImportDraft);
   const nextFileRead = useRef(0);
   const [importing, setImporting] = useState(false);
+  const [rejectedOpen, setRejectedOpen] = useState(false);
   const [reconnectingDaemon, setReconnectingDaemon] = useState(false);
   const [copiedDaemonCmd, setCopiedDaemonCmd] = useState(false);
   const rejectedLines = draft.rejectedLines;
@@ -910,7 +911,18 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
         )}
 
         {rejectedLines.length > 0 && (
-          <div className="pt-3 border-t border-[var(--border-subtle)] flex items-start justify-between gap-3">
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => setRejectedOpen(true)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                setRejectedOpen(true);
+              }
+            }}
+            className="w-full pt-3 border-t border-[var(--border-subtle)] flex items-start justify-between gap-3 text-left hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+          >
             <div className="flex items-start gap-2.5 min-w-0">
               <AlertTriangle
                 className="w-4 h-4 text-[var(--status-warn)] shrink-0 mt-0.5"
@@ -936,7 +948,10 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
             </div>
             <button
               type="button"
-              onClick={() => updateDraft({ type: 'report', lines: [] })}
+              onClick={(event) => {
+                event.stopPropagation();
+                updateDraft({ type: 'report', lines: [] });
+              }}
               aria-label={copy.dismiss}
               className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors shrink-0"
             >
@@ -945,6 +960,29 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
           </div>
         )}
       </section>
+
+      {rejectedOpen && createPortal(
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/55 p-4" role="dialog" aria-modal="true" aria-labelledby="rejected-profiles-title">
+          <div className="surface-card w-full max-w-2xl max-h-[80vh] overflow-hidden shadow-2xl">
+            <div className="flex items-start gap-3 border-b border-[var(--border-subtle)] px-5 py-4 bg-[var(--status-warn-soft)]">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[var(--status-warn)]" />
+              <div className="min-w-0 flex-1">
+                <h2 id="rejected-profiles-title" className="text-[15px] font-semibold text-[var(--text-primary)]">
+                  {lang === 'ru' ? `Не добавлены профили (${rejectedLines.length})` : `Profiles not added (${rejectedLines.length})`}
+                </h2>
+                <p className="mt-1 text-[12.5px] text-[var(--text-secondary)]">
+                  {lang === 'ru' ? 'Остальные профили были добавлены в ZHub.' : 'The remaining profiles were added to ZHub.'}
+                </p>
+              </div>
+              <button type="button" onClick={() => setRejectedOpen(false)} className="rounded-md p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]" aria-label={copy.dismiss}><X className="h-4 w-4" /></button>
+            </div>
+            <div className="max-h-[55vh] space-y-1 overflow-y-auto p-4 font-mono text-[12px] text-[var(--text-secondary)]">
+              {rejectedLines.map((line, i) => <div key={`${i}-${line}`} className="rounded-md bg-[var(--bg-inset)] px-3 py-2 break-words">{line}</div>)}
+            </div>
+            <div className="flex justify-end border-t border-[var(--border-subtle)] px-5 py-3"><button type="button" onClick={() => { setRejectedOpen(false); updateDraft({ type: 'report', lines: [] }); }} className="btn-secondary">{lang === 'ru' ? 'Понятно' : 'Got it'}</button></div>
+          </div>
+        </div>, document.body)
+      }
 
       {/* Profile List Toolbar & Grouped Accordions */}
       {state.profiles.length === 0 ? (

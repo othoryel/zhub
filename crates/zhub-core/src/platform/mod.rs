@@ -370,42 +370,80 @@ std::thread_local! {
 }
 
 #[cfg(all(windows, test))]
-fn wait_for_interface_removed(_: &str, _: Duration) {
+pub(crate) fn wait_for_interface_removed(_: &str, _: Duration) {
     // Drop-path tests must not inspect the machine's network interfaces.
     TUN_RELEASE_WAIT_CALLS.with(|calls| calls.set(calls.get() + 1));
 }
 
-/// Wait briefly for a Wintun interface alias (e.g. "zh-tun") to disappear after
-/// killing sing-box so an immediate reconnect doesn't hit "interface already exists".
+/// Wait for a Wintun interface alias (e.g. "zh-tun") to go Down AND for any
+/// IPv4/IPv6 routes referencing its LUID to disappear after killing sing-box so
+/// an immediate reconnect doesn't hit "interface already exists" or bind
+/// `auto_detect_interface` to a dying tunnel adapter.
 #[cfg(all(windows, not(test)))]
-fn wait_for_interface_removed(alias_target: &str, max_wait: Duration) {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+pub(crate) fn wait_for_interface_removed(alias_target: &str, max_wait: Duration) {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, GetIpForwardTable2, MIB_IF_TABLE2, MIB_IPFORWARD_TABLE2,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+    const IF_OPER_STATUS_UP: i32 = 1;
+    const MEDIA_CONNECT_STATE_CONNECTED: i32 = 1;
 
-    let present = || -> bool {
+    let mut tracked_luids: Vec<u64> = Vec::new();
+    let mut inspect = || -> bool {
+        let mut alive = false;
         unsafe {
             let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
-            if GetIfTable2(&mut table) != 0 || table.is_null() {
-                return false;
+            if GetIfTable2(&mut table) == 0 && !table.is_null() {
+                let rows =
+                    std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+                for r in rows {
+                    let alias = String::from_utf16_lossy(&r.Alias);
+                    if alias.trim_end_matches('\0').trim().eq_ignore_ascii_case(alias_target) {
+                        let luid = r.InterfaceLuid.Value;
+                        if luid != 0 && !tracked_luids.contains(&luid) {
+                            tracked_luids.push(luid);
+                        }
+                        // Windows keeps the persistent sing-tun/Wintun miniport in GetIfTable2
+                        // with OperStatus = Down (2) even after sing-box exits. Only treat it as
+                        // active while its link is Up/Connected or routes remain attached.
+                        if r.OperStatus == IF_OPER_STATUS_UP
+                            || r.MediaConnectState == MEDIA_CONNECT_STATE_CONNECTED
+                        {
+                            alive = true;
+                        }
+                    }
+                }
+                FreeMibTable(table.cast());
             }
-            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
-            let found = rows.iter().any(|r| {
-                let alias = String::from_utf16_lossy(&r.Alias);
-                alias.trim_end_matches('\0').trim().eq_ignore_ascii_case(alias_target)
-            });
-            FreeMibTable(table.cast());
-            found
+            if !alive && !tracked_luids.is_empty() {
+                for family in [AF_INET, AF_INET6] {
+                    let mut fwd: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+                    if GetIpForwardTable2(family, &mut fwd) == 0 && !fwd.is_null() {
+                        let rows = std::slice::from_raw_parts(
+                            (*fwd).Table.as_ptr(),
+                            (*fwd).NumEntries as usize,
+                        );
+                        if rows.iter().any(|r| tracked_luids.contains(&r.InterfaceLuid.Value)) {
+                            alive = true;
+                        }
+                        FreeMibTable(fwd.cast());
+                    }
+                }
+            }
         }
+        alive
     };
 
-    if !present() {
+    if !inspect() {
         return;
     }
     let deadline = std::time::Instant::now() + max_wait;
     while std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(75));
-        if !present() {
-            // Give Wintun a short grace window to finish releasing its kernel handle.
-            std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(50));
+        if !inspect() {
+            // Give Wintun & Windows IP Helper a short grace window to finish
+            // releasing kernel handles and default-route selection.
+            std::thread::sleep(Duration::from_millis(80));
             return;
         }
     }
@@ -854,6 +892,14 @@ impl Drop for VpnProcessGuard {
     fn drop(&mut self) {
         #[cfg(windows)]
         {
+            if self.job_handle != 0 {
+                unsafe {
+                    windows_sys::Win32::System::JobObjects::TerminateJobObject(
+                        self.job_handle as windows_sys::Win32::Foundation::HANDLE,
+                        1,
+                    );
+                }
+            }
             if let Some(mut child) = self.child.take() {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -868,7 +914,7 @@ impl Drop for VpnProcessGuard {
             }
             // The native AWG service owns its own adapter, not sing-box's zh-tun.
             if self.awg_tunnel.is_none() {
-                wait_for_interface_removed("zh-tun", Duration::from_millis(1500));
+                wait_for_interface_removed("zh-tun", Duration::from_millis(3000));
             }
         }
         #[cfg(not(windows))]

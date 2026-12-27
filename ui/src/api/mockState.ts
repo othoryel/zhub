@@ -83,6 +83,7 @@ export let mockDiscordRpcConfig: DiscordRpcConfig = {
   client_id: '1585841920775692401',
   show_strategy: false,
   show_vpn: false,
+  show_connection_status: true,
   show_timer: true,
   large_image: 'zhub',
 };
@@ -90,6 +91,15 @@ export let mockDiscordRpcConfig: DiscordRpcConfig = {
 export function buildMockDiscordRpcStatus(): DiscordRpcStatus {
   const ru = mockState.ui_prefs.language !== 'en';
   const mode = mockState.mode;
+  if (!mockDiscordRpcConfig.show_connection_status) {
+    return {
+      config: { ...mockDiscordRpcConfig },
+      connected: mockDiscordRpcConfig.enabled && /^\d{17,22}$/.test(mockDiscordRpcConfig.client_id.trim()),
+      last_error: mockDiscordRpcConfig.enabled && !/^\d{17,22}$/.test(mockDiscordRpcConfig.client_id.trim()) ? 'Missing or invalid Application ID' : null,
+      details: '',
+      state_line: ru ? 'Лучший менеджер Zapret и VPN' : 'Best Zapret & VPN Manager',
+    };
+  }
   let details = ru ? 'В ожидании' : 'Idle';
   if (mode === 'combined') details = ru ? 'Zapret 2 + VPN' : 'Zapret 2 + VPN';
   else if (mode === 'vpn') details = ru ? 'Подключён к VPN' : 'VPN Connected';
@@ -223,7 +233,7 @@ export function createDefaultZapretConfig(): ZapretConfig {
 export function createInitialMockState(): AppState {
   const ts = nowSec();
   return {
-    version: '1.4.6',
+    version: '1.5.0',
     platform: MOCK_IS_LINUX ? 'linux' : 'windows',
     distro: MOCK_IS_LINUX ? 'arch' : null,
     distro_pretty: MOCK_IS_LINUX ? 'Arch Linux' : null,
@@ -519,8 +529,8 @@ export function createInitialMockState(): AppState {
       lua_ready: true,
     },
     updates: {
-      zhub_current: '1.4.6',
-      zhub_latest: '1.4.6',
+      zhub_current: '1.5.0',
+      zhub_latest: '1.5.0',
       zhub_update_available: false,
       zhub_installable_tag: null,
       zhub_release_url: 'https://github.com/othoryel/zhub/releases',
@@ -534,6 +544,10 @@ export function createInitialMockState(): AppState {
       zapret2_latest: 'v1.0.9',
       zapret2_update_available: false,
       zapret2_release_url: 'https://github.com/bol-van/zapret2/releases',
+      singbox_installed: '1.14.11-lx.61',
+      singbox_latest: '1.14.11-lx.61',
+      singbox_update_available: false,
+      singbox_release_url: 'https://github.com/Leadaxe/sing-box-lx/releases',
       checked_at: ts - 900,
       error: '',
     },

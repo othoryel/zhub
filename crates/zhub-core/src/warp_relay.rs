@@ -9,6 +9,7 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -311,9 +312,15 @@ pub struct WarpRelay(
     tokio::task::JoinHandle<()>,
     Arc<std::sync::Mutex<Option<crate::types::PingResult>>>,
     Vec<IpAddr>,
+    Arc<AtomicBool>,
 );
 
 impl WarpRelay {
+    // The OS may assign the new process the same local UDP port.
+    pub(crate) fn request_rebind(&self) {
+        self.3.store(true, Ordering::Release);
+    }
+
     pub fn recent_response(&self) -> Option<crate::types::PingResult> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
         self.1.lock().ok()?.clone().filter(|r| now.saturating_sub(r.tested_at) <= 180)
@@ -1064,6 +1071,8 @@ async fn start_inner(remote: SocketAddr, obf: AwgFullObfuscation, allow_fallback
 
     let response = Arc::new(std::sync::Mutex::new(None));
     let measured = Arc::clone(&response);
+    let rebind = Arc::new(AtomicBool::new(false));
+    let refresh = Arc::clone(&rebind);
     let handle = tokio::spawn(async move {
         let mut endpoint = remote;
         let mut target_idx: usize = 0;
@@ -1089,10 +1098,28 @@ async fn start_inner(remote: SocketAddr, obf: AwgFullObfuscation, allow_fallback
                             continue;
                         }
                     };
-                    last_client = Some(peer);
+                    let previous_client = last_client.replace(peer);
 
                     // WireGuard Handshake Initiation is always 148 bytes with message type 1.
                     if n == 148 && buf_in[0] == 1 {
+                        // A restarted local client needs a fresh source port even for a
+                        // pinned peer. Keep the existing socket until its replacement binds.
+                        if refresh.swap(false, Ordering::AcqRel)
+                            || (!ever_handshaked && previous_client.is_some_and(|prev| prev != peer))
+                        {
+                            match bind_upstream(endpoint).await {
+                                Ok(sock) => {
+                                    upstream = sock;
+                                    pending = None;
+                                    ever_handshaked = false;
+                                    if let Ok(mut slot) = measured.lock() { *slot = None; }
+                                }
+                                Err(e) => {
+                                    refresh.store(true, Ordering::Release);
+                                    tracing::warn!("warp_relay could not refresh UDP socket: {e}");
+                                }
+                            }
+                        }
                         // Only rotate target after consecutive handshake retries fail, so a single
                         // lost rekey packet never drops a working mid-session UDP socket.
                         if pending.is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(2)) {
@@ -1215,41 +1242,75 @@ async fn start_inner(remote: SocketAddr, obf: AwgFullObfuscation, allow_fallback
         }
     });
 
-    Ok((Arc::new(WarpRelay(handle, response, peer_ips)), local_port))
+    Ok((Arc::new(WarpRelay(handle, response, peer_ips, rebind)), local_port))
 }
 
 async fn resolve_remote_all(host: &str, port: u16) -> ZhubResult<Vec<IpAddr>> {
-    let trimmed = host.trim().trim_matches(['[', ']']);
+    use std::collections::BTreeSet;
+    let trimmed = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+    if trimmed.is_empty() {
+        return Err(ZhubError::Network("WARP relay peer host is empty".to_string()));
+    }
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
         return Ok(vec![ip]);
     }
-    let addrs = tokio::time::timeout(
-        Duration::from_secs(5),
+    let allow_loopback = trimmed.eq_ignore_ascii_case("localhost");
+    let accept_ip = |ip: &IpAddr| !ip.is_unspecified() && (allow_loopback || !ip.is_loopback());
+
+    let mut set: BTreeSet<IpAddr> = BTreeSet::new();
+    let mut last_err: Option<String> = None;
+
+    match tokio::time::timeout(
+        Duration::from_secs(3),
         tokio::net::lookup_host((trimmed, port)),
     )
     .await
-    .map_err(|_| ZhubError::Network("WARP relay DNS lookup timed out".to_string()))?
-    .map_err(|e| ZhubError::Network(format!("WARP relay DNS lookup failed: {e}")))?;
-    let mut v4 = Vec::new();
-    let mut v6 = Vec::new();
-    for sa in addrs {
-        let ip = sa.ip();
-        if ip.is_ipv4() {
-            if !v4.contains(&ip) {
-                v4.push(ip);
+    {
+        Ok(Ok(addrs)) => {
+            for sa in addrs {
+                let ip = sa.ip();
+                if accept_ip(&ip) {
+                    set.insert(ip);
+                }
             }
-        } else if !v6.contains(&ip) {
-            v6.push(ip);
+        }
+        Ok(Err(e)) => last_err = Some(format!("WARP relay DNS lookup failed: {e}")),
+        Err(_) => last_err = Some("WARP relay DNS lookup timed out".to_string()),
+    }
+
+    if set.is_empty() && !allow_loopback {
+        // When an existing zh-tun is still active (e.g. switching combined -> vpn),
+        // OS lookup_host can stall or fail inside the old tunnel. Query public DNS
+        // directly over the physical interface, matching combined::CaptureScope.
+        for ip in crate::combined::resolve_host_direct_udp(trimmed).await {
+            if accept_ip(&ip) {
+                set.insert(ip);
+            }
         }
     }
-    let mut ips = v4;
-    ips.extend(v6);
-    ips.truncate(16);
-    if ips.is_empty() {
+
+    if set.is_empty() {
+        if let Some(cached) = crate::combined::cached_peer_ips(trimmed) {
+            for ip in cached {
+                if accept_ip(&ip) {
+                    set.insert(ip);
+                }
+            }
+        }
+    } else if !allow_loopback {
+        crate::combined::store_cached_peer_ips(trimmed, &set);
+    }
+
+    if set.is_empty() {
         return Err(ZhubError::Network(
-            "WARP relay DNS returned no addresses".to_string(),
+            last_err.unwrap_or_else(|| "WARP relay DNS returned no addresses".to_string()),
         ));
     }
+
+    // Deterministic order: IPv4 first (sorted), then IPv6 (sorted).
+    let mut ips: Vec<IpAddr> = set.iter().copied().filter(IpAddr::is_ipv4).collect();
+    ips.extend(set.iter().copied().filter(IpAddr::is_ipv6));
+    ips.truncate(16);
     Ok(ips)
 }
 
@@ -1409,6 +1470,11 @@ pub async fn attach_native_awg_to_singbox_config(
         match resolve_remote_all(&host, port).await {
             Ok(ips) => ips,
             Err(err) => {
+                if !cfg!(test) {
+                    return Err(ZhubError::Network(format!(
+                        "Failed to resolve AmneziaWG server {host}: {err}"
+                    )));
+                }
                 tracing::warn!("warp_relay: failed to resolve native AWG peer {host}: {err}");
                 Vec::new()
             }
@@ -1640,6 +1706,29 @@ mod tests {
         assert!(invite.starts_with(b"INVITE "));
         assert!(trying.starts_with(b"SIP/2.0 100 Trying"));
         assert!(invite[0] >= 5 && trying[0] >= 5);
+    }
+
+    #[tokio::test]
+    async fn warp_start_pinned_relay_refreshes_on_client_change_or_restart() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (relay, port) = start_awg(server.local_addr().unwrap(), AwgFullObfuscation::default()).await.unwrap();
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut handshake = [0; 148];
+        handshake[0] = 1;
+        let mut sources = Vec::new();
+        for (i, client) in [&first, &first, &second, &second].into_iter().enumerate() {
+            if i == 3 { relay.request_rebind(); }
+            client.send_to(&handshake, ("127.0.0.1", port)).await.unwrap();
+            let mut buf = [0; 148];
+            let (n, from) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+                .await.unwrap().unwrap();
+            assert_eq!(n, 148);
+            sources.push(from);
+        }
+        assert_eq!(sources[0], sources[1]);
+        assert_ne!(sources[1], sources[2]);
+        assert_ne!(sources[2], sources[3]);
     }
 
     #[tokio::test]
@@ -1940,5 +2029,28 @@ Endpoint = 198.51.100.10:51820
         let (rn, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf)).await.unwrap().unwrap();
         assert_eq!(&buf[..rn], resp.as_slice());
         assert!(relay.recent_response().is_some());
+    }
+
+    #[tokio::test]
+    async fn resolve_remote_all_falls_back_to_cached_peer_ips_and_orders_v4_first() {
+        use std::collections::BTreeSet;
+        let fake_host = "cached-only-awg-peer.invalid";
+        let mut seed = BTreeSet::new();
+        seed.insert("217.60.33.2".parse::<IpAddr>().unwrap());
+        seed.insert("2.26.255.254".parse::<IpAddr>().unwrap());
+        seed.insert("2001:db8::5".parse::<IpAddr>().unwrap());
+        crate::combined::store_cached_peer_ips(fake_host, &seed);
+
+        let resolved = resolve_remote_all("CACHED-ONLY-AWG-PEER.INVALID.", 500)
+            .await
+            .expect("cached peer fallback");
+        assert_eq!(
+            resolved,
+            vec![
+                "2.26.255.254".parse::<IpAddr>().unwrap(),
+                "217.60.33.2".parse::<IpAddr>().unwrap(),
+                "2001:db8::5".parse::<IpAddr>().unwrap(),
+            ]
+        );
     }
 }

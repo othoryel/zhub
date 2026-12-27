@@ -250,6 +250,10 @@ export interface UpdateStatus {
   zapret2_latest: string | null;
   zapret2_update_available: boolean;
   zapret2_release_url: string;
+  singbox_installed?: string | null;
+  singbox_latest?: string | null;
+  singbox_update_available?: boolean;
+  singbox_release_url?: string;
   checked_at: number | null;
   error: string;
 }
@@ -841,6 +845,7 @@ export interface DiscordRpcConfig {
   client_id: string;
   show_strategy: boolean;
   show_vpn: boolean;
+  show_connection_status: boolean;
   show_timer: boolean;
   large_image: string;
 }

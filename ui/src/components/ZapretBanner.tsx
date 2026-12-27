@@ -90,6 +90,7 @@ export function ZapretBanner() {
     isLinux && !state.capabilities.is_admin && !state.capabilities.daemon_connected;
   const isV2 = state.zapret_engine === 'zapret2';
   const singboxMissing = !state.capabilities.singbox_found;
+  const singboxUpdate = !singboxMissing && Boolean(state.updates.singbox_update_available);
   const singboxBusy = installingSingbox || state.busy === 'install_singbox';
   const missing = !state.zapret_install.installed;
   const zapretUpdate =
@@ -97,7 +98,7 @@ export function ZapretBanner() {
     (isV2 ? state.updates.zapret2_update_available : state.updates.zapret_update_available);
 
 
-  if (!daemonMissing && !singboxMissing && !missing && !zapretUpdate && !downloadProgress) {
+  if (!daemonMissing && !singboxMissing && !singboxUpdate && !missing && !zapretUpdate && !downloadProgress) {
     return null;
   }
 
@@ -241,6 +242,45 @@ export function ZapretBanner() {
             )}
             {t(lang, singboxBusy ? 'banner.singboxInstalling' : 'banner.singboxInstall')}
           </button>
+        </div>
+      )}
+
+      {singboxUpdate && (
+        <div data-snow-surface="true" className="surface-card px-4 py-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              <Download
+                className="w-4 h-4 shrink-0 mt-0.5 sm:mt-0 text-[var(--accent)]"
+                strokeWidth={1.6}
+                aria-hidden="true"
+              />
+              <div className="min-w-0 flex flex-col sm:flex-row sm:items-baseline sm:gap-2">
+                <span className="text-[13.5px] font-semibold text-[var(--text-primary)] shrink-0">
+                  {t(lang, 'banner.singboxUpdateTitle')}
+                </span>
+                <span className="text-[13px] text-[var(--text-secondary)] tabular-nums truncate">
+                  {t(lang, 'banner.zapretUpdateDesc', {
+                    installed: state.updates.singbox_installed ?? '—',
+                    latest: state.updates.singbox_latest ?? '—',
+                  })}
+                </span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={singboxBusy || installing || Boolean(state.busy) || Boolean(state.tunnel_started_at)}
+              onClick={() => void installSingbox()}
+              className="btn-secondary shrink-0 self-start sm:self-center focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)]"
+            >
+              {singboxBusy ? (
+                <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.6} aria-hidden="true" />
+              ) : (
+                <Download className="w-4 h-4" strokeWidth={1.6} aria-hidden="true" />
+              )}
+              <span>{t(lang, singboxBusy ? 'banner.singboxInstalling' : 'banner.singboxUpdateNow')}</span>
+            </button>
+          </div>
         </div>
       )}
 

@@ -375,7 +375,7 @@ fn peer_ip_cache() -> &'static std::sync::RwLock<std::collections::HashMap<Strin
     CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
 }
 
-fn cached_peer_ips(host: &str) -> Option<Vec<std::net::IpAddr>> {
+pub(crate) fn cached_peer_ips(host: &str) -> Option<Vec<std::net::IpAddr>> {
     let guard = peer_ip_cache().read().ok()?;
     let list = guard.get(&host.to_ascii_lowercase())?;
     if list.is_empty() {
@@ -385,7 +385,7 @@ fn cached_peer_ips(host: &str) -> Option<Vec<std::net::IpAddr>> {
     }
 }
 
-fn store_cached_peer_ips(host: &str, ips: &std::collections::BTreeSet<std::net::IpAddr>) {
+pub(crate) fn store_cached_peer_ips(host: &str, ips: &std::collections::BTreeSet<std::net::IpAddr>) {
     if ips.is_empty() {
         return;
     }
@@ -472,7 +472,7 @@ fn parse_dns_a_response(buf: &[u8], expected_tx: u16) -> Vec<std::net::IpAddr> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_physical_default_iface() -> Option<String> {
+pub(crate) fn linux_physical_default_iface() -> Option<String> {
     let content = std::fs::read_to_string("/proc/net/route").ok()?;
     let mut best: Option<(u32, String)> = None;
     for line in content.lines().skip(1) {
@@ -488,6 +488,37 @@ fn linux_physical_default_iface() -> Option<String> {
             continue;
         }
         let metric: u32 = cols[6].parse().unwrap_or(u32::MAX);
+        if best.as_ref().is_none_or(|(m, _)| metric < *m) {
+            best = Some((metric, iface.to_string()));
+        }
+    }
+    best.map(|(_, iface)| iface)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_physical_default_iface_for(ipv6: bool) -> Option<String> {
+    if !ipv6 {
+        return linux_physical_default_iface();
+    }
+    let content = std::fs::read_to_string("/proc/net/ipv6_route").ok()?;
+    let mut best: Option<(u32, String)> = None;
+    for line in content.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        let dest = cols[0];
+        let prefix = cols[1];
+        let iface = cols[9];
+        if dest != "00000000000000000000000000000000"
+            || prefix != "00"
+            || iface == "zh-tun"
+            || iface == "lo"
+            || iface.is_empty()
+        {
+            continue;
+        }
+        let metric = u32::from_str_radix(cols[5], 16).unwrap_or(u32::MAX);
         if best.as_ref().is_none_or(|(m, _)| metric < *m) {
             best = Some((metric, iface.to_string()));
         }
@@ -844,7 +875,7 @@ fn is_empty_direct_outbound(cfg: &Value, tag: &str) -> bool {
         })
 }
 
-fn ensure_dns_server(cfg: &mut Value, tag: &str, detour: &str) {
+pub(crate) fn ensure_dns_server(cfg: &mut Value, tag: &str, detour: &str) {
     let omit_detour = is_empty_direct_outbound(cfg, detour);
     let servers = cfg["dns"]["servers"]
         .as_array_mut()

@@ -594,7 +594,22 @@ pub(super) fn convert_xray_outbound(ob: &Map<String, Value>, fallback_name: &str
                         continue;
                     }
                     let msettings = mobj.get("settings").and_then(|v| v.as_object());
-                    if kind == "hysteria2" && layer == "udp" && mtype == "salamander" {
+                    if layer == "tcp" && mtype == "fragment" {
+                        let tls = out
+                            .get_mut("tls")
+                            .and_then(Value::as_object_mut)
+                            .ok_or_else(|| {
+                                ZhubError::validation(
+                                    "xray.finalmask",
+                                    "TCP fragment finalmask requires TLS or REALITY",
+                                )
+                            })?;
+                        // Xray's TCP finalmask fragment maps to sing-box-lx's
+                        // TLS ClientHello fragmentation. The fork owns the
+                        // timing and record details, so the Xray mask settings
+                        // are intentionally not copied as unknown fields.
+                        tls.insert("fragment".to_string(), json!(true));
+                    } else if kind == "hysteria2" && layer == "udp" && mtype == "salamander" {
                         let pw = msettings
                             .and_then(|s| s.get("password"))
                             .and_then(|v| v.as_str())
@@ -3156,6 +3171,33 @@ proxies:
         assert_eq!(xob["up_mbps"], 60);
         assert_eq!(xob["down_mbps"], 150);
         assert_eq!(xob["tls"]["enabled"], true);
+
+        // Xray TCP finalmask fragment maps to sing-box-lx TLS fragmentation.
+        let xray_fragment = serde_json::json!({
+            "tag": "DE | Fragment",
+            "protocol": "vless",
+            "settings": {
+                "vnext": [{
+                    "address": "edge.example.com",
+                    "port": 443,
+                    "users": [{
+                        "id": "00000000-0000-0000-0000-000000000001",
+                        "encryption": "none"
+                    }]
+                }]
+            },
+            "streamSettings": {
+                "security": "tls",
+                "tlsSettings": { "serverName": "edge.example.com" },
+                "finalmask": {
+                    "tcp": [{ "type": "fragment", "settings": { "length": "1-10" } }]
+                }
+            }
+        });
+        let fragment_prof = convert_xray_outbound(xray_fragment.as_object().unwrap(), "")
+            .expect("xray fragment")
+            .expect("some");
+        assert_eq!(fragment_prof.outbound.as_ref().unwrap()["tls"]["fragment"], true);
 
         // Xray JSON with unsupported XICMP finalmask must be rejected explicitly
         let xray_xicmp = serde_json::json!({

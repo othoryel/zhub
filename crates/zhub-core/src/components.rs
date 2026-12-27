@@ -14,13 +14,28 @@ const AWG: &str = if cfg!(windows) {
 };
 const TG_PROXY: &str = "https://api.github.com/repos/Flowseal/tg-ws-proxy/releases/latest";
 
-fn version(s: &str) -> Option<String> {
+pub(crate) fn version(s: &str) -> Option<String> {
     static VERSION_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = VERSION_RE.get_or_init(|| {
-        regex::Regex::new(r"\b[vV]?(\d+\.\d+(?:\.\d+){0,2}(?:-lx\.\d+)?)\b")
+        regex::Regex::new(r"\b[vV]?(\d+\.\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z.]+)?)\b")
             .expect("valid version regex")
     });
     re.captures(s)?.get(1).map(|v| v.as_str().into())
+}
+
+pub(crate) async fn installed_singbox_version(paths: &AppPaths) -> (Option<String>, bool) {
+    let sb = platform::find_singbox(paths);
+    #[cfg(target_os = "linux")]
+    let sb = if std::path::Path::new("/var/lib/zhub/bin/sing-box").is_file() {
+        Some("/var/lib/zhub/bin/sing-box".into())
+    } else {
+        sb
+    };
+    let needs_lx_upgrade = sb
+        .as_deref()
+        .is_some_and(|p| !platform::singbox_supports_native_awg(p));
+    let current = installed_version("singbox", sb).await;
+    (current, needs_lx_upgrade)
 }
 
 async fn installed_version(id: &str, path: Option<PathBuf>) -> Option<String> {
@@ -79,19 +94,25 @@ pub async fn versions(paths: &AppPaths, online: bool) -> Result<Value, String> {
                     .as_deref()
                     .is_some_and(|p| !platform::singbox_supports_native_awg(p));
             let current = installed_version(id, bin).await;
-            let latest = if online {
-                updater::fetch_release_latest(&client, url, id)
-                    .await
-                    .ok()
-                    .and_then(|r| version(&r.tag_name))
+            let latest_release = if online {
+                updater::fetch_release_latest(&client, url, id).await.ok()
             } else {
                 None
             };
-            let update = needs_lx_upgrade
-                || current
-                    .as_ref()
-                    .zip(latest.as_ref())
-                    .is_some_and(|(a, b)| updater::is_newer_version(a, b));
+            let latest = latest_release
+                .as_ref()
+                .and_then(|release| version(&release.tag_name));
+            // The releases/latest fallback supplies a version tag only. Do
+            // not offer an install action without release asset metadata.
+            let assets_available = latest_release
+                .as_ref()
+                .is_some_and(|release| !release.assets.is_empty());
+            let update = assets_available
+                && (needs_lx_upgrade
+                    || current
+                        .as_ref()
+                        .zip(latest.as_ref())
+                        .is_some_and(|(a, b)| updater::is_newer_version(a, b)));
             json!({"found":found,"current":current,"latest":latest,"update":update})
         }
     };
