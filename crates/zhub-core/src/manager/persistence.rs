@@ -140,6 +140,8 @@ impl PersistedState {
 
 pub(super) struct ManagerApplier<'a> {
     pub(super) manager: &'a AppManager,
+    pub(super) attempted: std::sync::atomic::AtomicBool,
+    pub(super) active_config: Option<(String, String)>,
     pub(super) game_settings: GameSettings,
     pub(super) hoisted_install: Option<(bool, bool)>,
 }
@@ -148,6 +150,16 @@ pub(super) struct ManagerApplier<'a> {
 impl<'a> StrategyApplier for ManagerApplier<'a> {
     fn scan_proxy(&self) -> Option<String> { self.manager.scan_proxy() }
     async fn apply_strategy(&self, strategy_id: &str) -> ZhubResult<()> {
+        self.attempted.store(true, std::sync::atomic::Ordering::Relaxed);
+        // An automatic trial must test and restore the user's live settings
+        // whenever the engine selects the previous strategy by ID.
+        if let Some((id, raw)) = &self.active_config {
+            if id == strategy_id {
+                return self.manager.apply_strategy_text(
+                    strategy_id, &self.game_settings, self.hoisted_install, raw.clone(),
+                ).await;
+            }
+        }
         self.manager
             .apply_strategy_prepared(strategy_id, &self.game_settings, self.hoisted_install)
             .await
@@ -267,6 +279,9 @@ pub(super) fn merge_legacy_rules(state: &mut AppState) {
     }
     for old in &state.rules {
         let trimmed = old.process.trim();
+        if crate::combined::is_protected_process(trimmed) {
+            continue;
+        }
         let foreign_abs = if cfg!(target_os = "linux") {
             crate::vpn::is_windows_abs_path(trimmed)
         } else {
@@ -476,13 +491,20 @@ pub(super) fn load_initial_state(paths: &AppPaths) -> Result<LoadedState, &'stat
         .get("rules")
         .and_then(|v| serde_json::from_value::<Vec<AppRouteRule>>(v.clone()).ok())
     {
-        state.rules = v;
+        state.rules = v
+            .into_iter()
+            .filter(|r| !crate::combined::is_protected_process(&r.process))
+            .collect();
     }
     if let Some(rules) = obj.get("combined_rules").and_then(|v| {
         serde_json::from_value::<Vec<AppRouteRule>>(v.clone()).ok()
     }) {
-        // Preserve invalid legacy entries for editing. Activation revalidates the entire policy.
-        state.combined_rules = rules;
+        // Preserve invalid legacy entries for editing, except protected ZHub processes
+        // which are always routed directly and must never block session startup.
+        state.combined_rules = rules
+            .into_iter()
+            .filter(|r| !crate::combined::is_protected_process(&r.process))
+            .collect();
     }
     if let Some(route @ ("zapret" | "vpn" | "direct")) = obj.get("combined_default_route").and_then(|v| v.as_str()) {
         state.combined_default_route = route.into();

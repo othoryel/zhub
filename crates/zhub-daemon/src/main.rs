@@ -180,7 +180,7 @@ async fn dispatch_rpc_inner(manager: &Arc<AppManager>, req: RpcRequest) -> RpcRe
                         .map_err(|e| format!("invalid 'config' parameter: {e}"))
                 });
             match (name, config) {
-                (Some(n), Ok(cfg)) => RpcResponse::from_result(id, manager.save_custom_strategy(n, cfg)),
+                (Some(n), Ok(cfg)) => RpcResponse::from_result(id, manager.create_custom_strategy(n, cfg)),
                 (None, _) => RpcResponse::err(id, "missing required string parameter 'name'"),
                 (_, Err(e)) => RpcResponse::err(id, e),
             }
@@ -1229,10 +1229,73 @@ mod transport {
         }
     }
 
-    pub async fn run_server(manager: Arc<AppManager>, _paths: &AppPaths) -> std::io::Result<()> {
+    fn lock_instance(path: &Path) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Never unlink the lock file: every contender must lock the same inode.
+        let file = std::fs::OpenOptions::new().create(true).write(true)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path.with_extension("sock.lock"))?;
+        file.try_lock()?;
+        Ok(file)
+    }
+
+    fn remove_stale_socket(path: &Path) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        use std::os::unix::fs::FileTypeExt;
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+            Ok(meta) if !meta.file_type().is_socket() => {
+                return Err(Error::new(ErrorKind::AlreadyExists, "not a Unix socket"));
+            }
+            Ok(_) => {}
+        }
+        // A systemd listener can be live even before its service has started.
+        match std::os::unix::net::UnixStream::connect(path) {
+            Ok(_) => Err(Error::new(ErrorKind::AddrInUse, "ZHub socket already in use")),
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => std::fs::remove_file(path),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn exclusive_instance_protects_live_listener_and_recovers_stale_socket() {
+        let path = std::env::temp_dir().join(format!("zhub-{}-{}.sock", std::process::id(), rand::random::<u64>()));
+        let guard = lock_instance(&path).unwrap();
+        assert!(lock_instance(&path).is_err());
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert_eq!(remove_stale_socket(&path).unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+        assert!(std::os::unix::net::UnixStream::connect(&path).is_ok());
+        drop(listener);
+        drop(guard);
+        let _again = lock_instance(&path).unwrap();
+        remove_stale_socket(&path).unwrap();
+        assert!(!path.exists());
+        std::fs::write(&path, "keep").unwrap();
+        assert!(remove_stale_socket(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(path.with_extension("sock.lock")).unwrap();
+    }
+
+    pub struct Server {
+        listener: UnixListener,
+        socket_activated: bool,
+        sock_path: PathBuf,
+        expected_uid: u32,
+        _lock: std::fs::File,
+    }
+
+    pub fn bind_server() -> std::io::Result<Server> {
         let expected_uid = unsafe { libc::geteuid() as u32 };
         let sock_path = resolve_socket_path(expected_uid);
 
+        if let Some(parent) = sock_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let lock = lock_instance(&sock_path)?;
         let (listener, socket_activated) = if let Some(sd_listener) =
             try_systemd_socket_activation()?
         {
@@ -1257,9 +1320,7 @@ mod transport {
                     let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
                 }
             }
-            if sock_path.exists() {
-                let _ = std::fs::remove_file(&sock_path);
-            }
+            remove_stale_socket(&sock_path)?;
 
             let listener = if expected_uid == 0 {
                 let _umask_guard = UmaskGuard::set(0o111);
@@ -1287,6 +1348,12 @@ mod transport {
             (listener, false)
         };
 
+        Ok(Server { listener, socket_activated, sock_path, expected_uid, _lock: lock })
+    }
+
+    pub async fn run_server(manager: Arc<AppManager>, server: &Server) -> std::io::Result<()> {
+        let expected_uid = server.expected_uid;
+        let listener = &server.listener;
         let mut sigterm = signal(SignalKind::terminate())?;
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
@@ -1324,8 +1391,8 @@ mod transport {
             }
         }
 
-        if !socket_activated {
-            let _ = std::fs::remove_file(&sock_path);
+        if !server.socket_activated {
+            let _ = std::fs::remove_file(&server.sock_path);
         }
         Ok(())
     }
@@ -1341,6 +1408,16 @@ async fn main() {
         )
         .init();
 
+    // Keep ownership through shutdown, including the last firewall cleanup.
+    #[cfg(unix)]
+    let server = match transport::bind_server() {
+        Ok(server) => server,
+        Err(err) => {
+            tracing::error!("zhub-daemon cannot bind socket: {err}");
+            std::process::exit(1);
+        }
+    };
+
     // Clean up any orphaned Linux nftables/iptables NFQUEUE rules left by a prior crash.
     zhub_core::linux_fw::cleanup_stale_firewall();
 
@@ -1348,7 +1425,11 @@ async fn main() {
     let manager = AppManager::new(paths.clone());
     manager.start_scheduler();
 
-    if let Err(err) = transport::run_server(Arc::clone(&manager), &paths).await {
+    #[cfg(unix)]
+    let result = transport::run_server(Arc::clone(&manager), &server).await;
+    #[cfg(windows)]
+    let result = transport::run_server(Arc::clone(&manager), &paths).await;
+    if let Err(err) = result {
         tracing::error!("zhub-daemon server error: {err}");
     }
 

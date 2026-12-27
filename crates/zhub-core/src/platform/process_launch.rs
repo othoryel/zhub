@@ -1712,19 +1712,26 @@ pub fn write_hostlists(
     custom_domains: &[String],
     exclude_domains: &[String],
 ) -> ZhubResult<()> {
+    FileChanges::apply(|files| write_hostlists_in(files, paths, custom_domains, exclude_domains))
+}
+
+pub(crate) fn write_hostlists_in(
+    files: &mut FileChanges,
+    paths: &AppPaths,
+    custom_domains: &[String],
+    exclude_domains: &[String],
+) -> ZhubResult<()> {
     fs::create_dir_all(&paths.lists_dir)?;
     let custom_text = format_hostlist(custom_domains);
     let exclude_text = format_hostlist(exclude_domains);
 
-    atomic_write_bytes(
+    files.write(
         &paths.lists_dir.join("zapret-hosts-user.txt"),
         custom_text.as_bytes(),
-        false,
     )?;
-    atomic_write_bytes(
+    files.write(
         &paths.lists_dir.join("zapret-hosts-user-exclude.txt"),
         exclude_text.as_bytes(),
-        false,
     )?;
     Ok(())
 }

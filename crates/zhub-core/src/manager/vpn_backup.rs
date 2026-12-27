@@ -21,7 +21,7 @@ impl AppManager {
                     live.contains(&meta.subscription_id)
                         && meta.next_refresh_at.map(|at| at <= now).unwrap_or(false)
                 })
-                .map(|meta| meta.subscription_id.clone())
+                .map(|meta| (meta.subscription_id.clone(), self.subscription_generation(&meta.subscription_id)))
                 .collect::<Vec<_>>();
             let has_orphans = st.subscriptions.keys().any(|id| !live.contains(id));
             (due, has_orphans)
@@ -36,13 +36,19 @@ impl AppManager {
                 st.subscriptions.retain(|id, _| live.contains(id));
             });
         }
-        for subscription_id in due {
+        for (subscription_id, generation) in due {
             if let Err(err) = self
                 .refresh_vpn_subscription(subscription_id.clone())
                 .await
             {
                 if matches!(err, ZhubError::NotFound(_)) {
                     // Subscription was removed or replaced while auto-refresh was in flight.
+                    continue;
+                }
+                // Network errors bypass the successful merge's generation guard.
+                // Serialize this check and the retry write with imports and deletes.
+                let _op = self.op_lock.lock().await;
+                if self.subscription_generation(&subscription_id) != generation {
                     continue;
                 }
                 let _ = self.mutate_and_persist(|st| {
@@ -307,8 +313,8 @@ impl AppManager {
                         || domain_rules.iter().any(|r| r.route == "direct"))));
             for entry in &mut st.watchlist {
                 let domain = watch_entry_domain(entry, &st.catalog);
-                if st.domain_rules.iter().any(|r| r.source == "watchlist_pin" && r.domain_suffix == domain)
-                    && !domain_rules.iter().any(|r| r.source == "watchlist_pin" && r.domain_suffix == domain) {
+                let pinned = |r: &DomainRouteRule| r.domain_suffix == domain && entry.pinned_route.as_ref() == Some(&r.route);
+                if st.domain_rules.iter().any(pinned) && !domain_rules.iter().any(pinned) {
                     entry.pinned_route = None;
                 }
             }
@@ -367,6 +373,12 @@ impl AppManager {
                 || proc_name.chars().any(|c| c.is_control())
             {
                 return Err(ZhubError::validation("rules", "invalid process name in rule"));
+            }
+            if crate::combined::is_protected_process(&proc_name) {
+                return Err(ZhubError::validation(
+                    "rules",
+                    crate::combined::PROTECTED_PROCESS_ERROR,
+                ));
             }
             if r != "vpn" && r != "direct" {
                 return Err(ZhubError::validation(
@@ -830,13 +842,7 @@ impl AppManager {
             if fetch_url != source_url {
                 item.source_url = Some(source_url.clone());
             }
-            if item
-                .source_group
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-            {
+            if existing_group.as_deref().is_some_and(|name| !name.trim().is_empty()) {
                 item.source_group = existing_group.clone();
             }
         }
@@ -870,7 +876,7 @@ impl AppManager {
                         == Some(sub_id)
                 } else if let Some(group_name) = key.strip_prefix("group:") {
                     s.source_url.as_deref().map(str::trim).unwrap_or("").is_empty()
-                        && s.source_group.as_deref() == Some(group_name)
+                        && s.source_group.as_deref().map(str::trim) == Some(group_name)
                 } else if key == "manual" {
                     s.source_url.as_deref().map(str::trim).unwrap_or("").is_empty()
                         && s.source_group
@@ -1349,6 +1355,23 @@ impl AppManager {
                 "Stop the Telegram proxy before restoring Tele2Drive settings"
             }.into()));
         }
+        let domain_rules = domain_rules
+            .map(|mut restored| {
+                restored.retain(|rule| {
+                    rule.source != crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE
+                });
+                for rule in current_state.domain_rules.iter().filter(|rule| {
+                    rule.source == crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE
+                }) {
+                    if !restored.iter().any(|existing| {
+                        existing.domain_suffix == rule.domain_suffix
+                    }) {
+                        restored.push(rule.clone());
+                    }
+                }
+                crate::combined::validate_domain_rules(restored)
+            })
+            .transpose()?;
         if current_state.zapret_active {
             return Err(ZhubError::Busy(if current_state.ui_prefs.language == "ru" {
                 "Сначала остановите Zapret перед восстановлением резервной копии"
@@ -1391,7 +1414,7 @@ impl AppManager {
         let system_theme = theme::detect_system_theme();
         let hostlists_need_sync = custom_domains.is_some() || custom_exclude_domains.is_some();
         let prev_user_excludes = if hostlists_need_sync {
-            game_fixes::read_user_exclude_domains(&self.paths)
+            game_fixes::try_read_user_excludes(&self.paths)?
         } else {
             Vec::new()
         };
@@ -1468,6 +1491,7 @@ impl AppManager {
             }
             if let Some(v) = favorite_strategies {
                 st.favorite_strategies = dedup_strings(v);
+                Self::remap_synced_strategies(st);
             }
             if let Some(v) = favorite_profiles {
                 st.favorite_profiles = dedup_strings(v);
@@ -1482,14 +1506,7 @@ impl AppManager {
                 st.site_fix_decisions = v;
             }
             if let Some(v) = domain_rules {
-                let mut restored = v;
-                restored.retain(|r| r.source != crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE);
-                for rule in st.domain_rules.iter().filter(|r| r.source == crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE) {
-                    if !restored.iter().any(|r| r.domain_suffix == rule.domain_suffix) {
-                        restored.push(rule.clone());
-                    }
-                }
-                st.domain_rules = restored;
+                st.domain_rules = v;
             }
             if let Some(v) = rules {
                 st.rules = v;

@@ -129,16 +129,20 @@
         assert!(cfg_auto["dns"]["servers"][1].get("detour").is_none());
 
         let route_rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(crate::combined::is_protected_process_rule(&route_rules[3]));
+        assert_eq!(route_rules[3]["outbound"], "direct");
+        assert_eq!(route_rules[4]["ip_is_private"], true);
+        assert_eq!(cfg["route"]["find_process"], true);
         #[cfg(target_os = "linux")]
         {
-            assert_eq!(route_rules.len(), 5);
-            assert_eq!(route_rules[4]["process_name"], json!(["discord"]));
+            assert_eq!(route_rules.len(), 6);
+            assert_eq!(route_rules[5]["process_name"], json!(["discord"]));
             assert_eq!(cfg["inbounds"][1]["auto_redirect"], true);
         }
         #[cfg(not(target_os = "linux"))]
         {
-            assert_eq!(route_rules[4]["process_name"], json!(["discord.exe"]));
-            assert_eq!(route_rules[5]["process_path"], json!([r"C:\Games\game.exe"]));
+            assert_eq!(route_rules[5]["process_name"], json!(["discord.exe"]));
+            assert_eq!(route_rules[6]["process_path"], json!([r"C:\Games\game.exe"]));
             assert!(cfg["inbounds"][1].get("auto_redirect").is_none());
         }
 

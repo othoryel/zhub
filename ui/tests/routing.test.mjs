@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { missingSingbox, acceptsCombined, processKey, splitRules, validProcess, acceptState, normalizeDomainRule, validDomain } from '../src/utils/routing.ts';
+import { missingSingbox, acceptsCombined, processKey, splitRules, validProcess, isProtectedProcess, acceptState, normalizeDomainRule, validDomain } from '../src/utils/routing.ts';
 
 test('combined mode requires a built-in sing-box profile', () => {
   for (const kind of ['vless', 'trojan', 'wireguard']) assert.equal(acceptsCombined(kind), true);
@@ -85,5 +85,30 @@ test('domain rules normalize suffixes, punycode and IP literals', () => {
   for (const s of ['https://example.com', 'example.com/path', 'bad_host.example', 'example', '-bad.example', 'exa mple.com']) {
     assert.equal(validDomain(s), false, s);
     assert.equal(normalizeDomainRule(s), null, s);
+  }
+});
+
+test('protected ZHub internal processes are detected across names, extensions and full paths', () => {
+  for (const raw of [
+    'zhub',
+    'zhub.exe',
+    'ZHUB.EXE',
+    'zhub-daemon',
+    'zhub-daemon.exe',
+    'sing-box',
+    'sing-box.exe',
+    'winws',
+    'winws.exe',
+    'winws2.exe',
+    'nfqws',
+    'nfqws2',
+    'C:\\Program Files\\ZHub\\zhub.exe',
+    '/usr/bin/zhub-daemon',
+    '/var/lib/zhub/bin/sing-box',
+  ]) {
+    assert.equal(isProtectedProcess(raw), true, raw);
+  }
+  for (const raw of ['', ' ', 'firefox.exe', 'zhub-helper.exe', '/usr/bin/firefox', 'C:\\Apps\\myzhub.exe']) {
+    assert.equal(isProtectedProcess(raw), false, raw);
   }
 });

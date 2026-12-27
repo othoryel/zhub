@@ -1033,6 +1033,7 @@ fn verify_and_extract_archive(
     fake_dir: &Path,
     lua_dir: Option<&Path>,
     is_v2: bool,
+    changes: &mut crate::platform::FileChanges,
 ) -> ZhubResult<Vec<String>> {
     let (arch_dir, required_files) = target_binary_spec_for_engine(is_v2)?;
     let file = File::open(zip_path)?;
@@ -1223,7 +1224,7 @@ fn verify_and_extract_archive(
     }
 
     for (temp, target) in assets {
-        atomic_write_bytes(&target, &fs::read(temp)?, false)?;
+        changes.write(&target, &fs::read(temp)?)?;
     }
     Ok(extracted_files)
 }
@@ -1236,6 +1237,7 @@ fn extract_zapret_tar_gz(
     fake_dir: &Path,
     lua_dir: Option<&Path>,
     is_v2: bool,
+    changes: &mut crate::platform::FileChanges,
 ) -> ZhubResult<Vec<String>> {
     let (arch_dir, required_files) = target_binary_spec_for_engine(is_v2)?;
     let file = File::open(tar_gz_path)?;
@@ -1436,9 +1438,24 @@ fn extract_zapret_tar_gz(
     }
 
     for (temp, target) in assets {
-        atomic_write_bytes(&target, &fs::read(temp)?, false)?;
+        changes.write(&target, &fs::read(temp)?)?;
     }
     Ok(extracted_files)
+}
+
+#[cfg(test)]
+fn extract_test_tar(
+    archive: &Path,
+    hashes: &HashMap<String, String>,
+    verified: bool,
+    staging: &Path,
+    fake: &Path,
+    lua: Option<&Path>,
+    v2: bool,
+) -> ZhubResult<Vec<String>> {
+    crate::platform::FileChanges::apply(|changes| {
+        extract_zapret_tar_gz(archive, hashes, verified, staging, fake, lua, v2, changes)
+    })
 }
 
 #[cfg(test)]
@@ -1448,7 +1465,9 @@ fn verify_and_extract_zapret_zip(
     staging_dir: &Path,
     fake_dir: &Path,
 ) -> ZhubResult<Vec<String>> {
-    verify_and_extract_archive(zip_path, hashes, false, staging_dir, fake_dir, None, false)
+    crate::platform::FileChanges::apply(|changes| {
+        verify_and_extract_archive(zip_path, hashes, false, staging_dir, fake_dir, None, false, changes)
+    })
 }
 
 #[cfg(test)]
@@ -1459,15 +1478,9 @@ fn verify_and_extract_zapret2_zip(
     lua_dir: &Path,
     fake_dir: &Path,
 ) -> ZhubResult<Vec<String>> {
-    verify_and_extract_archive(
-        zip_path,
-        hashes,
-        false,
-        staging_dir,
-        fake_dir,
-        Some(lua_dir),
-        true,
-    )
+    crate::platform::FileChanges::apply(|changes| {
+        verify_and_extract_archive(zip_path, hashes, false, staging_dir, fake_dir, Some(lua_dir), true, changes)
+    })
 }
 
 pub async fn install_official_zapret<F>(
@@ -1717,68 +1730,73 @@ where
         None
     };
 
-    let extracted_files = if is_tar_gz {
-        extract_zapret_tar_gz(
-            &temp_archive_path,
-            &hashes,
-            true,
-            &staging_dir,
-            &paths.fake_dir,
-            lua_dir,
-            is_v2,
-        )?
-    } else {
-        verify_and_extract_archive(
-            &temp_archive_path,
-            &hashes,
-            true,
-            &staging_dir,
-            &paths.fake_dir,
-            lua_dir,
-            is_v2,
-        )?
-    };
-
-    on_progress(DownloadProgress {
-        stage: "installing".to_string(),
-        downloaded_bytes: downloaded,
-        total_bytes: total_bytes.or(Some(downloaded)),
-        percent: 100.0,
-        message: format!("Installing {display_name} {tag}..."),
-    });
-
-    // The manager has already stopped our process. A locked file must
-    // surface as an install error, never stop another user's WinDivert.
-    for file_name in &extracted_files {
-        let src = staging_dir.join(file_name);
-        let dst = target_dir.join(file_name);
-
-        let bytes = fs::read(&src)?;
-        if file_name == "nfqws" || file_name == "nfqws2" {
-            atomic_write_executable(&dst, &bytes)?;
+    crate::platform::FileChanges::apply(|changes| {
+        let extracted_files = if is_tar_gz {
+            extract_zapret_tar_gz(
+                &temp_archive_path,
+                &hashes,
+                true,
+                &staging_dir,
+                &paths.fake_dir,
+                lua_dir,
+                is_v2,
+                changes,
+            )?
         } else {
-            atomic_write_bytes(&dst, &bytes, false)?;
-        }
-    }
+            verify_and_extract_archive(
+                &temp_archive_path,
+                &hashes,
+                true,
+                &staging_dir,
+                &paths.fake_dir,
+                lua_dir,
+                is_v2,
+                changes,
+            )?
+        };
 
-    if is_v2 {
-        crate::catalog::ensure_zapret2_assets_extracted(
-            &paths.lua_dir,
-            &paths.lists_dir,
-            &paths.fake_dir,
-        )?;
-        atomic_write_bytes(
-            &paths.zapret2_dir.join("zapret2_version.txt"),
-            format!("{tag}\n").as_bytes(),
-            false,
-        )?;
-    } else {
-        atomic_write_bytes(
-            &paths.zapret_dir.join("zapret_version.txt"),
-            format!("{tag}\n").as_bytes(),
-            false,
-        )?;
-    }
+        on_progress(DownloadProgress {
+            stage: "installing".to_string(),
+            downloaded_bytes: downloaded,
+            total_bytes: total_bytes.or(Some(downloaded)),
+            percent: 100.0,
+            message: format!("Installing {display_name} {tag}..."),
+        });
+
+        // The manager has already stopped our process. A locked file must
+        // surface as an install error, never stop another user's WinDivert.
+        for file_name in &extracted_files {
+            let src = staging_dir.join(file_name);
+            let dst = target_dir.join(file_name);
+
+            let bytes = fs::read(&src)?;
+            if file_name == "nfqws" || file_name == "nfqws2" {
+                changes.change(&dst, || atomic_write_executable(&dst, &bytes))?;
+            } else {
+                changes.write(&dst, &bytes)?;
+            }
+        }
+
+        if is_v2 {
+            crate::catalog::install_zapret2_assets(
+                &paths.lua_dir,
+                &paths.lists_dir,
+                &paths.fake_dir,
+                changes,
+            )?;
+            changes.write(
+                &paths.zapret2_dir.join("zapret2_version.txt"),
+                format!("{tag}\n").as_bytes(),
+            )?;
+        } else {
+            changes.write(
+                &paths.zapret_dir.join("zapret_version.txt"),
+                format!("{tag}\n").as_bytes(),
+            )?;
+        }
+
+        Ok(())
+    })?;
 
     // Explicitly drop guards so temp files are cleaned before final status
     drop(_staging_guard);
@@ -2419,6 +2437,13 @@ fn flowseal_preset_stem(filename: &str) -> &str {
     filename.strip_suffix(".bat").unwrap_or(filename)
 }
 
+fn flowseal_target(dir: &std::path::Path, slug: &str) -> std::io::Result<Option<std::path::PathBuf>> {
+    if dir.join(format!("{slug}.config")).try_exists()? {
+        return Ok(None);
+    }
+    Ok(Some(dir.join(format!("{slug}.z2"))))
+}
+
 fn flowseal_preset_slug(stem: &str) -> String {
     let base = crate::zapret_config::slugify_strategy_name(stem).unwrap_or_else(|_| {
         stem.chars()
@@ -2680,7 +2705,10 @@ pub async fn sync_upstream_strategies(
         }
         let stem = flowseal_preset_stem(&filename);
         let slug = flowseal_preset_slug(stem);
-        let target = paths.custom_strategies_dir.join(format!("{slug}.z2"));
+        let Some(target) = flowseal_target(&paths.custom_strategies_dir, &slug)? else {
+            skipped += 1;
+            continue;
+        };
         let existed = target.is_file() || local_map.contains_key(&slug);
         atomic_write_bytes(&target, sanitized.as_bytes(), false)?;
         if existed {
@@ -2698,6 +2726,15 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn flowseal_skips_classic_strategy_names() {
+        let dir = TempDir::new().unwrap();
+        let slug = flowseal_preset_slug(flowseal_preset_stem("general (ALT10).bat"));
+        let target = flowseal_target(dir.path(), &slug).unwrap().unwrap();
+        std::fs::write(target.with_extension("config"), "classic").unwrap();
+        assert!(flowseal_target(dir.path(), &slug).unwrap().is_none());
+    }
 
     #[test]
     fn flowseal_compare_ignores_zhub_discord_overlay_and_detects_real_changes() {
@@ -2916,7 +2953,7 @@ start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterT
         let temp = tempfile::tempdir().unwrap();
         let stage = temp.path().join("stage");
         let lua = temp.path().join("lua");
-        let files = extract_zapret_tar_gz(&archive, &hashes, true, &stage,
+        let files = extract_test_tar(&archive, &hashes, true, &stage,
             &temp.path().join("fake"), Some(&lua), true).unwrap();
         assert!(!files.is_empty());
         assert!(fs::read_dir(lua).unwrap().next().is_some());
@@ -3123,6 +3160,20 @@ start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterT
         let lua_dir = dir.path().join("lua-z2");
         let fake_dir = dir.path().join("fake-z2");
 
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::create_dir_all(&lua_dir).unwrap();
+            let first = lua_dir.join("zapret-lib.lua");
+            let second = lua_dir.join("zapret-antidpi.lua");
+            fs::write(&first, b"old").unwrap();
+            fs::write(&second, b"old").unwrap();
+            let _lock = fs::OpenOptions::new().read(true).share_mode(1).open(&second).unwrap();
+            verify_and_extract_zapret2_zip(&good_zip, &good_hashes, &staging, &lua_dir, &fake_dir)
+                .unwrap_err();
+            assert_eq!(fs::read(&first).unwrap(), b"old");
+            assert_eq!(fs::read(&second).unwrap(), b"old");
+        }
         let extracted = verify_and_extract_zapret2_zip(
             &good_zip,
             &good_hashes,
@@ -3219,7 +3270,7 @@ start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterT
         let staging = dir.path().join("staging-tar-ok");
         let lua_dir = dir.path().join("lua-tar-ok");
         let fake_dir = dir.path().join("fake-tar-ok");
-        let extracted = extract_zapret_tar_gz(
+        let extracted = extract_test_tar(
             &tar_gz_path,
             &archive_hashes,
             true,
@@ -3262,7 +3313,7 @@ start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterT
         }
 
         let hashes = HashMap::new();
-        let res = extract_zapret_tar_gz(
+        let res = extract_test_tar(
             &tar_gz_path,
             &hashes,
             true,
@@ -3301,7 +3352,7 @@ start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterT
         }
 
         let hashes = HashMap::new();
-        let res = extract_zapret_tar_gz(
+        let res = extract_test_tar(
             &tar_gz_path,
             &hashes,
             true,
@@ -3343,7 +3394,7 @@ start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterT
         }
 
         let hashes = HashMap::new();
-        let res = extract_zapret_tar_gz(
+        let res = extract_test_tar(
             &tar_gz_path,
             &hashes,
             true,

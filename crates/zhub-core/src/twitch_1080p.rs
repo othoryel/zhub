@@ -427,12 +427,11 @@ fn map_hosts_io_err(path: &std::path::Path, err: std::io::Error) -> ZhubError {
     }
 }
 
-fn write_hosts_bytes_checked(next: &[u8], current: &[u8]) -> ZhubResult<bool> {
+fn write_hosts_bytes_checked(path: &std::path::Path, next: &[u8], current: &[u8]) -> ZhubResult<bool> {
     if next == current {
         return Ok(false);
     }
-    let path = system_hosts_path();
-    if let Ok(meta) = fs::symlink_metadata(&path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(ZhubError::Security(format!(
                 "Refusing to overwrite symlinked hosts file: {}",
@@ -446,7 +445,7 @@ fn write_hosts_bytes_checked(next: &[u8], current: &[u8]) -> ZhubResult<bool> {
             "hosts path has no parent directory",
         ))
     })?;
-    let orig_perms = fs::metadata(&path).ok().map(|m| m.permissions());
+    let orig_perms = fs::metadata(path).ok().map(|m| m.permissions());
     let mut nonce = [0u8; 8];
     use rand::RngCore;
     rand::thread_rng().fill_bytes(&mut nonce);
@@ -464,9 +463,9 @@ fn write_hosts_bytes_checked(next: &[u8], current: &[u8]) -> ZhubResult<bool> {
         }
         let mut file = opts
             .open(&tmp_path)
-            .map_err(|err| map_hosts_io_err(&path, err))?;
-        file.write_all(next).map_err(|err| map_hosts_io_err(&path, err))?;
-        file.sync_all().map_err(|err| map_hosts_io_err(&path, err))?;
+            .map_err(|err| map_hosts_io_err(path, err))?;
+        file.write_all(next).map_err(|err| map_hosts_io_err(path, err))?;
+        file.sync_all().map_err(|err| map_hosts_io_err(path, err))?;
         drop(file);
         #[cfg(unix)]
         {
@@ -480,7 +479,7 @@ fn write_hosts_bytes_checked(next: &[u8], current: &[u8]) -> ZhubResult<bool> {
         }
         let mut last_err = None;
         for attempt in 0..5 {
-            match fs::rename(&tmp_path, &path) {
+            match fs::rename(&tmp_path, path) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
                     last_err = Some(err);
@@ -498,7 +497,7 @@ fn write_hosts_bytes_checked(next: &[u8], current: &[u8]) -> ZhubResult<bool> {
         if rename_err.kind() == std::io::ErrorKind::PermissionDenied
             || matches!(rename_err.raw_os_error(), Some(5 | 32))
         {
-            if let Ok(meta) = fs::symlink_metadata(&path) {
+            if let Ok(meta) = fs::symlink_metadata(path) {
                 use std::os::windows::fs::MetadataExt;
                 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
                 if meta.file_type().is_symlink()
@@ -513,14 +512,14 @@ fn write_hosts_bytes_checked(next: &[u8], current: &[u8]) -> ZhubResult<bool> {
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .truncate(true)
-                .open(&path)
-                .map_err(|err| map_hosts_io_err(&path, err))?;
-            file.write_all(next).map_err(|err| map_hosts_io_err(&path, err))?;
-            file.sync_all().map_err(|err| map_hosts_io_err(&path, err))?;
+                .open(path)
+                .map_err(|err| map_hosts_io_err(path, err))?;
+            file.write_all(next).map_err(|err| map_hosts_io_err(path, err))?;
+            file.sync_all().map_err(|err| map_hosts_io_err(path, err))?;
             let _ = fs::remove_file(&tmp_path);
             return Ok(());
         }
-        Err(map_hosts_io_err(&path, rename_err))
+        Err(map_hosts_io_err(path, rename_err))
     })();
 
     if write_res.is_err() {
@@ -545,22 +544,29 @@ fn check_hosts_markers(bytes: &[u8]) -> ZhubResult<()> {
 }
 
 pub fn write_hosts_for_domains(ip: IpAddr, domains: &[&str]) -> ZhubResult<()> {
+    with_hosts_entry(&system_hosts_path(), ip, domains, || Ok(()))
+}
+
+pub(crate) fn with_hosts_entry<T>(
+    path: &std::path::Path,
+    ip: IpAddr,
+    domains: &[&str],
+    commit: impl FnOnce() -> ZhubResult<T>,
+) -> ZhubResult<T> {
     if !is_routable_public_ip(ip) {
         return Err(ZhubError::validation(
             "twitch_sni_ip",
             format!("Refusing non-public IP address for hosts override: {ip}"),
         ));
     }
-    let path = system_hosts_path();
-    let current = match fs::read(&path) {
+    let current = match fs::read(path) {
         Ok(b) => b,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(err) => return Err(ZhubError::Io(err)),
     };
     check_hosts_markers(&current)?;
     let next = apply_managed_hosts_bytes(&current, ip, domains);
-    let _ = write_hosts_bytes_checked(&next, &current)?;
-    Ok(())
+    commit_hosts_change(path, current, next, commit)
 }
 
 pub fn write_hosts_for_ip(ip: IpAddr) -> ZhubResult<()> {
@@ -568,23 +574,48 @@ pub fn write_hosts_for_ip(ip: IpAddr) -> ZhubResult<()> {
 }
 
 pub fn remove_hosts_entry() -> ZhubResult<()> {
-    let path = system_hosts_path();
-    let current = match fs::read(&path) {
+    without_hosts_entry(&system_hosts_path(), || Ok(()))
+}
+
+/// Restore the original bytes if the associated settings cannot be saved.
+/// Never replace edits another program made after the block was removed.
+pub(crate) fn without_hosts_entry<T>(
+    path: &std::path::Path,
+    commit: impl FnOnce() -> ZhubResult<T>,
+) -> ZhubResult<T> {
+    let current = match fs::read(path) {
         Ok(b) => b,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return commit(),
         Err(err) => return Err(ZhubError::Io(err)),
     };
     let begin = HOSTS_BEGIN.as_bytes();
     if !current.windows(begin.len()).any(|w| w == begin) {
-        return Ok(());
+        return commit();
     }
     check_hosts_markers(&current)?;
     let next = strip_managed_hosts_bytes(&current);
-    if next == current {
-        return Ok(());
+    commit_hosts_change(path, current, next, commit)
+}
+
+fn commit_hosts_change<T>(
+    path: &std::path::Path,
+    current: Vec<u8>,
+    next: Vec<u8>,
+    commit: impl FnOnce() -> ZhubResult<T>,
+) -> ZhubResult<T> {
+    if !write_hosts_bytes_checked(path, &next, &current)? {
+        return commit();
     }
-    let _ = write_hosts_bytes_checked(&next, &current)?;
-    Ok(())
+    match commit() {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            if fs::read(path)? != next {
+                return Err(ZhubError::Platform(format!("{error}; hosts changed during rollback")));
+            }
+            write_hosts_bytes_checked(path, &current, &next)?;
+            Err(error)
+        }
+    }
 }
 
 pub async fn flush_dns_cache_async() {
@@ -884,6 +915,25 @@ pub async fn find_best_sni_proxy(custom_ip: Option<&str>) -> ZhubResult<TwitchSn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_game_reset_restores_hosts_unless_edited() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("hosts");
+        let body = format!("127.0.0.1 localhost\n{HOSTS_BEGIN}\n192.0.2.1 example.org\n{HOSTS_END}\n");
+        fs::write(&path, &body).unwrap();
+        for edit in [false, true] {
+            let result: ZhubResult<()> = without_hosts_entry(&path, || {
+                assert!(!fs::read_to_string(&path).unwrap().contains(HOSTS_BEGIN));
+                if edit {
+                    fs::write(&path, "other edit")?;
+                }
+                Err(ZhubError::Config("settings locked".into()))
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), if edit { "other edit" } else { &body });
+        }
+    }
 
     #[test]
     fn hosts_byte_patching_preserves_non_utf8_cp1251_lines() {

@@ -531,7 +531,7 @@ pub(crate) async fn save_custom_strategy(
         .await;
     }
     let mut st = mgr
-        .save_custom_strategy(name, config)
+        .create_custom_strategy(name, config)
         .map_err(|e| e.to_string())?;
     st.capabilities.daemon_connected = false;
     Ok(st)

@@ -894,3 +894,66 @@ nameserver invalid-ip
         assert!(!args_use_tcp_timestamps(&[s("--dpi-desync-fooling=badseq")]));
         assert!(!args_use_tcp_timestamps(&[s("--lua-desync=multisplit:pos=1")]));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn sway_xdg_failure_leaves_session_intact() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let mut env = autostart_test_env(dir.path(), "sway");
+        env.sway = true;
+        let path = env.config_home.join("sway/config");
+        write_autostart_fixture(&path, "exec waybar\n");
+        let xdg = env.config_home.join("autostart");
+        fs::create_dir_all(&xdg).unwrap();
+        fs::set_permissions(&xdg, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = reconcile_autostart_with_env(true, true, &env);
+        fs::set_permissions(&xdg, fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("result={result:?}");
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "exec waybar\n");
+
+        reconcile_autostart_with_env(true, true, &env).unwrap();
+        let before = fs::read(&path).unwrap();
+        fs::set_permissions(&xdg, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = reconcile_autostart_with_env(false, true, &env);
+        fs::set_permissions(&xdg, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert!(autostart_xdg_path(&env).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_session_transition_restores_target_and_xdg() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let mut env = autostart_test_env(dir.path(), "Hyprland");
+        env.hyprland = true;
+        let old = env.config_home.join("hypr/hyprland.conf");
+        let target = env.config_home.join("sway/config");
+        write_autostart_fixture(&old, "exec-once = waybar\n");
+        let actual = dir.path().join("swayrc");
+        write_autostart_fixture(&actual, "exec waybar\n");
+        fs::set_permissions(&actual, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&actual, &target).unwrap();
+        reconcile_autostart_with_env(true, true, &env).unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o400)).unwrap();
+        env.hyprland = false;
+        env.current_desktop = "sway".into();
+        env.sway = true;
+        let xdg = fs::read(autostart_xdg_path(&env)).unwrap();
+        let r = reconcile_autostart_with_env(true, false, &env);
+        assert_eq!(fs::read(autostart_xdg_path(&env)).unwrap(), xdg);
+        assert!(r.is_err());
+        assert!(target.is_symlink());
+        assert_eq!(
+            fs::metadata(actual).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(target).unwrap(), "exec waybar\n");
+    }

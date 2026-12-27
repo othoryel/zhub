@@ -153,6 +153,12 @@ export function ZapretConfigPage({
   const [savingStrategy, setSavingStrategy] = useState(false);
 
   const loadSeqRef = useRef(0);
+  const requestedPreset = useRef<string | null>(null);
+  const editSeqRef = useRef(0);
+  const markEdited = () => {
+    editSeqRef.current++;
+    setDirty(true);
+  };
   const initialHandledRef = useRef(false);
   const langRef = useRef(lang);
   langRef.current = lang;
@@ -161,10 +167,12 @@ export function ZapretConfigPage({
 
   const loadConfig = useCallback(async (strategyId: string | null) => {
     const seq = ++loadSeqRef.current;
+    requestedPreset.current = strategyId;
     setLoading(true);
     try {
       const res = await api.getZapretConfig(strategyId);
       if (seq !== loadSeqRef.current) return;
+      setSelectedPreset(strategyId ?? '__active__');
       setConfig(res.config);
       setCustomDomainsText(res.custom_domains.join('\n'));
       setExcludeDomainsText(res.exclude_domains.join('\n'));
@@ -207,7 +215,6 @@ export function ZapretConfigPage({
     }
     if (targetId) {
       initialHandledRef.current = true;
-      setSelectedPreset(targetId);
       void loadConfig(targetId);
       if (initialStrategyId) onConsumedInitialStrategy?.();
     } else if (!initialHandledRef.current) {
@@ -397,6 +404,8 @@ export function ZapretConfigPage({
     if (!builderHasAnyTarget) return;
     const rawName = builder.name.trim() || ui.namePlaceholder;
     const slug = transliterateToSlug(rawName);
+    if (state?.strategies.some(s => s.id === `custom-${slug}`) &&
+        !window.confirm(lang === 'ru' ? `Заменить ${slug}?` : `Overwrite strategy "${slug}"?`)) return;
     setBuilderSubmitting(applyNow ? 'apply' : 'save');
 
     try {
@@ -432,7 +441,7 @@ export function ZapretConfigPage({
   // --- Detailed Rules Mutations ---
   const updateField = <K extends keyof ZapretConfig>(key: K, value: ZapretConfig[K]) => {
     setConfig((prev) => (prev ? { ...prev, [key]: value } : prev));
-    setDirty(true);
+    markEdited();
   };
 
   const updateRule = <K extends keyof ZapretRule>(
@@ -445,7 +454,7 @@ export function ZapretConfigPage({
       const rules = prev.rules.map((r, i) => (i === idx ? { ...r, [key]: value } : r));
       return { ...prev, rules };
     });
-    setDirty(true);
+    markEdited();
   };
 
   const toggleFoolingChip = (idx: number, currentVal: string, chip: string) => {
@@ -465,7 +474,7 @@ export function ZapretConfigPage({
       setExpandedRules((e) => ({ ...e, [nextIdx]: true }));
       return { ...prev, rules: [...prev.rules, createBlankRule()] };
     });
-    setDirty(true);
+    markEdited();
   };
 
   const duplicateRule = (idx: number) => {
@@ -489,7 +498,7 @@ export function ZapretConfigPage({
       });
       return { ...prev, rules: nextRules };
     });
-    setDirty(true);
+    markEdited();
   };
 
   const moveRule = (idx: number, delta: -1 | 1) => {
@@ -507,7 +516,7 @@ export function ZapretConfigPage({
       });
       return { ...prev, rules: nextRules };
     });
-    setDirty(true);
+    markEdited();
   };
 
   const removeRule = (idx: number) => {
@@ -524,11 +533,14 @@ export function ZapretConfigPage({
       });
       return { ...prev, rules: prev.rules.filter((_, i) => i !== idx) };
     });
-    setDirty(true);
+    markEdited();
   };
 
   const handleSave = async (applyNow: boolean) => {
-    if (!config) return;
+    if (!config || saving || loading) return;
+    const loadSeq = loadSeqRef.current;
+    const editSeq = editSeqRef.current;
+    const stillCurrent = () => loadSeq === loadSeqRef.current && editSeq === editSeqRef.current;
     setSaving(true);
     try {
       const nextState = await api.saveZapretConfig({
@@ -538,7 +550,10 @@ export function ZapretConfigPage({
         apply_now: applyNow,
       });
       useZhubStore.getState().applyState(nextState);
-      const fresh = await api.getZapretConfig(initialStrategyId || null);
+      // A save updates the live config. A later selection or edit owns the editor.
+      if (!stillCurrent()) return;
+      const fresh = await api.getZapretConfig(null);
+      if (!stillCurrent()) return;
       setConfig(fresh.config);
       setServerLinuxPreview(fresh.linux_preview);
       setServerWinwsPreview(fresh.winws_preview);
@@ -679,7 +694,6 @@ export function ZapretConfigPage({
               <Select
                 value={selectedPreset}
                 onChange={(val) => {
-                  setSelectedPreset(val);
                   void loadConfig(val === '__active__' ? null : val);
                 }}
                 options={presetOptions}
@@ -852,7 +866,7 @@ export function ZapretConfigPage({
             )
           )}
 
-          {loading || !config ? (
+          {loading ? (
             <div className="surface-card p-10 flex items-center justify-center gap-2.5 text-[13px] text-[var(--text-secondary)]">
               <Loader2
                 className="w-4 h-4 animate-spin text-[var(--text-secondary)]"
@@ -860,6 +874,10 @@ export function ZapretConfigPage({
               />
               <span>{t(lang, 'common.loading')}</span>
             </div>
+          ) : !config ? (
+            <button type="button" className="btn-ghost" onClick={() => void loadConfig(requestedPreset.current)}>
+              {lang === 'ru' ? 'Повторить загрузку' : 'Retry loading'}
+            </button>
           ) : (
             <>
               {/* Global Parameters Section */}
@@ -1726,7 +1744,7 @@ export function ZapretConfigPage({
                     value={customDomainsText}
                     onChange={(e) => {
                       setCustomDomainsText(e.target.value);
-                      setDirty(true);
+                      markEdited();
                     }}
                     placeholder="example.com"
                     spellCheck={false}
@@ -1752,7 +1770,7 @@ export function ZapretConfigPage({
                     value={excludeDomainsText}
                     onChange={(e) => {
                       setExcludeDomainsText(e.target.value);
-                      setDirty(true);
+                      markEdited();
                     }}
                     placeholder="localhost"
                     spellCheck={false}

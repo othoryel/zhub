@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 #[cfg(not(windows))]
 use std::path::PathBuf;
-#[cfg(not(any(windows, test)))]
+#[cfg(not(windows))]
 use std::io::Write as _;
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
@@ -850,7 +850,7 @@ pub fn cleanup_stale_firewall() {
     }
 }
 
-#[cfg(not(any(windows, test)))]
+#[cfg(not(windows))]
 fn apply_nftables_script(nft_bin: &std::path::Path, script: &str) -> ZhubResult<()> {
     let mut child = Command::new(nft_bin)
         .args(["-f", "-"])
@@ -860,15 +860,15 @@ fn apply_nftables_script(nft_bin: &std::path::Path, script: &str) -> ZhubResult<
         .spawn()
         .map_err(|e| ZhubError::Platform(format!("failed to spawn nft: {e}")))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(script.as_bytes())
-            .map_err(|e| ZhubError::Platform(format!("failed to write nftables script: {e}")))?;
-    }
-
+    // Close stdin before waiting. Even an early exit (EPIPE) needs a wait
+    // so the daemon does not accumulate unreaped children.
+    let written = child.stdin.take().map(|mut stdin| stdin.write_all(script.as_bytes()));
     let output = child
         .wait_with_output()
         .map_err(|e| ZhubError::Platform(format!("failed waiting for nft: {e}")))?;
+    if let Some(Err(e)) = written {
+        return Err(ZhubError::Platform(format!("failed to write nftables script: {e}")));
+    }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(ZhubError::Platform(format!(
@@ -1339,4 +1339,19 @@ mod tests {
             Some("nftables") | Some("iptables") | None
         ));
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn nft_early_exit_is_reaped() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("exit-early");
+    let pid_path = dir.path().join("pid");
+    std::fs::write(&script, format!("#!/bin/sh\necho $$ > '{}'\nexit 1\n", pid_path.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let error = apply_nftables_script(&script, &"x".repeat(1024 * 1024)).unwrap_err();
+    assert!(error.to_string().contains("failed to write"), "{error}");
+    let pid = std::fs::read_to_string(pid_path).unwrap();
+    assert!(!std::path::Path::new(&format!("/proc/{}", pid.trim())).exists());
 }

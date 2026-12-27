@@ -3,6 +3,62 @@ use crate::{catalog, vpn, AppRouteRule, DomainRouteRule, ZhubError, ZhubResult};
 use std::collections::HashSet;
 use std::net::IpAddr;
 
+pub(crate) const PROTECTED_PROCESSES: &[&str] = &[
+    "zhub",
+    "zhub-daemon",
+    "sing-box",
+    "winws",
+    "winws2",
+    "nfqws",
+    "nfqws2",
+];
+
+pub(crate) const PROTECTED_PROCESS_ERROR: &str =
+    "ZHub internal processes (zhub, zhub-daemon, sing-box, winws, nfqws) are always routed directly and cannot be modified";
+
+const PROTECTED_PROCESS_REGEX: &str =
+    r"(?i)(^|[\\/])(zhub|zhub-daemon|sing-box|winws|winws2|nfqws|nfqws2)(\.exe)?$";
+
+pub(crate) fn is_protected_process(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let stem = if base.len() > 4
+        && base.as_bytes()[base.len() - 4..].eq_ignore_ascii_case(b".exe")
+    {
+        &base[..base.len() - 4]
+    } else {
+        base
+    };
+    PROTECTED_PROCESSES
+        .iter()
+        .any(|protected| stem.eq_ignore_ascii_case(protected))
+}
+
+pub(crate) fn protected_process_route_rule(outbound: &str) -> Value {
+    json!({
+        "inbound": ["tun"],
+        "process_path_regex": [PROTECTED_PROCESS_REGEX],
+        "action": "route",
+        "outbound": outbound
+    })
+}
+
+pub(crate) fn protected_process_dns_rule() -> Value {
+    json!({
+        "inbound": ["tun"],
+        "process_path_regex": [PROTECTED_PROCESS_REGEX],
+        "server": "bootstrap"
+    })
+}
+
+pub(crate) fn is_protected_process_rule(rule: &Value) -> bool {
+    rule["inbound"].as_array().is_some_and(|ib| ib.len() == 1 && ib[0] == "tun")
+        && rule["process_path_regex"][0].as_str() == Some(PROTECTED_PROCESS_REGEX)
+}
+
 pub(crate) fn validate(
     rules: Vec<AppRouteRule>,
     default_route: &str,
@@ -41,6 +97,12 @@ pub(crate) fn validate(
             return Err(ZhubError::validation(
                 "combined_rules",
                 "Relative paths are not supported",
+            ));
+        }
+        if is_protected_process(process) || is_protected_process(&normalized) {
+            return Err(ZhubError::validation(
+                "combined_rules",
+                PROTECTED_PROCESS_ERROR,
             ));
         }
         let key = if cfg!(windows) {
@@ -167,6 +229,9 @@ pub(crate) fn restore_rules(
     }
     rules.retain(|rule| {
         let path = rule.process.trim();
+        if is_protected_process(path) {
+            return false;
+        }
         if cfg!(target_os = "linux") {
             !vpn::is_windows_abs_path(path)
         } else {
@@ -487,38 +552,13 @@ pub(crate) async fn resolve_host_direct_udp(host: &str) -> Vec<std::net::IpAddr>
     Vec::new()
 }
 
-/// Applies pre-resolved VPN peer IPs to a sing-box config:
-/// 1) excludes them from TUN `route_exclude_address` so `strict_route` never traps
-///    UDP/QUIC (Hysteria2/TUIC/WireGuard) packets back into `zh-tun`, and
-/// 2) pins domain names in a `"vpn-peers"` hosts resolver when no `domain_resolver`
-///    is already set, preventing Linux `systemd-resolved` DNS loops at tunnel startup.
-pub(crate) fn apply_pinned_vpn_peers(
+/// Pin the VPN dialer's DNS only. The physical interface is selected by
+/// auto_detect_interface/default_interface. A TUN exclusion would also bypass
+/// routing for unrelated applications using the same CDN address.
+fn apply_pinned_vpn_peers(
     cfg: &mut Value,
-    peer_ips: &[std::net::IpAddr],
     predefined: &serde_json::Map<String, Value>,
 ) {
-    if !peer_ips.is_empty() {
-        if let Some(inbounds) = cfg.get_mut("inbounds").and_then(Value::as_array_mut) {
-            if let Some(tun) = inbounds
-                .iter_mut()
-                .find(|ib| ib.get("type").and_then(Value::as_str) == Some("tun"))
-                .and_then(Value::as_object_mut)
-            {
-                let arr = tun
-                    .entry("route_exclude_address".to_string())
-                    .or_insert_with(|| json!([]));
-                if let Some(list) = arr.as_array_mut() {
-                    for ip in peer_ips {
-                        let cidr = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
-                        if !list.iter().any(|v| v.as_str() == Some(cidr.as_str())) {
-                            list.push(json!(cidr));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     if !predefined.is_empty() {
         let is_endpoint = cfg.pointer("/endpoints/0/peers").is_some();
         let has_resolver = if is_endpoint {
@@ -586,9 +626,9 @@ fn existing_combined_peer_ips(cfg: &Value, host: &str) -> Option<Vec<std::net::I
     (!ips.is_empty()).then_some(ips)
 }
 
-/// Best-effort pre-resolution and TUN exclusion of the VPN server peer(s)
+/// Best-effort pre-resolution of the VPN server peer(s)
 /// before `sing-box` starts its TUN interface.
-pub(crate) async fn pin_and_exclude_vpn_peers(cfg: &mut Value) -> Vec<std::net::IpAddr> {
+pub(crate) async fn pin_vpn_peers(cfg: &mut Value) -> Vec<std::net::IpAddr> {
     use std::{collections::BTreeSet, net::IpAddr, time::Duration};
     let hosts: Vec<String> =
         if let Some(peers) = cfg.pointer("/endpoints/0/peers").and_then(Value::as_array) {
@@ -661,7 +701,7 @@ pub(crate) async fn pin_and_exclude_vpn_peers(cfg: &mut Value) -> Vec<std::net::
     }
 
     let peer_ips: Vec<IpAddr> = all_ips.into_iter().collect();
-    apply_pinned_vpn_peers(cfg, &peer_ips, &predefined);
+    apply_pinned_vpn_peers(cfg, &predefined);
     peer_ips
 }
 
@@ -916,6 +956,13 @@ pub(crate) async fn prepare(
         .as_array_mut()
         .ok_or_else(|| ZhubError::Config("sing-box outbounds missing".into()))?
         .push(json!({"type":"direct", "tag":"bypass"}));
+    if let Some(rules_arr) = cfg["route"]["rules"].as_array_mut() {
+        for r in rules_arr {
+            if is_protected_process_rule(r) {
+                r["outbound"] = json!("bypass");
+            }
+        }
+    }
     add_process_rules(&mut cfg, routes, output);
 
     #[cfg(windows)]
@@ -1029,6 +1076,27 @@ pub(crate) fn add_scan_listener(cfg: &mut Value) -> ZhubResult<String> {
         );
     }
     Ok(format!("http://scan:{password}@127.0.0.1:{port}"))
+}
+
+/// Session-specific authenticated proxy inbound for `run_check` / auto-fix probes.
+/// Unlike `tun`, traffic entering `route-check` skips the `tun`-scoped ZHub self-bypass
+/// rule so service health checks still observe active domain rules and the default route.
+pub(crate) fn add_route_check_listener(cfg: &mut Value) -> ZhubResult<String> {
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
+        .local_addr()?
+        .port();
+    let password = uuid::Uuid::new_v4().simple().to_string();
+    cfg["inbounds"]
+        .as_array_mut()
+        .ok_or_else(|| ZhubError::Config("sing-box inbounds missing".into()))?
+        .push(json!({
+            "type": "mixed",
+            "tag": "route-check",
+            "listen": "127.0.0.1",
+            "listen_port": port,
+            "users": [{"username": "route", "password": password}]
+        }));
+    Ok(format!("http://route:{password}@127.0.0.1:{port}"))
 }
 
 #[cfg(test)]
@@ -1300,6 +1368,7 @@ mod tests {
             let indices = routes
                 .iter()
                 .enumerate()
+                .filter(|(_, r)| !is_protected_process_rule(r))
                 .filter_map(|(i, r)| r["process_path_regex"][0].as_str().map(|p| (i, p)))
                 .collect::<Vec<_>>();
             assert_eq!(indices.len(), 2);
@@ -1323,7 +1392,7 @@ mod tests {
         #[cfg(not(windows))]
         let name_idx = routes
             .iter()
-            .position(|v| v["process_name"].is_array())
+            .position(|v| !is_protected_process_rule(v) && v["process_name"].is_array())
             .unwrap();
         assert!(path_idx < name_idx);
         assert_eq!(routes[path_idx]["outbound"], "direct");
@@ -1484,13 +1553,17 @@ mod tests {
             cfg["inbounds"] = json!([{"type":"mixed","tag":"app-test","listen":"127.0.0.1","listen_port":local.port()}]);
             cfg["outbounds"] = json!([
                 {"type":"socks","tag":"direct","server":"127.0.0.1","server_port":port(&direct)},
-                {"type":"socks","tag":"vpn","server":"127.0.0.1","server_port":port(&vpn)}
+                {"type":"socks","tag":"vpn","server":"127.0.0.1","server_port":port(&vpn)},
+                {"type":"direct","tag":"bypass"}
             ]);
             cfg["route"]
                 .as_object_mut()
                 .unwrap()
                 .remove("auto_detect_interface");
-            cfg["route"]["rules"].as_array_mut().unwrap().remove(0); // no hub-check inbound
+            cfg["route"]["rules"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|r| r.get("inbound").is_none()); // no hub-check / tun inbounds in loopback test
             cfg["log"]["level"] = json!("fatal"); // local recorders intentionally close after accept
             cfg["dns"] = json!({"servers":[{"type":"hosts","tag":"bootstrap","path":[]}]});
             let mut child = Guard(
@@ -1603,7 +1676,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_pinned_vpn_peers_excludes_tun_and_pins_hosts_resolver_for_hysteria2() {
+    fn hysteria2_pins_dns_without_bypassing_other_apps_on_shared_ips() {
         let profile = VpnProfileSecret {
             id: "hy2-pl".to_string(),
             name: "Poland Hy2".to_string(),
@@ -1624,20 +1697,12 @@ mod tests {
             warp_routing: None,
         };
         let mut cfg = vpn_only(&profile, vec![], vec![], "vpn").unwrap();
-        let ip: std::net::IpAddr = "198.51.100.42".parse().unwrap();
         let mut predefined = serde_json::Map::new();
         predefined.insert("pl.hy2.example.com".to_string(), json!(["198.51.100.42"]));
-        apply_pinned_vpn_peers(&mut cfg, &[ip], &predefined);
+        apply_pinned_vpn_peers(&mut cfg, &predefined);
 
-        let excluded = cfg["inbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|ib| ib["type"] == "tun")
-            .unwrap()["route_exclude_address"]
-            .as_array()
-            .unwrap();
-        assert!(excluded.iter().any(|v| v.as_str() == Some("198.51.100.42/32")));
+        assert!(cfg.pointer("/inbounds/1/route_exclude_address").is_none());
+        assert_eq!(cfg["route"]["auto_detect_interface"], true);
         assert_eq!(cfg["outbounds"][1]["domain_resolver"], "vpn-peers");
         let hosts_srv = cfg["dns"]["servers"]
             .as_array()
@@ -1664,7 +1729,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pin_and_exclude_vpn_peers_reuses_combined_peers_without_reresolving() {
+    async fn pin_vpn_peers_reuses_combined_peers_without_reresolving() {
         let profile = VpnProfileSecret {
             id: "hy2-comb".to_string(),
             name: "Combined Hy2".to_string(),
@@ -1697,20 +1762,13 @@ mod tests {
                 }
             }));
 
-        let excluded_ips = pin_and_exclude_vpn_peers(&mut cfg).await;
+        let pinned_ips = pin_vpn_peers(&mut cfg).await;
         assert_eq!(
-            excluded_ips,
+            pinned_ips,
             vec!["203.0.113.77".parse::<std::net::IpAddr>().unwrap()]
         );
-        let excluded = cfg["inbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|ib| ib["type"] == "tun")
-            .unwrap()["route_exclude_address"]
-            .as_array()
-            .unwrap();
-        assert!(excluded.iter().any(|v| v.as_str() == Some("203.0.113.77/32")));
+        assert!(cfg.pointer("/inbounds/1/route_exclude_address").is_none());
+        assert_eq!(cfg["route"]["auto_detect_interface"], true);
         assert_eq!(cfg["outbounds"][1]["domain_resolver"], "combined-peers");
     }
 
@@ -1728,5 +1786,134 @@ mod tests {
         assert_eq!(validated[0].domain_suffix, "198.51.100.1");
         assert_eq!(validated[1].domain_suffix, "sub.example.org");
         assert_eq!(validated[2].domain_suffix, "example.org");
+    }
+
+    #[test]
+    fn validate_rejects_protected_zhub_processes_and_paths() {
+        let forbidden = [
+            "zhub",
+            "zhub.exe",
+            "ZHUB.EXE",
+            "zhub-daemon",
+            "zhub-daemon.exe",
+            "sing-box",
+            "sing-box.exe",
+            "winws",
+            "winws.exe",
+            "winws2",
+            "winws2.exe",
+            "nfqws",
+            "nfqws2",
+        ];
+        for proc_name in forbidden {
+            for route in ["vpn", "zapret", "direct"] {
+                let err = validate(vec![rule(proc_name, route)], "zapret").unwrap_err();
+                assert!(
+                    err.to_string().contains("ZHub internal processes"),
+                    "expected protected process error for {proc_name} ({route}), got: {err}"
+                );
+            }
+        }
+        let abs_forbidden = if cfg!(windows) {
+            vec![
+                r"C:\Program Files\ZHub\zhub.exe",
+                r"C:\Users\Admin\AppData\Local\zhub\bin\sing-box.exe",
+                r"C:\ProgramData\zhub\winws2.exe",
+            ]
+        } else {
+            vec![
+                "/usr/bin/zhub",
+                "/usr/local/bin/zhub-daemon",
+                "/var/lib/zhub/bin/sing-box",
+                "/opt/zapret/nfqws2",
+            ]
+        };
+        for path in abs_forbidden {
+            let err = validate(vec![rule(path, "vpn")], "zapret").unwrap_err();
+            assert!(
+                err.to_string().contains("ZHub internal processes"),
+                "expected protected path error for {path}, got: {err}"
+            );
+        }
+        assert!(validate(vec![rule("firefox", "vpn"), rule("zhub-helper.exe", "direct")], "zapret").is_ok());
+    }
+
+    #[test]
+    fn restore_rules_skips_protected_processes_without_failing() {
+        let (clean, skipped) = restore_rules(
+            vec![
+                rule("zhub.exe", "vpn"),
+                rule("sing-box", "vpn"),
+                rule("firefox", "vpn"),
+            ],
+            "zapret",
+        )
+        .unwrap();
+        assert_eq!(skipped, 2);
+        assert_eq!(clean.len(), 1);
+        assert_eq!(clean[0].process, "firefox");
+    }
+
+    #[tokio::test]
+    async fn protected_processes_always_route_direct_or_bypass_and_use_bootstrap_dns() {
+        let vpn_cfg = vpn_only(&sample(), vec![], vec![], "vpn").unwrap();
+        let vpn_rules = vpn_cfg["route"]["rules"].as_array().unwrap();
+        let sniff_idx = vpn_rules.iter().position(|r| r["action"] == "sniff").unwrap();
+        let hijack_idx = vpn_rules.iter().position(|r| r["action"] == "hijack-dns").unwrap();
+        let prot_idx = vpn_rules.iter().position(is_protected_process_rule).unwrap();
+        let priv_idx = vpn_rules.iter().position(|r| r["ip_is_private"] == true).unwrap();
+        assert!(sniff_idx < hijack_idx && hijack_idx < prot_idx && prot_idx < priv_idx);
+        assert_eq!(vpn_rules[prot_idx]["outbound"], "direct");
+        assert_eq!(vpn_rules[prot_idx]["inbound"], json!(["tun"]));
+        assert_eq!(vpn_cfg["route"]["find_process"], true);
+        let vpn_dns = vpn_cfg["dns"]["rules"].as_array().unwrap();
+        let prot_dns = vpn_dns.iter().find(|r| is_protected_process_rule(r)).expect("protected dns rule");
+        assert_eq!(prot_dns["server"], "bootstrap");
+
+        {
+            let pat = vpn_rules[prot_idx]["process_path_regex"][0].as_str().unwrap();
+            assert_eq!(prot_dns["process_path_regex"][0], pat);
+            let re = regex::Regex::new(pat).unwrap();
+            for name in PROTECTED_PROCESSES {
+                for file in [format!("/usr/bin/{name}"), format!("/opt/{}.EXE", name.to_uppercase())] {
+                    assert!(is_protected_process(&file) && re.is_match(&file));
+                }
+            }
+            assert!(re.is_match("/opt/ZHub/ZHub"));
+            for m in [
+                "zhub.exe",
+                "ZHUB.EXE",
+                r"C:\Program Files\ZHub\zhub.exe",
+                r"C:\Program Files\ZHub\zhub-daemon.exe",
+                r"C:\Users\Admin\AppData\Local\zhub\bin\sing-box.exe",
+                r"C:\zapret\winws.exe",
+                r"C:\zapret\winws2.exe",
+                "nfqws",
+                "nfqws2",
+            ] {
+                assert!(re.is_match(m), "protected regex must match {m}");
+            }
+            for non in [r"C:\Apps\firefox.exe", r"C:\Apps\zhub-helper.exe", r"C:\Apps\myzhub.exe"] {
+                assert!(!re.is_match(non), "protected regex must not match {non}");
+            }
+        }
+
+        for (profile, label) in [(sample(), "combined"), (local_profile(), "local-split")] {
+            let (mut cfg, _scope) = prepare(&profile, vec![], vec![], "vpn").await.unwrap();
+            let rules = cfg["route"]["rules"].as_array().unwrap();
+            let prot = rules.iter().find(|r| is_protected_process_rule(r)).expect(label);
+            assert_eq!(prot["outbound"], "bypass", "mode={label}");
+            let dns = cfg["dns"]["rules"].as_array().unwrap();
+            let prot_dns = dns.iter().find(|r| is_protected_process_rule(r)).expect(label);
+            assert_eq!(prot_dns["server"], "bootstrap", "mode={label}");
+
+            let route_proxy = add_route_check_listener(&mut cfg).unwrap();
+            assert!(route_proxy.starts_with("http://route:"));
+            assert!(cfg["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|ib| ib["tag"] == "route-check"));
+        }
     }
 }
