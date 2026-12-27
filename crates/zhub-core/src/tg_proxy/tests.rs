@@ -224,22 +224,39 @@ mod suite {
     #[tokio::test]
     async fn ipv6_listener_and_local_probe_match() {
         let Ok(socket) = TcpListener::bind("[::1]:0").await else { return };
-        let addr = socket.local_addr().unwrap();
-        let port = addr.port();
-        if let Err(err) = TcpStream::connect(addr).await {
+        let probe_addr = socket.local_addr().unwrap();
+        if let Err(err) = TcpStream::connect(probe_addr).await {
             if err.kind() == std::io::ErrorKind::PermissionDenied {
                 return;
             }
         }
-        assert!(probe_local_listener("::1", port).await);
+        assert!(probe_local_listener("::1", probe_addr.port()).await);
         drop(socket);
+
         let rt = TgProxyRuntime::new();
-        let settings = TgProxySettings {
-            enabled: true, host: "::1".into(), port, secret: generate_secret_hex(),
-            fallback_cfproxy: false, custom_cf_domains: vec![], tele2drive_bridge: false, ..Default::default()
-        };
-        let addr = rt.start(&settings).await.unwrap();
+        let mut started = None;
+        for _ in 0..8 {
+            // Allocate a fresh, never-connected port so Linux TIME_WAIT on `probe_addr`
+            // cannot cause EADDRINUSE when binding the proxy listener.
+            let Ok(free) = TcpListener::bind("[::1]:0").await else { return };
+            let port = free.local_addr().unwrap().port();
+            drop(free);
+            let settings = TgProxySettings {
+                enabled: true, host: "::1".into(), port, secret: generate_secret_hex(),
+                fallback_cfproxy: false, custom_cf_domains: vec![], tele2drive_bridge: false, ..Default::default()
+            };
+            match rt.start(&settings).await {
+                Ok(addr) => {
+                    started = Some((addr, port));
+                    break;
+                }
+                Err(err) if err.to_string().contains("Address already in use") => continue,
+                Err(err) => panic!("unexpected IPv6 start error: {err}"),
+            }
+        }
+        let (addr, port) = started.expect("bind IPv6 TG WS Proxy listener");
         assert!(addr.is_ipv6());
+        assert!(probe_local_listener("::1", port).await);
         rt.stop().await;
     }
 
