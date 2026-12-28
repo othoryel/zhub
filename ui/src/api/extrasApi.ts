@@ -32,10 +32,14 @@ import {
 } from './mockState';
 
 export const extrasApi = {
+  async diagnoseTransfer() {
+    return invoke<Array<{ host: string; samples: Array<{ bytes: number; status: number | null; ms: number; result: string }> }>>('diagnose_transfer');
+  },
   async updateGameSettings(patch: GameSettingsPatch): Promise<AppState> {
     if (isTauri()) return invoke<AppState>('update_game_settings', { patch });
     mockState.game_settings = {
       ...mockState.game_settings,
+      ...(patch.excluded_processes !== undefined ? { excluded_processes: [...patch.excluded_processes] } : {}),
       ...(patch.game_filter_mode !== undefined ? { game_filter_mode: patch.game_filter_mode } : {}),
       ...(patch.game_filter_tcp_ports !== undefined ? { game_filter_tcp_ports: patch.game_filter_tcp_ports } : {}),
       ...(patch.game_filter_udp_ports !== undefined ? { game_filter_udp_ports: patch.game_filter_udp_ports } : {}),
@@ -379,6 +383,9 @@ export const extrasApi = {
       gs.game_filter_mode = 'disabled';
       gs.ipset_mode = 'none';
       gs.enabled_fixes = [];
+      gs.custom_game_ips = [];
+      gs.custom_game_exclude_ips = [];
+      gs.excluded_processes = [];
       gs.active_discord_udp_fake = 'ACTIVE_DISCORD_UDP.bin';
       gs.game_profile = 'default';
       gs.youtube_ws_mode = 'disabled';

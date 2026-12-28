@@ -304,6 +304,19 @@ impl AppManager {
                 return Err(ZhubError::Config(text.into()));
             }
         }
+        {
+            let state = self.state.read().expect("state lock");
+            if state.game_settings.twitch_1080p_mode == "vpn" {
+                for domain in crate::twitch_1080p::domains_for_geo_bundles(&state.game_settings.geo_services) {
+                    let via_vpn = |r: &DomainRouteRule| r.domain_suffix.eq_ignore_ascii_case(domain) && r.route == "vpn";
+                    if state.domain_rules.iter().any(via_vpn) && !domain_rules.iter().any(via_vpn) {
+                        return Err(ZhubError::validation("domain_rules", format!(
+                            "{domain}: сначала отключите VPN для сервиса в разделе «Фиксы» / Disable the service in Fixes first"
+                        )));
+                    }
+                }
+            }
+        }
         let pending = native_session.is_none() && running.as_ref().is_some_and(|active| active.domains != domain_rules);
         let snapshot = self.commit_profile_update(None, |st| {
             st.combined_pending = st.mode != "off" && (pending ||

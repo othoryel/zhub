@@ -1,5 +1,6 @@
 import {
   AppWindow,
+  Wrench,
   Globe,
   Home,
   Send,
@@ -9,10 +10,10 @@ import {
 } from 'lucide-react';
 import { t, type ResolvedLang } from '../i18n';
 import { useZhubStore, type PageId } from '../store';
-import { Tooltip } from './ui';
+import { StatusBadge, Tooltip } from './ui';
 
 interface NavItem {
-  id: 'home' | 'services' | 'zapret-hub' | 'vpn' | 'apps' | 'telegram' | 'settings-hub';
+  id: 'home' | 'services' | 'zapret-hub' | 'vpn' | 'apps' | 'games' | 'telegram' | 'settings-hub';
   icon: typeof Home;
   labelKey: string;
   matchPages: PageId[];
@@ -51,13 +52,14 @@ const NAV_SECTIONS: NavSection[] = [
         id: 'zapret-hub',
         icon: Zap,
         labelKey: 'nav.strategies',
-        matchPages: ['strategies', 'games', 'zapret'],
+        matchPages: ['strategies', 'zapret'],
         targetPage: 'strategies',
       },
       { id: 'vpn', icon: Shield, labelKey: 'nav.vpn', matchPages: ['vpn'], targetPage: 'vpn' },
       { id: 'telegram', icon: Send, labelKey: 'nav.telegram', matchPages: ['telegram'], targetPage: 'telegram' },
       { id: 'services', icon: Globe, labelKey: 'nav.services', matchPages: ['services'], targetPage: 'services' },
       { id: 'apps', icon: AppWindow, labelKey: 'nav.apps', matchPages: ['apps'], targetPage: 'apps' },
+      { id: 'games', icon: Wrench, labelKey: 'nav.games', matchPages: ['games'], targetPage: 'games' },
     ],
   },
   {
@@ -116,7 +118,7 @@ export function Sidebar() {
   const handleNavClick = (item: NavItem) => {
     if (item.id === 'zapret-hub') {
       const target: PageId =
-        zapretTab === 'fixes' ? 'games' : zapretTab === 'config' ? 'zapret' : 'strategies';
+        zapretTab === 'config' ? 'zapret' : 'strategies';
       setPage(target);
       return;
     }
@@ -248,6 +250,7 @@ export function Sidebar() {
                         aria-hidden="true"
                       />
                       <span className="truncate py-0.5 leading-[1.45]">{label}</span>
+                      {item.id === 'games' && <StatusBadge tone="warn" label="Beta" />}
                     </span>
                     {showWarnDot ? (
                       <Tooltip content={t(lang, 'banner.zapretMissingTitle')}>
@@ -296,7 +299,7 @@ export function Sidebar() {
       {/* Quiet version + detected OS accent footer */}
       <div className="px-4 py-2.5 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2">
         <span className="text-[11.5px] font-mono tabular-nums text-[var(--text-tertiary)] shrink-0">
-          v{state?.version ?? '1.5.0'}
+          v{state?.version ?? '1.5.1'}
         </span>
         {state?.detected_theme ? (
           <Tooltip content={state.detected_theme.accent}>

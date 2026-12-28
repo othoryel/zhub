@@ -1042,6 +1042,14 @@ pub struct GameSettings {
     #[serde(default)]
     pub custom_game_ips: Vec<String>,
     #[serde(default)]
+    pub server_ports: std::collections::BTreeMap<String, u16>,
+    #[serde(default)]
+    pub excluded_processes: Vec<String>,
+    #[serde(default)]
+    pub manual_tuning: Option<GameTuning>,
+    #[serde(default)]
+    pub manual_overrides: Vec<String>,
+    #[serde(default)]
     pub custom_game_exclude_ips: Vec<String>,
     #[serde(default)]
     pub ipset_entries_count: u32,
@@ -1065,6 +1073,15 @@ fn default_game_profile() -> String {
     "default".to_string()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GameTuning {
+    pub game_filter_mode: String,
+    pub game_filter_udp_ports: String,
+    pub ipset_mode: String,
+    pub active_game_udp_fake: String,
+    pub active_discord_udp_fake: String,
+}
+
 impl Default for GameSettings {
     fn default() -> Self {
         Self {
@@ -1077,6 +1094,10 @@ impl Default for GameSettings {
             youtube_ws_mode: default_youtube_ws_mode(),
             enabled_fixes: Vec::new(),
             custom_game_ips: Vec::new(),
+            server_ports: Default::default(),
+            excluded_processes: Vec::new(),
+            manual_tuning: None,
+            manual_overrides: Vec::new(),
             custom_game_exclude_ips: Vec::new(),
             ipset_entries_count: 0,
             ipset_updated_at: None,
@@ -1105,6 +1126,7 @@ pub struct TwitchSniProbeResult {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub struct GameSettingsPatch {
+    pub excluded_processes: Option<Vec<String>>,
     pub game_filter_mode: Option<String>,
     pub game_filter_tcp_ports: Option<String>,
     pub game_filter_udp_ports: Option<String>,

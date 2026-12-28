@@ -867,6 +867,12 @@ pub(crate) async fn stop_conflict_target(
 
 #[tauri::command(rename_all = "snake_case")]
 #[cfg_attr(windows, allow(unused_variables))]
+pub(crate) async fn diagnose_transfer() -> Result<Vec<zhub_core::transfer_check::Check>, String> {
+    zhub_core::transfer_check::run().await
+}
+
+#[tauri::command]
+#[cfg_attr(windows, allow(unused_variables))]
 pub(crate) async fn test_youtube_cdn(
     mgr: State<'_, Arc<AppManager>>,
     daemon: State<'_, Arc<LinuxDaemonClient>>,
@@ -1741,8 +1747,34 @@ pub(crate) fn decode_vpn_import_bytes(bytes: &[u8]) -> Result<String, &'static s
 #[tauri::command]
 #[cfg_attr(not(windows), allow(unused_variables))]
 pub(crate) async fn pick_vpn_import_file(window: tauri::WebviewWindow) -> Result<Option<PickedVpnFile>, String> {
+    let Some((name, bytes)) = select_local_file(window, "vpn").await? else { return Ok(None); };
+    let text = decode_vpn_import_bytes(&bytes).map_err(str::to_string)?;
+    Ok(Some(PickedVpnFile { name, text }))
+}
+
+#[tauri::command]
+pub(crate) async fn pick_local_file(window: tauri::WebviewWindow, kind: String) -> Result<tauri::ipc::Response, String> {
+    let mut payload = Vec::new();
+    if let Some((name, bytes)) = select_local_file(window, &kind).await? {
+        // Empty response means cancel. Native filenames cannot contain a NUL.
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&bytes);
+    }
+    Ok(tauri::ipc::Response::new(payload))
+}
+
+#[cfg_attr(not(windows), allow(unused_variables))]
+async fn select_local_file(window: tauri::WebviewWindow, kind: &str) -> Result<Option<(String, Vec<u8>)>, String> {
     #[cfg(windows)]
     {
+        let (pattern, limit) = match kind {
+            "image" => ("Images\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.avif", 15 * 1024 * 1024),
+            "backup" => ("ZHub backup\0*.zhub;*.txt", 2 * 1024 * 1024),
+            "strategy" => ("Zapret\0*.config;*.conf;*.txt;*.bat;*.cmd;*.sh;*.json;*.z2", 2 * 1024 * 1024),
+            "vpn" => ("VPN\0*.conf;*.vpn;*.txt;*.json;*.yaml;*.yml", MAX_VPN_IMPORT_FILE_BYTES),
+            _ => return Err("unsupported".into()),
+        };
         let owner_hwnd = window.hwnd().ok().map(|h| h.0 as isize).unwrap_or(0);
         let (tx, rx) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
@@ -1773,7 +1805,7 @@ pub(crate) async fn pick_vpn_import_file(window: tauri::WebviewWindow) -> Result
                 };
                 let _com = ComGuard(hr >= 0);
 
-                let filter: Vec<u16> = "All files (*.*)\0*.*\0VPN configs (*.conf;*.vpn;*.txt;*.json;*.yaml;*.yml)\0*.conf;*.vpn;*.txt;*.json;*.yaml;*.yml\0\0"
+                let filter: Vec<u16> = format!("{pattern}\0All files (*.*)\0*.*\0\0")
                     .encode_utf16()
                     .collect();
                 let mut file_buf = vec![0u16; 32768];
@@ -1829,20 +1861,16 @@ pub(crate) async fn pick_vpn_import_file(window: tauri::WebviewWindow) -> Result
         let Some(path) = picked else {
             return Ok(None);
         };
-        let meta = std::fs::metadata(&path).map_err(|_| "read".to_string())?;
-        if meta.len() > MAX_VPN_IMPORT_FILE_BYTES {
-            return Err("size".to_string());
-        }
-        if meta.len() == 0 {
-            return Err("empty".to_string());
-        }
-        let bytes = std::fs::read(&path).map_err(|_| "read".to_string())?;
-        let text = decode_vpn_import_bytes(&bytes).map_err(|c| c.to_string())?;
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "profile".to_string());
-        Ok(Some(PickedVpnFile { name, text }))
+        tauri::async_runtime::spawn_blocking(move || {
+            use std::io::Read;
+            let file = std::fs::File::open(&path).map_err(|_| "read")?;
+            let mut bytes = Vec::new();
+            file.take(limit + 1).read_to_end(&mut bytes).map_err(|_| "read")?;
+            if bytes.len() as u64 > limit { return Err("size".to_string()); }
+            if bytes.is_empty() { return Err("empty".to_string()); }
+            let name = path.file_name().ok_or("read")?.to_string_lossy().into_owned();
+            Ok(Some((name, bytes)))
+        }).await.map_err(|_| "read".to_string())?
     }
     #[cfg(not(windows))]
     {

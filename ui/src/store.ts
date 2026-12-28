@@ -136,7 +136,7 @@ export interface ToastItem {
   kind: 'info' | 'ok' | 'error';
 }
 
-export type ZapretTabId = 'strategies' | 'fixes' | 'config';
+export type ZapretTabId = 'strategies' | 'config';
 export type SettingsTabId = 'general' | 'engine' | 'history' | 'backup';
 export type ServicesTabId = 'catalog' | 'check' | 'watch';
 
@@ -293,7 +293,7 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
   };
   const initialPage = getPageFromHash() ?? loadInitialActivePage();
   const initialZapretTab =
-    initialPage === 'games' ? 'fixes' : initialPage === 'zapret' ? 'config' : 'strategies';
+    initialPage === 'zapret' ? 'config' : 'strategies';
   const initialSettingsTab = initialPage === 'history' ? 'history' : 'general';
   return {
   state: null,
@@ -309,7 +309,7 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
   settingsTab: initialSettingsTab,
   servicesTab: 'catalog',
   setZapretTab: (tab) => {
-    const page: PageId = tab === 'fixes' ? 'games' : tab === 'config' ? 'zapret' : 'strategies';
+    const page: PageId = tab === 'config' ? 'zapret' : 'strategies';
     set({ zapretTab: tab });
     get().setPage(page);
   },
@@ -454,7 +454,6 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
   setPage(page: PageId) {
     const tabPatch: Partial<Pick<ZhubStore, 'zapretTab' | 'settingsTab'>> = {};
     if (page === 'strategies') tabPatch.zapretTab = 'strategies';
-    else if (page === 'games') tabPatch.zapretTab = 'fixes';
     else if (page === 'zapret') tabPatch.zapretTab = 'config';
     else if (page === 'history') tabPatch.settingsTab = 'history';
     else if (page === 'settings' && get().activePage !== 'settings') {
@@ -486,7 +485,6 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
     saveActivePage(page);
     const tabPatch: Partial<Pick<ZhubStore, 'zapretTab' | 'settingsTab'>> = {};
     if (page === 'strategies') tabPatch.zapretTab = 'strategies';
-    else if (page === 'games') tabPatch.zapretTab = 'fixes';
     else if (page === 'zapret') tabPatch.zapretTab = 'config';
     else if (page === 'history') tabPatch.settingsTab = 'history';
     else if (page === 'settings' && get().settingsTab === 'history') {

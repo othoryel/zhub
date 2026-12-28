@@ -1,3 +1,4 @@
+import { browseLocalFile } from '../utils/localFile';
 import { isTauri } from '@tauri-apps/api/core';
 import { installableTag, localUpdateMethod, officialReleasePage, showUpdate } from '../components/UpdateBubble';
 import { StartupOptions } from '../components/StartupOptions';
@@ -333,10 +334,7 @@ export function SettingsPage() {
     window.setTimeout(() => URL.revokeObjectURL(url), 30000);
   };
 
-  const handleFilePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const handleFilePick = async (file: File) => {
     setImportBlob('');
     setFileName('');
     setBackupError('');
@@ -1525,11 +1523,11 @@ export function SettingsPage() {
                   placeholder={ru ? 'Вставьте код копии' : 'Paste backup code'}
                   value={importBlob} onChange={e => setImportBlob(e.target.value.trim())} />
               ) : (
-                <button className="btn-secondary flex-1 min-w-0 !border-dashed" disabled={importing} onClick={() => fileInputRef.current?.click()}>
+                <button className="btn-secondary flex-1 min-w-0 !border-dashed" disabled={importing} onClick={() => void browseLocalFile('backup', fileInputRef.current, lang === 'ru', handleFilePick, setBackupError)}>
                   <FileUp size={15} /><span className="truncate">{fileName || (ru ? 'Выбрать файл .zhub' : 'Choose .zhub file')}</span>
                 </button>
               )}
-              <input ref={fileInputRef} type="file" hidden accept=".zhub,.txt" onChange={handleFilePick} />
+              <input ref={fileInputRef} type="file" hidden accept=".zhub,.txt" onChange={e => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void handleFilePick(f); }} />
               <button className="btn-ghost text-xs" disabled={importing} onClick={() => {
                 setPaste(!paste); setFileName(''); setImportBlob(''); setBackupError('');
               }}>{paste ? (ru ? 'Из файла' : 'Use file') : (ru ? 'Вставить код' : 'Paste code')}</button>

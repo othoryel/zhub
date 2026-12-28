@@ -462,6 +462,7 @@ export interface GameSettings {
   youtube_ws_mode: YoutubeWsMode | string;
   enabled_fixes: string[];
   custom_game_ips: string[];
+  excluded_processes?: string[];
   custom_game_exclude_ips: string[];
   ipset_entries_count: number;
   ipset_updated_at: number | null;
@@ -483,6 +484,7 @@ export interface GameSettingsPatch {
   youtube_ws_mode?: YoutubeWsMode | string;
   enabled_fixes?: string[];
   custom_game_ips?: string[];
+  excluded_processes?: string[];
   custom_game_exclude_ips?: string[];
   game_profile?: string;
 }

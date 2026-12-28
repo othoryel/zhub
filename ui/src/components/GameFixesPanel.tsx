@@ -38,14 +38,12 @@ const FACEIT_FAKE_CYCLE = [
   'quic_initial_rutube_ru.bin',
   'quic_initial_tencent_com.bin',
   'tls_clienthello_sochi_park.bin',
-  'ACTIVE_GAME_UDP.bin',
 ] as const;
 
 const DISCORD_FAKE_CYCLE = [
   'stun.bin',
   'stun2.bin',
   'quic_initial_4pda_to.bin',
-  'quic_initial_dbankcloud_ru.bin',
   'quic_initial_5ka_ru.bin',
   'quic_initial_rutube_ru.bin',
   'quic_initial_tencent_com.bin',
@@ -111,7 +109,7 @@ function gamesUiCopy(lang: ResolvedLang) {
     case 'ru':
       return {
         statusMode: 'Состояние',
-        statusFixes: 'Включено игр',
+        statusFixes: 'Включено фиксов',
         statusFaceit: 'FACEIT / CS2',
         statusOff: 'Все функции выключены',
         statusOn: 'Есть активные настройки',
@@ -122,7 +120,7 @@ function gamesUiCopy(lang: ResolvedLang) {
         faceitShortExclude: 'Мимо Zapret',
         unifiedGamesTitle: 'Игры и Discord',
         unifiedGamesHint:
-          'Включайте только то, чем пользуетесь. Все переключатели работают вместе и применяются сразу.',
+          'Включайте только то, чем пользуетесь. Фиксы используют общие параметры портов и IPSet.',
         sectionVoice: 'Голос и связь',
         sectionCloudServices: 'Облака, CDN и сервисы',
         sectionRiot: 'Riot Games',
@@ -157,7 +155,7 @@ function gamesUiCopy(lang: ResolvedLang) {
           },
           valorant_lowping: {
             title: 'Valorant (Riot Vanguard)',
-            desc: 'Пускает Valorant напрямую мимо Zapret, чтобы античит Vanguard и пинг в матче не дёргались.',
+            desc: 'Исключает домены Valorant. На Windows с Zapret 2 ≥ 1.0.9 также исключает процесс игры.',
           },
           cloudflare_16kb_universal: {
             title: 'Cloudflare, AWS, Hetzner (16 КБ)',
@@ -188,7 +186,7 @@ function gamesUiCopy(lang: ResolvedLang) {
     default:
       return {
         statusMode: 'Status',
-        statusFixes: 'Active game fixes',
+        statusFixes: 'Active fixes',
         statusFaceit: 'FACEIT / CS2',
         statusOff: 'All features off',
         statusOn: 'Active rules',
@@ -201,7 +199,7 @@ function gamesUiCopy(lang: ResolvedLang) {
         faceitShortExclude: 'Skip Zapret',
         unifiedGamesTitle: 'Games & Discord',
         unifiedGamesHint:
-          'Toggle only what you use. All switches work together and apply right away.',
+          'Toggle only what you use. Fixes share port and IPSet settings.',
         sectionVoice: 'Voice & Chat',
         sectionCloudServices: 'Cloud, CDN & Services',
         sectionRiot: 'Riot Games',
@@ -218,7 +216,7 @@ function gamesUiCopy(lang: ResolvedLang) {
           faceit_steam_exclude: { title: 'FACEIT, CS2 & Steam', desc: 'Sends game traffic directly to reduce latency and packet loss.' },
           cloudflare_aws_games: { title: 'Cloudflare & AWS games', desc: 'Helps Apex Legends, Battlefield, EA App, DBD and PUBG connect.' },
           league_riot_fix: { title: 'League of Legends', desc: 'Helps with Riot sign-in, EUW lobbies and chat.' },
-          valorant_lowping: { title: 'Valorant', desc: 'Routes Valorant directly to reduce jitter.' },
+          valorant_lowping: { title: 'Valorant', desc: 'Excludes Valorant domains and, on Windows with Zapret 2 ≥ 1.0.9, its game process.' },
           roblox_bypass: { title: 'Roblox', desc: 'Helps load avatars, open the website and join games.' },
           discord_voice_fix: { title: 'Discord Voice', desc: 'Voice channels, calls, screen share and EU/Finland relays when voice stalls at RTC Connecting or shows 5000 ms.' },
           warframe_dbd_ubisoft: { title: 'Warframe, Ubisoft, Fortnite & Tarkov', desc: 'Helps launchers sign in, check for updates and find matches.' },
@@ -370,6 +368,11 @@ export function GameFixesPanel() {
   const [applyingCombined, setApplyingCombined] = useState(false);
   const [twitchIpDraft, setTwitchIpDraft] = useState(gs?.twitch_sni_ip ?? '');
   const [ytCdnReport, setYtCdnReport] = useState<GameTestReport | null>(null);
+  const [transfer, setTransfer] = useState<Awaited<ReturnType<typeof api.diagnoseTransfer>>>([]);
+  const [checkingTransfer, setCheckingTransfer] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [processName, setProcessName] = useState('');
+  const [savingProcess, setSavingProcess] = useState(false);
   const [testingYtCdn, setTestingYtCdn] = useState(false);
 
   useEffect(() => {
@@ -384,7 +387,7 @@ export function GameFixesPanel() {
   }, [gs?.game_filter_tcp_ports, gs?.game_filter_udp_ports]);
 
   const fakeOptions: SelectOption[] = useMemo(() => {
-    const list = state?.available_fakes ?? [];
+    const list = (state?.available_fakes ?? []).filter(f => f !== 'quic_initial_dbankcloud_ru.bin');
     const seen = new Set<string>(['ACTIVE_GAME_UDP.bin', ...list]);
     if (gs?.active_game_udp_fake) seen.add(gs.active_game_udp_fake);
     if (gs?.active_discord_udp_fake) seen.add(gs.active_discord_udp_fake);
@@ -420,12 +423,24 @@ export function GameFixesPanel() {
     (p) => acceptsCombined(p.kind, p.native_only),
   );
   const ru = lang === 'ru';
+  const noVpnRequired = ru ? 'VPN не требуется' : 'No VPN required';
 
+  const processes = gs.excluded_processes ?? [];
+  const [major, minor, patch] = (state.zapret_install?.v2_version ?? '').replace(/^v/, '').split('.').map(Number);
+  const processSupport = state.platform === 'windows' && state.zapret_engine === 'zapret2'
+    && (major > 1 || (major === 1 && (minor > 0 || (minor === 0 && patch >= 9))));
+  const saveProcesses = async (names: string[]) => {
+    setSavingProcess(true);
+    try { await updateGameSettings({ excluded_processes: names }); }
+    finally { setSavingProcess(false); }
+  };
   const allDisabled =
     gs.game_filter_mode === 'disabled' &&
     gs.ipset_mode === 'none' &&
     gs.enabled_fixes.length === 0 &&
     gs.youtube_ws_mode === 'disabled' &&
+    gs.active_game_udp_fake === 'ACTIVE_GAME_UDP.bin' &&
+    !customBypassIps.length && !customExcludeIps.length && !gs.excluded_processes?.length &&
     gs.active_discord_udp_fake === 'ACTIVE_DISCORD_UDP.bin' &&
     activeGameProfile === 'default' &&
     twitchMode === 'off';
@@ -461,6 +476,11 @@ export function GameFixesPanel() {
 
   const handleDisableAll = async () => {
     if (busyResetAll || allDisabled) return;
+    if (!confirmReset && (customBypassIps.length || customExcludeIps.length || processes.length)) {
+      setConfirmReset(true);
+      return;
+    }
+    setConfirmReset(false);
     setBusyResetAll(true);
     try {
       await applyGameScenario('normal');
@@ -552,7 +572,9 @@ export function GameFixesPanel() {
     if (next === 'exclude' && enabledFixSet.has('faceit_steam_exclude')) return;
     setBusyFaceit(true);
     try {
-      if (next === 'bypass') {
+      if (next === 'off') {
+        if (faceitMode !== 'off') await applyGameFix(faceitMode === 'bypass' ? 'faceit_eu_bypass' : 'faceit_steam_exclude', false, false);
+      } else if (next === 'bypass') {
         await applyGameFix('faceit_eu_bypass', true, true);
       } else {
         await applyGameFix('faceit_steam_exclude', true, true);
@@ -598,10 +620,10 @@ export function GameFixesPanel() {
   };
 
   const handleAddServerIp = async (mode: 'bypass' | 'exclude') => {
-    const target =
-      customServerResult?.suggested_cidr ||
-      customServerResult?.resolved_ip ||
-      serverInput.trim();
+    const ip = customServerResult?.resolved_ip;
+    const target = ip && customServerResult
+      ? (ip.includes(':') ? '[' + ip + ']' : ip) + ':' + customServerResult.port
+      : serverInput.trim();
     if (!target || addingIpMode) return;
     setAddingIpMode(mode);
     try {
@@ -822,8 +844,13 @@ export function GameFixesPanel() {
           ) : (
             <PowerOff className="w-3.5 h-3.5 text-[var(--text-secondary)]" strokeWidth={1.6} />
           )}
-          <span>{allDisabled ? copy.disableAllDone : copy.disableAllBtn}</span>
+          <span>{allDisabled ? copy.disableAllDone : confirmReset
+            ? (ru ? 'Сбросить и удалить ручные IP и процессы' : 'Reset and remove manual IP and process rules')
+            : copy.disableAllBtn}</span>
         </button>
+        {confirmReset && <button type="button" className="btn-secondary" onClick={() => setConfirmReset(false)}>
+          {ru ? 'Отмена' : 'Cancel'}
+        </button>}
       </section>
 
       {/* Step 2.0 — Twitch 1080p Hybrid Mode (VPN split-routing or verified SNI proxy) */}
@@ -833,6 +860,18 @@ export function GameFixesPanel() {
             <div className="flex flex-wrap items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
               <Globe className="w-4 h-4 text-[var(--accent)] shrink-0" strokeWidth={1.6} aria-hidden="true" />
               <span>{ru ? 'Обход геоблокировок' : 'Geo-bypass'}</span>
+              <StatusBadge
+                tone="muted"
+                label={
+                  twitchMode === 'off'
+                    ? (ru ? 'VPN или SNI' : 'VPN or SNI')
+                    : twitchMode === 'sni_proxy'
+                      ? noVpnRequired
+                      : state.mode === 'combined' || state.mode === 'zapret'
+                        ? 'VPN + Zapret'
+                        : 'VPN'
+                }
+              />
               {twitchMode !== 'off' && (
                 <StatusBadge
                   tone={
@@ -853,7 +892,7 @@ export function GameFixesPanel() {
                         : 'Select services'
                       : twitchMode === 'vpn'
                         ? hasSingboxProfile
-                          ? `VPN · ${activeGeoServices.length}`
+                          ? `${ru ? 'Сервисов' : 'Services'} · ${activeGeoServices.length}`
                           : ru
                             ? 'Нужен VPN-профиль'
                             : 'VPN profile needed'
@@ -888,7 +927,7 @@ export function GameFixesPanel() {
           <div
             role="radiogroup"
             aria-label={ru ? 'Режим обхода геоблокировок' : 'Geo-bypass mode'}
-            className="inline-flex flex-wrap sm:flex-nowrap p-0.5 rounded-[9px] border border-[var(--border-subtle)] bg-[var(--bg-input)] gap-0.5 shrink-0"
+            className="inline-flex flex-wrap p-0.5 rounded-[9px] border border-[var(--border-subtle)] bg-[var(--bg-input)] gap-0.5 shrink-0"
           >
             {(
               [
@@ -1085,9 +1124,10 @@ export function GameFixesPanel() {
       <section data-snow-surface="true" className="surface-card overflow-hidden">
         <div className="px-5 py-4 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
           <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
+            <div className="flex flex-wrap items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
               <Crosshair className="w-4 h-4 text-[var(--accent)] shrink-0" strokeWidth={1.6} />
               <span>{t(lang, 'games.faceit.title')}</span>
+              <StatusBadge tone="muted" label="Zapret 2" />
             </div>
             <p className="text-[12.5px] text-[var(--text-secondary)] mt-0.5 leading-[19px] min-h-[38px]">
               {faceitMode === 'bypass'
@@ -1105,6 +1145,7 @@ export function GameFixesPanel() {
           >
             {(
               [
+                { id: 'off' as const, label: t(lang, 'games.faceit.modeOff') },
                 { id: 'bypass' as const, label: copy.faceitShortBypass },
                 { id: 'exclude' as const, label: copy.faceitShortExclude },
               ] as const
@@ -1178,9 +1219,10 @@ export function GameFixesPanel() {
         <section data-snow-surface="true" className="surface-card overflow-hidden">
           <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
             <div className="space-y-0.5 min-w-0">
-              <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
+              <div className="flex flex-wrap items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
                 <Gamepad2 className="w-4 h-4 text-[var(--accent)] shrink-0" strokeWidth={1.6} />
                 <span>{copy.unifiedGamesTitle}</span>
+                <StatusBadge tone="muted" label="Zapret 2" />
               </div>
               <p className="text-[12px] text-[var(--text-tertiary)]">{copy.unifiedGamesHint}</p>
             </div>
@@ -1239,6 +1281,37 @@ export function GameFixesPanel() {
         </section>
       )}
 
+      {(state.platform === 'windows' || processes.length > 0) && (
+        <section className="surface-card px-5 py-4 space-y-3">
+          <div className="flex items-center flex-wrap gap-2 text-[14px] font-medium">
+            <Shield className="w-4 h-4 text-[var(--accent)]" />
+            {ru ? 'Исключения по процессам' : 'Process exclusions'}
+            <StatusBadge tone={processSupport ? 'muted' : 'warn'} label="Windows · Zapret 2 ≥ 1.0.9" />
+          </div>
+          <p className="text-[12px] text-[var(--text-secondary)]">
+            {processSupport
+              ? (ru ? 'Zapret пропускает пакеты распознанных процессов. Маршруты VPN не меняются.' : 'Zapret skips recognized processes. VPN routes stay unchanged.')
+              : (ru ? 'Фильтр процессов недоступен. Для FACEIT и Valorant действуют только доменные исключения.' : 'Process filtering unavailable. Only domain exclusions apply to FACEIT and Valorant.')}
+          </p>
+          {processSupport && <form className="flex gap-2" onSubmit={async e => {
+            e.preventDefault();
+            const name = processName.trim().toLowerCase();
+            if (!name || savingProcess) return;
+            await saveProcesses([...new Set([...processes, name])]);
+            if (useZhubStore.getState().state?.game_settings.excluded_processes?.includes(name)) setProcessName('');
+          }}>
+            <input className="input flex-1 min-w-0" aria-label={ru ? 'Имя процесса' : 'Process name'}
+              placeholder="example.exe" value={processName} maxLength={128} disabled={savingProcess}
+              onChange={e => setProcessName(e.target.value)} />
+            <button type="submit" className="btn-secondary" disabled={savingProcess || !processName.trim()}>{ru ? 'Добавить' : 'Add'}</button>
+          </form>}
+          <div className="flex flex-wrap gap-2">
+            {processes.map(name => <button key={name} type="button" className="btn-secondary" disabled={savingProcess}
+              onClick={() => void saveProcesses(processes.filter(p => p !== name))}>{name}<X className="w-3 h-3" /></button>)}
+          </div>
+        </section>
+      )}
+
       {/* Step 3 — Compact Connectivity Check */}
       <section data-snow-surface="true" className="surface-card overflow-hidden">
         <div className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -1248,6 +1321,7 @@ export function GameFixesPanel() {
               <span className="text-[14px] font-medium text-[var(--text-primary)]">
                 {t(lang, 'games.connectivityTest')}
               </span>
+              <StatusBadge tone="muted" label={noVpnRequired} />
               {gameTestReport && (
                 <span
                   className={`tag-mono tabular-nums ${
@@ -1298,11 +1372,45 @@ export function GameFixesPanel() {
           </div>
         </div>
 
+        <div className="border-t border-[var(--border-subtle)] px-5 py-3 space-y-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <button type="button" className="btn-secondary" disabled={checkingTransfer} onClick={async () => {
+              setCheckingTransfer(true);
+              setTransfer([]);
+              try { setTransfer(await api.diagnoseTransfer()); }
+              catch (e) { showToast(String(e), 'error'); }
+              finally { setCheckingTransfer(false); }
+            }}>
+              {checkingTransfer && <Loader2 className="w-4 h-4 animate-spin" />}
+              {ru ? 'Тест обрыва 16–20 КБ' : '16–20 KB stall test'}
+            </button>
+            <span className="text-[12px] text-[var(--text-secondary)]">
+              {ru ? 'Две загрузки по 64 КБ с каждого CDN без системного HTTP-прокси. VPN остаётся активным, если включён.' : 'Two 64 KB downloads per CDN without the system HTTP proxy. Active VPN routes still apply.'}
+            </span>
+          </div>
+          {transfer.map(row => {
+            const stalls = row.samples.filter(s => s.result === 'stall').length;
+            const ok = row.samples.every(s => s.result === 'ok');
+            const labels: Record<string, string> = ru
+              ? { stall: 'обрыв', short: 'короткий ответ', network: 'ошибка сети', timeout: 'таймаут', encoded: 'сжатие', http: 'ошибка HTTP' }
+              : { stall: 'stall', short: 'short response', network: 'network error', timeout: 'timeout', encoded: 'compressed', http: 'HTTP error' };
+            return <div key={row.host} className="flex flex-wrap items-center gap-2 text-[12px]">
+              <strong>{row.host}</strong>
+              <StatusBadge tone={ok ? 'ok' : 'warn'} label={ok ? 'OK' : stalls === 2
+                ? (ru ? 'Повторный обрыв на 16–20 КБ' : 'Repeated stall at 16–20 KB')
+                : (ru ? 'Нужна перепроверка' : 'Retest needed')} />
+              {row.samples.map((s, i) => <span key={i} className="tag-mono">
+                {s.status && 'HTTP ' + s.status + ' · '}{s.bytes} B · {s.ms} ms {labels[s.result]}
+              </span>)}
+            </div>;
+          })}
+        </div>
+
         {ytCdnReport && (
           <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/20">
             <div className="px-5 py-2 flex items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
               <span className="font-medium text-[var(--text-primary)]">
-                {ru ? 'YouTube CDN / видеопоток' : 'YouTube CDN / video endpoints'}
+                {ru ? 'Доступность узлов YouTube' : 'YouTube endpoint reachability'}
               </span>
               <span
                 className={`tag-mono tabular-nums ${
@@ -1332,6 +1440,7 @@ export function GameFixesPanel() {
                     <span className="text-[var(--text-primary)] truncate">{item.label}</span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
+                    {item.status != null && <span className="tag-mono">HTTP {item.status}</span>}
                     {!item.ok && item.failure_stage && (
                       <span className="px-1.5 py-0.5 rounded-[5px] bg-[var(--status-err-soft)] text-[var(--status-err)] text-[11px] font-medium">
                         {item.failure_stage}
@@ -1373,6 +1482,7 @@ export function GameFixesPanel() {
                 </div>
 
                 <div className="flex items-center gap-2.5 shrink-0">
+                  {item.status != null && <span className="tag-mono">HTTP {item.status}</span>}
                   {!item.ok && item.failure_stage && (
                     <span className="px-1.5 py-0.5 rounded-[5px] bg-[var(--status-err-soft)] text-[var(--status-err)] text-[11px] font-medium">
                       {item.failure_stage}
@@ -1404,10 +1514,11 @@ export function GameFixesPanel() {
           <div className="flex items-center gap-2.5 min-w-0">
             <Search className="w-4 h-4 text-[var(--text-secondary)] shrink-0" strokeWidth={1.6} />
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[14px] font-medium text-[var(--text-primary)]">
                   {copy.serverCheckToggle}
                 </span>
+                <StatusBadge tone="muted" label={noVpnRequired} />
                 {customBypassIps.length + customExcludeIps.length > 0 && (
                   <span className="tag-mono tabular-nums">
                     {customBypassIps.length + customExcludeIps.length}
@@ -1642,8 +1753,9 @@ export function GameFixesPanel() {
           <div className="flex items-center gap-2.5 min-w-0">
             <Sliders className="w-4 h-4 text-[var(--text-secondary)] shrink-0" strokeWidth={1.6} />
             <div className="min-w-0">
-              <div className="text-[14px] font-medium text-[var(--text-primary)]">
+              <div className="flex flex-wrap items-center gap-2 text-[14px] font-medium text-[var(--text-primary)]">
                 {t(lang, 'games.advancedToggle')}
+                <StatusBadge tone="muted" label="Zapret 2" />
               </div>
               <div className="text-[12px] text-[var(--text-tertiary)] truncate">
                 {t(lang, 'games.advancedDesc')}

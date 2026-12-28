@@ -8,6 +8,7 @@ mod live_routes;
 pub mod engine;
 pub mod error;
 pub mod game_fixes;
+pub mod transfer_check;
 pub mod linux_fw;
 pub mod manager;
 #[cfg(windows)]

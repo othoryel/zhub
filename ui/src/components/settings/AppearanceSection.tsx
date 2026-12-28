@@ -1,3 +1,4 @@
+import { browseLocalFile } from '../../utils/localFile';
 import { useEffect, useRef, useState } from 'react';
 import { ImagePlus, RotateCcw, Sparkles, Trash2 } from 'lucide-react';
 import type { ResolvedLang } from '../../i18n';
@@ -40,10 +41,7 @@ export function AppearanceSection({ lang }: { lang: ResolvedLang }) {
     );
   };
 
-  const handleSelectBgFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const handleSelectBgFile = async (file: File) => {
     const opId = ++opIdRef.current;
     setBgError('');
     try {
@@ -116,11 +114,11 @@ export function AppearanceSection({ lang }: { lang: ResolvedLang }) {
               type="file"
               accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
               className="hidden"
-              onChange={(e) => void handleSelectBgFile(e)}
+              onChange={e => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void handleSelectBgFile(f); }}
             />
             <button
               type="button"
-              onClick={() => bgFileInputRef.current?.click()}
+              onClick={() => void browseLocalFile('image', bgFileInputRef.current, lang === 'ru', handleSelectBgFile, setBgError)}
               className="btn-secondary !min-h-[32px] !px-3 !text-[12.5px]"
             >
               <ImagePlus className="w-3.5 h-3.5 text-[var(--accent)]" strokeWidth={1.7} />

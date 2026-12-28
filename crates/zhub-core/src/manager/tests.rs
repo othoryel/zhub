@@ -6358,3 +6358,41 @@ mod strategy_storage {
         assert_eq!(m.get_state().domain_rules, current.domain_rules);
     }
 }
+
+    #[tokio::test]
+    async fn game_fix_regression_matrix() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = test_paths(dir.path());
+        let m = AppManager::new(p.clone());
+        let original = m.get_state().game_settings;
+        for fix in game_fixes::builtin_game_fixes() {
+            m.apply_game_fix(fix.id.clone(), true, true).await.unwrap();
+            let off = m.apply_game_fix(fix.id, false, false).await.unwrap().game_settings;
+            assert_eq!(off, original);
+        }
+        let ip = "203.0.113.1:27444";
+        m.add_custom_game_ip(ip.into(),"exclude".into()).await.unwrap();
+        let st = m.add_custom_game_ip(ip.into(),"bypass".into()).await.unwrap().game_settings;
+        assert_eq!(game_fixes::resolve_game_filter_ports(&st).1,"27444");
+        assert!(st.custom_game_exclude_ips.is_empty());
+        let st = m.add_custom_game_ip(ip.into(),"exclude".into()).await.unwrap().game_settings;
+        assert!(st.custom_game_ips.is_empty());
+        assert_eq!(st.ipset_mode,"none");
+        assert!(game_fixes::process_names(&["a.exe,--debug.exe".into()]).is_err());
+        m.update_game_settings(GameSettingsPatch {
+            excluded_processes: Some(vec!["Game.exe".into(),"game.exe".into()]), ..Default::default()
+        }).await.unwrap();
+        assert_eq!(m.get_state().game_settings.excluded_processes,["game.exe"]);
+        let cleared = m.apply_game_scenario("normal".into()).await.unwrap().game_settings;
+        assert!(cleared.custom_game_exclude_ips.is_empty() && cleared.excluded_processes.is_empty());
+        assert!(!std::fs::read_to_string(p.lists_dir.join("ipset-exclude-user.txt")).unwrap().contains("203.0.113.1/32"));
+        m.apply_game_fix("roblox_bypass".into(),true,true).await.unwrap();
+        m.update_game_settings(GameSettingsPatch { active_game_udp_fake:Some("dns.bin".into()), ..Default::default() }).await.unwrap();
+        let reloaded = AppManager::new(p.clone());
+        let st = reloaded.apply_game_fix("roblox_bypass".into(),false,false).await.unwrap().game_settings;
+        assert_eq!(st.active_game_udp_fake,"dns.bin");
+        assert_eq!(st.game_filter_mode,"disabled");
+        reloaded.save_domain_rules(vec![DomainRouteRule{domain_suffix:"gql.twitch.tv".into(),route:"direct".into(),source:"manual".into()}]).await.unwrap();
+        assert!(reloaded.set_twitch_1080p_mode("vpn".into(),None,Some(vec!["twitch_1080p".into()])).await.is_err());
+        assert_eq!(reloaded.get_state().game_settings.twitch_1080p_mode,"off");
+    }

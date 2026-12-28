@@ -824,11 +824,31 @@ pub fn resolve_game_filter_ports(settings: &GameSettings) -> (String, String, St
         .unwrap_or_else(|_| "1024-65535".to_string());
     let udp_range = validate_port_spec(&settings.game_filter_udp_ports)
         .unwrap_or_else(|_| "1024-65535".to_string());
-    match settings.game_filter_mode.as_str() {
-        "all" => (tcp_range.clone(), udp_range, tcp_range),
-        "tcp" => (tcp_range.clone(), "12".to_string(), tcp_range),
-        "udp" => ("12".to_string(), udp_range.clone(), udp_range),
-        _ => ("12".to_string(), "12".to_string(), "12".to_string()),
+    let mut udp_range = if matches!(settings.game_filter_mode.as_str(), "udp" | "all") {
+        udp_range
+    } else {
+        String::new()
+    };
+    for ip in &settings.custom_game_ips {
+        let port = settings.server_ports.get(ip).copied().unwrap_or(27015);
+        if port == 0 || udp_range.split(',').any(|s| {
+            let (lo, hi) = s.split_once('-').unwrap_or((s, s));
+            lo.parse::<u16>().is_ok_and(|v| v <= port) && hi.parse::<u16>().is_ok_and(|v| v >= port)
+        }) { continue; }
+        if !udp_range.is_empty() { udp_range.push(','); }
+        udp_range.push_str(&port.to_string());
+    }
+    if !udp_range.is_empty() {
+        return if matches!(settings.game_filter_mode.as_str(), "all" | "tcp") {
+            (tcp_range.clone(), udp_range, tcp_range)
+        } else {
+            ("12".into(), udp_range.clone(), udp_range)
+        };
+    }
+    if settings.game_filter_mode == "tcp" {
+        (tcp_range.clone(), "12".into(), tcp_range)
+    } else {
+        ("12".into(), "12".into(), "12".into())
     }
 }
 
@@ -1133,8 +1153,9 @@ pub(crate) fn apply_game_settings_in(
         out
     };
 
-    let merged_domains = dedup(merged_domains);
     let merged_excludes = dedup(merged_excludes);
+    let mut merged_domains = dedup(merged_domains);
+    merged_domains.retain(|d| !merged_excludes.iter().any(|e| d == e || d.ends_with(&format!(".{e}"))));
 
     // Keep both Zapret v1 (zapret-hosts-user*.txt) and Zapret 2 Flowseal (list-*-user.txt) synced
     platform::write_hostlists_in(files, paths, &merged_domains, &merged_excludes)?;
@@ -1700,6 +1721,9 @@ pub async fn probe_game_endpoints(
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
+    // Battle.net redirects through an OAuth loop without a signed-in browser.
+    let battle = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(6)).build().unwrap_or_else(|_| client.clone());
     let (
         faceit_web,
         faceit_api,
@@ -1728,7 +1752,7 @@ pub async fn probe_game_endpoints(
         probe_https_target(&client, "faceit_api", "FACEIT", "FACEIT API", "https://api.faceit.com/core/v1/games"),
         probe_https_target(&client, "steam_store", "Steam / CS2", "Steam Store", "https://store.steampowered.com/"),
         probe_https_target(&client, "discord_gw", "Discord", "Discord Gateway", "https://gateway.discord.gg/"),
-        probe_udp_stun_target("discord_stun", "Discord / UDP", "UDP STUN (Google)", "stun.l.google.com:19302"),
+        probe_udp_stun_target("discord_stun", "UDP", "STUN (Google)", "stun.l.google.com:19302"),
         probe_https_target(&client, "cf_web", "Cloudflare", "Cloudflare Edge", "https://www.cloudflare.com/"),
         probe_udp_stun_target("cf_stun", "Cloudflare / UDP", "UDP STUN (Cloudflare)", "stun.cloudflare.com:3478"),
         probe_https_target(&client, "riot_auth", "Riot / LoL", "Riot Auth", "https://auth.riotgames.com/"),
@@ -1739,7 +1763,7 @@ pub async fn probe_game_endpoints(
         probe_https_target(&client, "epic_web", "Epic / Fortnite", "Epic Games", "https://www.epicgames.com/"),
         probe_https_target(&client, "ubisoft_web", "Ubisoft", "Ubisoft Connect", "https://www.ubisoft.com/"),
         probe_https_target(&client, "warframe_web", "Warframe", "Warframe", "https://www.warframe.com/"),
-        probe_https_target(&client, "battlenet_web", "Battle.net", "Battle.net EU", "https://eu.battle.net/"),
+        probe_https_target(&battle, "battlenet_web", "Battle.net", "Battle.net EU", "https://eu.battle.net/"),
         probe_https_target(&client, "rockstar_web", "Rockstar / GTA", "Rockstar Social Club", "https://socialclub.rockstargames.com/"),
         probe_https_target(&client, "poe2_web", "PoE 2 / Rust", "Path of Exile", "https://www.pathofexile.com/"),
         probe_https_target(&client, "minecraft_modrinth", "Minecraft / Mods", "Modrinth API", "https://api.modrinth.com/v2/tag/loader"),
@@ -1815,6 +1839,59 @@ mod tests {
             lists_dir: root.join("data").join("lists"),
             fake_dir: root.join("data").join("fake"),
             backup_dir: root.join("data").join("backups"),
+        }
+    }
+
+    #[test]
+    fn game_profiles_set_repeats_on_all_strategies() {
+        let dir = TempDir::new().unwrap();
+        let p = test_paths(dir.path());
+        let mut gs = GameSettings {
+            enabled_fixes: vec!["faceit_steam_exclude".into(), "valorant_lowping".into()],
+            excluded_processes: vec!["test.exe".into()],
+            game_filter_mode: "all".into(), ipset_mode: "loaded".into(),
+            ..Default::default()
+        };
+        apply_game_settings_to_disk(&p,&gs,&[],&[]).unwrap();
+        #[cfg(windows)]
+        let engine = std::env::var_os("ZHUB_TEST_ZAPRET_ROOT").map(std::path::PathBuf::from).map(|d| d.join("zapret2"));
+        #[cfg(windows)]
+        if let Some(root) = &engine {
+            for file in std::fs::read_dir(root.join("lua")).unwrap().flatten() {
+                if file.file_name().to_string_lossy().starts_with("zapret-") {
+                    std::fs::copy(file.path(),p.lua_dir.join(file.file_name())).unwrap();
+                }
+            }
+        }
+        for item in crate::catalog::list_strategies(None).iter().filter(|s| s.engine=="zapret2") {
+            let raw = crate::catalog::read_strategy_text(&item.id,None).unwrap();
+            for profile in ["gv1","gv2","gv3","gv4","xtreme"] {
+                gs.game_profile = profile.into();
+                let repeats = game_profile_spec(profile).unwrap().0;
+                for win in [true,false] {
+                    let args = crate::zapret_config::compile_zapret2_args_with_options(
+                        &raw,&p.lua_dir,&p.lists_dir,&p.fake_dir,win,&gs).unwrap();
+                    let fake = args.iter().find(|arg|arg.contains("blob=ACTIVE_GAME")).unwrap();
+                    assert!(fake.contains(&format!(":repeats={repeats}:")), "{fake}");
+                    #[cfg(windows)]
+                    if win && profile == "gv1" {
+                        let mut args = args;
+                        prepend_exclusions(&mut args,&gs).unwrap();
+                        assert!(args[0].contains("cs2.exe") && args[0].contains("valorant.exe") && args[0].contains("test.exe"));
+                        if let Some(root) = &engine {
+                            let launch = || std::process::Command::new(root.join("winws2.exe")).arg("--dry-run")
+                                .args(&args).current_dir(&p.fake_dir).env("EXEDIR",&p.fake_dir).output().unwrap();
+                            let mut out = launch();
+                            if out.status.code() == Some(0xc0000142u32 as i32) {
+                                eprintln!("{}: retry after STATUS_DLL_INIT_FAILED",item.name);
+                                std::thread::sleep(Duration::from_millis(300));
+                                out = launch();
+                            }
+                            assert!(out.status.success(),"{} {out:?}",item.name);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2365,4 +2442,42 @@ mod tests {
         let content = std::fs::read_to_string(paths.lists_dir.join(USER_EXCLUDE_FILE)).unwrap();
         assert_eq!(content, "valid.example\n");
     }
+}
+
+pub fn process_names(names: &[String]) -> ZhubResult<Vec<String>> {
+    let mut result = Vec::new();
+    for raw in names {
+        let name = raw.trim().to_ascii_lowercase();
+        if result.len() >= 70 || name.len() > 128 || name.len() <= 4 || !name.ends_with(".exe")
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b" ._-()".contains(&c)) {
+            return Err(ZhubError::validation("excluded_processes", "Expected up to 64 executable names, e.g. cs2.exe"));
+        }
+        if !result.contains(&name) { result.push(name); }
+    }
+    Ok(result)
+}
+
+#[cfg(windows)]
+pub(crate) fn process_exclusions(gs: &GameSettings) -> ZhubResult<Vec<String>> {
+    let mut names = gs.excluded_processes.clone();
+    if gs.enabled_fixes.iter().any(|id| id == "faceit_steam_exclude") {
+        names.extend(["cs2.exe","steam.exe","steamwebhelper.exe","faceit.exe"].map(String::from));
+    }
+    if gs.enabled_fixes.iter().any(|id| id == "valorant_lowping") {
+        names.push("valorant-win64-shipping.exe".into());
+        names.push("valorant.exe".into());
+    }
+    process_names(&names)
+}
+
+#[cfg(windows)]
+pub(crate) fn prepend_exclusions(args: &mut Vec<String>, gs: &GameSettings) -> ZhubResult<()> {
+    let names = process_exclusions(gs)?;
+    if !names.is_empty() {
+        args.splice(0..0, [
+            format!("--applist=zhub_skip:{}", names.join(",")),
+            "--filter-applist=zhub_skip".into(), "--new".into()
+        ]);
+    }
+    Ok(())
 }

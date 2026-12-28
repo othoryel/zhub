@@ -14,6 +14,7 @@ import { ServicesPage } from './pages/ServicesPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { TelegramPage } from './pages/TelegramPage';
 import { VpnPage } from './pages/VpnPage';
+import { GamesPage } from './pages/GamesPage';
 import { ZapretHubPage } from './pages/ZapretHubPage';
 import {
   canGoBackPage,
@@ -257,8 +258,9 @@ export function App() {
         return <HomePage />;
       case 'services':
         return <ServicesPage />;
-      case 'strategies':
       case 'games':
+        return <GamesPage />;
+      case 'strategies':
       case 'zapret':
         return (
           <ZapretHubPage

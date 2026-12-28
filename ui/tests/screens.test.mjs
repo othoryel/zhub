@@ -215,6 +215,33 @@ test('discovery without a verified matching installer never offers installation'
   }
 });
 
+test('Fixes is a standalone Beta page and preserves the Zapret tab', async () => {
+  const { Sidebar } = await vite.ssrLoadModule('/src/components/Sidebar.tsx');
+  const previous = store.getState();
+  const initial = { ...store.getInitialState() };
+  try {
+    previous.setZapretTab('config');
+    store.getState().setPage('games');
+    assert.equal(store.getState().activePage, 'games');
+    assert.equal(store.getState().zapretTab, 'config');
+    for (const [lang, routing, fixes] of [['ru', 'Маршрутизация', 'Фиксы'], ['en', 'Routing', 'Fixes']]) {
+      Object.assign(store.getInitialState(), { state: sample, lang, activePage: 'games', loading: false });
+      const html = renderToStaticMarkup(createElement(Sidebar));
+      const buttons = html.match(/<button[^>]*>.*?<\/button>/gs) ?? [];
+      const active = buttons.filter(b => b.includes('aria-current="page"'));
+      assert.equal(active.length, 1);
+      assert.ok(active[0].includes(fixes) && active[0].includes('Beta'));
+      assert.ok(buttons[buttons.indexOf(active[0]) - 1]?.includes(routing));
+    }
+    store.getState().syncPageFromHistory('strategies');
+    store.getState().syncPageFromHistory('games');
+    assert.equal(store.getState().zapretTab, 'strategies');
+  } finally {
+    Object.assign(store.getInitialState(), initial);
+    store.setState(previous, true);
+  }
+});
+
 test('ZapretHubPage and AddressCheck render cleanly in ru and en', async () => {
   for (const lang of ['ru', 'en']) {
     const state = structuredClone(sample);
@@ -222,6 +249,7 @@ test('ZapretHubPage and AddressCheck render cleanly in ru and en', async () => {
     Object.assign(store.getInitialState(), { state, lang, loading: false, zapretTab: 'strategies' });
     const hub = await vite.ssrLoadModule('/src/pages/ZapretHubPage.tsx');
     const hubHtml = renderToStaticMarkup(createElement(hub.ZapretHubPage, {}));
+    assert.doesNotMatch(hubHtml, />(Фиксы|Fixes)</);
     assert.ok(hubHtml.length > 100);
     assert.doesNotMatch(hubHtml, />undefined<|>NaN</);
 
@@ -253,7 +281,15 @@ test('GamesPage renders Twitch 1080p hybrid modes cleanly in ru and en', async (
       state.game_settings.geo_services = mode === 'off' ? [] : ['twitch_1080p'];
       state.game_settings.twitch_sni_active_ip = mode === 'sni_proxy' ? '143.20.64.192' : null;
       state.game_settings.twitch_sni_last_ms = mode === 'sni_proxy' ? 94 : null;
+      state.mode = 'combined';
       const html = await render('Games', lang, state);
+      assert.ok(html.includes(lang === 'ru' ? '>Проверка доступности<' : '>Connectivity test<'));
+      assert.ok(html.includes(lang === 'ru' ? '>Проверить сейчас<' : '>Test now<'));
+      assert.ok(html.includes('>Beta<'));
+      assert.ok(html.includes('>Zapret 2<'));
+      const dependency = mode === 'off' ? (lang === 'ru' ? 'VPN или SNI' : 'VPN or SNI')
+        : mode === 'vpn' ? 'VPN + Zapret' : (lang === 'ru' ? 'VPN не требуется' : 'No VPN required');
+      assert.ok(html.includes('>' + dependency + '<'), dependency);
       assert.ok(html.includes('Twitch 1080p'));
       if (mode === 'sni_proxy') {
         assert.ok(html.includes('143.20.64.192'));
@@ -551,4 +587,34 @@ test('AppsPage locks protected ZHub processes to Always direct without route sel
   const enHtml = await render('Apps', 'en', state);
   assert.ok(enHtml.includes('Always direct'), 'EN locked badge should render for zhub.exe');
   assert.ok(!enHtml.includes('role="radiogroup" aria-label="zhub.exe"'), 'zhub.exe must not render route selector in EN');
+});
+
+test('process exclusions need supported Windows Zapret 2, transfer checks are independent', async () => {
+  const state = structuredClone(sample);
+  state.platform = 'windows';
+  state.zapret_engine = 'zapret2';
+  state.zapret_install.v2_version = 'v1.0.9';
+  state.game_settings.excluded_processes = ['example-game.exe'];
+  const html = await render('Games', 'ru', state);
+  assert.ok(html.includes('example-game.exe'));
+  assert.ok(html.includes('Имя процесса'));
+  assert.ok(html.includes('Тест обрыва 16–20 КБ'));
+  assert.ok(!html.includes('Все функции выключены'));
+  state.zapret_install.v2_version = 'v1.0.8';
+  const old = await render('Games', 'ru', state);
+  assert.ok(!old.includes('Имя процесса'));
+  assert.ok(old.includes('Фильтр процессов недоступен'));
+});
+
+test('native picker handles cancel, Cyrillic filenames and binary data without text conversion', async () => {
+  const { decodePickedFile } = await vite.ssrLoadModule('/src/utils/localFile.ts');
+  assert.equal(decodePickedFile(new ArrayBuffer(0)), null);
+  assert.throws(() => decodePickedFile(new Uint8Array([1, 2]).buffer));
+  for (const [name, type] of [['Фон.GIF','image/gif'], ['Фото.jpg','image/jpeg'], ['копия.zhub','application/octet-stream'], ['тест.bat','application/octet-stream']]) {
+    const data = new Uint8Array([...new TextEncoder().encode(name), 0, 0, 255, 13, 10]);
+    const file = decodePickedFile(data.buffer);
+    assert.equal(file.name, name);
+    assert.equal(file.type, type);
+    assert.deepEqual([...new Uint8Array(await file.arrayBuffer())], [0,255,13,10]);
+  }
 });

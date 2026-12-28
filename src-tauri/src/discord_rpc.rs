@@ -445,10 +445,6 @@ impl DiscordRpcManager {
 
         let mut activity = serde_json::json!({
             "type": 0,
-            "details": details,
-            "details_url": ZHUB_GITHUB_URL,
-            "state": state_line,
-            "state_url": ZHUB_GITHUB_URL,
             "assets": {
                 "large_image": config.large_image,
                 "large_text": large_text,
@@ -461,6 +457,7 @@ impl DiscordRpcManager {
                 }
             ]
         });
+        set_activity_text(&mut activity, &details, &state_line);
         if config.show_timer {
             activity["timestamps"] = serde_json::json!({
                 "start": io.session_start
@@ -549,6 +546,21 @@ impl RpcIo {
         self.connected_client_id.clear();
         self.last_payload_key.clear();
         self.last_activity_sent = None;
+    }
+}
+
+fn set_activity_text(activity: &mut serde_json::Value, details: &str, state: &str) {
+    // Discord rejects empty strings. In private mode the tagline is the only line.
+    let (first, second) = if details.is_empty() {
+        (state, "")
+    } else {
+        (details, state)
+    };
+    activity["details"] = first.into();
+    activity["details_url"] = ZHUB_GITHUB_URL.into();
+    if second.chars().count() >= 2 {
+        activity["state"] = second.into();
+        activity["state_url"] = ZHUB_GITHUB_URL.into();
     }
 }
 
@@ -875,12 +887,24 @@ mod tests {
         let mgr = DiscordRpcManager::new(dir.clone());
         let st = sample_state();
         let cfg = DiscordRpcConfig {
+            enabled: false, // Keep this test offline even when Discord is running.
             show_connection_status: false,
+            show_vpn: true,
+            show_strategy: true,
             ..Default::default()
         };
         let status = mgr.update_config(cfg, Some(&st)).unwrap();
         assert!(status.details.is_empty());
         assert_eq!(status.state_line, "Лучший менеджер Zapret и VPN");
+        let mut activity = serde_json::json!({});
+        set_activity_text(&mut activity, &status.details, &status.state_line);
+        assert_eq!(activity["details"], "Лучший менеджер Zapret и VPN");
+        assert!(activity.get("state").is_none());
+        assert!(activity.get("state_url").is_none());
+        let mut visible = serde_json::json!({});
+        set_activity_text(&mut visible, "VPN подключён", "Профиль");
+        assert_eq!(visible["details"], "VPN подключён");
+        assert_eq!(visible["state"], "Профиль");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

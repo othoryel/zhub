@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Linux-22c55e?style=flat-square)](#установка)
 [![License](https://img.shields.io/badge/License-MIT-a855f7?style=flat-square)](LICENSE)
 
-[Скачать v1.5.0](https://github.com/othoryel/zhub/releases/latest) · [Что нового в 1.5.0](#что-нового-в-150) · [Возможности](#основные-возможности) · [Установка](#установка) · [Первое подключение](#первое-подключение) · [История изменений](CHANGELOG.md)
+[Скачать v1.5.1](https://github.com/othoryel/zhub/releases/latest) · [Что нового в 1.5.1](#что-нового-в-150) · [Возможности](#основные-возможности) · [Установка](#установка) · [Первое подключение](#первое-подключение) · [История изменений](CHANGELOG.md)
 
 <br />
 
@@ -22,7 +22,7 @@
 
 **ZHub (ZapretHub)** объединяет **Zapret 2**, мультипротокольный **VPN** на базе `sing-box-lx` (с нативной поддержкой AmneziaWG 1.0–3.x и встроенным **WARP/MASQUE**) и **Telegram WS Proxy** в одном быстром десктопном приложении на Rust и Tauri. Настраивайте маршруты отдельно для каждого приложения и домена и переключайте **Zapret**, **VPN** или **Совместный режим** в один клик — без перезапуска программ.
 
-## Что нового в 1.5.0
+## Что нового в 1.5.1
 
 - **DNS и маршрутизация.** В совместном режиме приложения через Zapret используют отдельный `dns-zapret` для защиты от подмены DNS провайдером; прямые проверки привязаны к физическому сетевому интерфейсу в обход `zh-tun`.
 - **Обновления `sing-box-lx`.** Автоматическое уведомление об обновлениях `sing-box-lx` в боковой панели и на главном экране с установкой в один клик.
@@ -61,12 +61,12 @@
 
 | Формат | Файл | Как запустить |
 | --- | --- | --- |
-| **Установщик (рекомендуется)** | `ZHub-1.5.0-Setup-x64.exe` | Запустите установщик — ZHub установится в `%LOCALAPPDATA%\Programs\ZHub`, создаст ярлык и при необходимости проверит WebView2 Runtime. |
-| **Portable** | `ZHub-1.5.0-Portable-x64.zip` | Распакуйте архив целиком в отдельную папку и запустите `zhub.exe` (рядом должен оставаться `zhub-startup.exe` для автозапуска). |
+| **Установщик (рекомендуется)** | `ZHub-1.5.1-Setup-x64.exe` | Запустите установщик — ZHub установится в `%LOCALAPPDATA%\Programs\ZHub`, создаст ярлык и при необходимости проверит WebView2 Runtime. |
+| **Portable** | `ZHub-1.5.1-Portable-x64.zip` | Распакуйте архив целиком в отдельную папку и запустите `zhub.exe` (рядом должен оставаться `zhub-startup.exe` для автозапуска). |
 
 ### Linux (x86_64 — Arch, Fedora, Debian/Ubuntu, openSUSE)
 
-Распакуйте `ZHub-1.5.0-Linux-x86_64.tar.gz`, перейдите в папку `ZHub` и запустите от обычного пользователя:
+Распакуйте `ZHub-1.5.1-Linux-x86_64.tar.gz`, перейдите в папку `ZHub` и запустите от обычного пользователя:
 
 ```bash
 bash scripts/install-linux.sh
@@ -82,13 +82,13 @@ bash scripts/install-linux.sh
 
 **Windows PowerShell**
 ```powershell
-Get-FileHash .\ZHub-1.5.0-Setup-x64.exe -Algorithm SHA256
-Get-FileHash .\ZHub-1.5.0-Portable-x64.zip -Algorithm SHA256
+Get-FileHash .\ZHub-1.5.1-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\ZHub-1.5.1-Portable-x64.zip -Algorithm SHA256
 ```
 
 **Linux**
 ```bash
-sha256sum ZHub-1.5.0-Linux-x86_64.tar.gz
+sha256sum ZHub-1.5.1-Linux-x86_64.tar.gz
 ```
 
 </details>

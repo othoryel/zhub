@@ -777,7 +777,8 @@ pub fn compile_zapret2_plan(
                     && !arg.contains("19294"))
             {
                 in_game_profile = true;
-            } else if in_game_profile
+            }
+            if in_game_profile
                 && arg.starts_with("--lua-desync=fake:")
                 && !arg.contains(":repeats=")
             {

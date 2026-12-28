@@ -1036,6 +1036,14 @@ pub(crate) fn start_zapret2_scoped(
         }
 
         prepare_windivert_service(&winws2_dir.join("WinDivert64.sys"))?;
+        let mut args = args;
+        if super::read_zapret2_version_file(&paths.zapret2_dir)
+            .or_else(|| super::read_zapret2_version_file(winws2_dir))
+            .and_then(|v| semver::Version::parse(v.trim_start_matches('v')).ok())
+            .is_some_and(|v| v >= semver::Version::new(1, 0, 9))
+        {
+            crate::game_fixes::prepend_exclusions(&mut args, game_settings)?;
+        }
         let args = scoped_winws_args(paths, &winws2_path, args, scope)?;
         if args_use_tcp_timestamps(&args) {
             ensure_windows_tcp_timestamps_enabled();
@@ -1079,6 +1087,13 @@ pub(crate) fn start_zapret2_scoped(
             for _ in 0..12 {
                 if let Some(status) = child.try_wait()? {
                     let detail = fresh_log.map(read_log_tail).unwrap_or_default();
+                    // STATUS_DLL_INIT_FAILED can occur during rapid launches, before
+                    // WinDivert is opened. Do not touch the driver on this retry.
+                    if !retried && status.code() == Some(0xc0000142u32 as i32) {
+                        retried = true;
+                        std::thread::sleep(Duration::from_millis(300));
+                        continue 'launch;
+                    }
                     if should_retry_winws_start(status.code(), &detail, retried)
                         || retry_winws2_start(status.code(), retried)
                     {

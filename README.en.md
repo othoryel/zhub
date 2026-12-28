@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Linux-22c55e?style=flat-square)](#install)
 [![License](https://img.shields.io/badge/License-MIT-a855f7?style=flat-square)](LICENSE)
 
-[Download v1.5.0](https://github.com/othoryel/zhub/releases/latest) · [What's new in 1.5.0](#whats-new-in-150) · [Features](#key-features) · [Install](#install) · [First connection](#first-connection) · [Changelog](CHANGELOG.md)
+[Download v1.5.1](https://github.com/othoryel/zhub/releases/latest) · [What's new in 1.5.1](#whats-new-in-150) · [Features](#key-features) · [Install](#install) · [First connection](#first-connection) · [Changelog](CHANGELOG.md)
 
 <br />
 
@@ -22,7 +22,7 @@
 
 **ZHub (ZapretHub)** brings **Zapret 2**, multi-protocol **VPN** powered by `sing-box-lx` (with native AmneziaWG 1.0–3.x and built-in **WARP/MASQUE**), and **Telegram WS Proxy** together in one fast Rust + Tauri desktop app. Assign routes per app or domain and toggle **Zapret**, **VPN**, or **Combined mode** in one click — without restarting your apps.
 
-## What's new in 1.5.0
+## What's new in 1.5.1
 
 - **DNS & routing.** In combined/local-split mode, Zapret-routed apps resolve via `dns-zapret` to prevent ISP DNS poisoning; direct probes bind to the physical default interface bypassing `zh-tun`.
 - **`sing-box-lx` updates.** Automatic `sing-box-lx` update detection with sidebar indicator and one-click update banner.
@@ -61,12 +61,12 @@
 
 | Package | File | How to run |
 | --- | --- | --- |
-| **Installer (recommended)** | `ZHub-1.5.0-Setup-x64.exe` | Run the installer — installs to `%LOCALAPPDATA%\Programs\ZHub`, creates shortcuts, and checks WebView2 Runtime if needed. |
-| **Portable** | `ZHub-1.5.0-Portable-x64.zip` | Extract the full archive to a folder and run `zhub.exe` (keep `zhub-startup.exe` beside it for optional sign-in startup). |
+| **Installer (recommended)** | `ZHub-1.5.1-Setup-x64.exe` | Run the installer — installs to `%LOCALAPPDATA%\Programs\ZHub`, creates shortcuts, and checks WebView2 Runtime if needed. |
+| **Portable** | `ZHub-1.5.1-Portable-x64.zip` | Extract the full archive to a folder and run `zhub.exe` (keep `zhub-startup.exe` beside it for optional sign-in startup). |
 
 ### Linux (x86_64 — Arch, Fedora, Debian/Ubuntu, openSUSE)
 
-Extract `ZHub-1.5.0-Linux-x86_64.tar.gz`, enter `ZHub`, and run as a regular user:
+Extract `ZHub-1.5.1-Linux-x86_64.tar.gz`, enter `ZHub`, and run as a regular user:
 
 ```bash
 bash scripts/install-linux.sh
@@ -82,13 +82,13 @@ Compare the hash with `SHA256SUMS.txt` in the release.
 
 **Windows PowerShell**
 ```powershell
-Get-FileHash .\ZHub-1.5.0-Setup-x64.exe -Algorithm SHA256
-Get-FileHash .\ZHub-1.5.0-Portable-x64.zip -Algorithm SHA256
+Get-FileHash .\ZHub-1.5.1-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\ZHub-1.5.1-Portable-x64.zip -Algorithm SHA256
 ```
 
 **Linux**
 ```bash
-sha256sum ZHub-1.5.0-Linux-x86_64.tar.gz
+sha256sum ZHub-1.5.1-Linux-x86_64.tar.gz
 ```
 
 </details>

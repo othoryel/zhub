@@ -1,4 +1,4 @@
-Unicode true
+﻿Unicode true
 SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
@@ -16,28 +16,28 @@ SetCompressor /SOLID lzma
 
 !define RUNKEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define PRODUCT "ZHub"
-!define VERSION "1.5.0"
+!define VERSION "1.5.1"
 !define INSTPATH "$LOCALAPPDATA\Programs\ZHub"
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZHub"
 !define WEBVIEW2 "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
 Var BackupDir
 Var StartupCheckbox
-Name "ZHub 1.5.0"
+Name "ZHub 1.5.1"
 OutFile "${SETUP_OUT}"
 InstallDir "${INSTPATH}"
 RequestExecutionLevel user
 ShowInstDetails show
 ShowUninstDetails show
-BrandingText "ZHub 1.5.0"
+BrandingText "ZHub 1.5.1"
 Icon "..\..\src-tauri\icons\icon.ico"
 UninstallIcon "..\..\src-tauri\icons\icon.ico"
 
-VIProductVersion "1.5.0.0"
+VIProductVersion "1.5.1.0"
 VIAddVersionKey /LANG=1033 "ProductName" "ZHub"
-VIAddVersionKey /LANG=1033 "ProductVersion" "1.5.0"
-VIAddVersionKey /LANG=1033 "FileVersion" "1.5.0.0"
-VIAddVersionKey /LANG=1033 "FileDescription" "ZHub 1.5.0 Setup"
+VIAddVersionKey /LANG=1033 "ProductVersion" "1.5.1"
+VIAddVersionKey /LANG=1033 "FileVersion" "1.5.1.0"
+VIAddVersionKey /LANG=1033 "FileDescription" "ZHub 1.5.1 Setup"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "ZHub contributors"
 
 !define MUI_ABORTWARNING
@@ -80,18 +80,18 @@ LangString InstallError ${LANG_ENGLISH} "Could not finish installing ZHub. Check
 LangString InstallError ${LANG_RUSSIAN} "Установка ZHub не завершена. Проверьте свободное место и повторите попытку."
 
 LangString LaunchLabel ${LANG_ENGLISH} "Launch ZHub now"
-LangString LaunchLabel ${LANG_RUSSIAN} "Запустить ZHub после установки"
+LangString LaunchLabel ${LANG_RUSSIAN} "Запустить ZHub"
 LangString LaunchError ${LANG_ENGLISH} "ZHub did not start. You can open it from the Start menu."
 LangString LaunchError ${LANG_RUSSIAN} "ZHub не запущен. Его можно открыть через меню «Пуск»."
 LangString DesktopExists ${LANG_ENGLISH} "ZHub desktop shortcut already exists"
-LangString DesktopExists ${LANG_RUSSIAN} "Ярлык ZHub уже есть на рабочем столе"
+LangString DesktopExists ${LANG_RUSSIAN} "Ярлык на рабочем столе уже есть"
 LangString DesktopLabel ${LANG_ENGLISH} "Create a desktop shortcut"
 LangString DesktopLabel ${LANG_RUSSIAN} "Создать ярлык на рабочем столе"
 LangString DesktopError ${LANG_ENGLISH} "Could not create the shortcut. You can open ZHub from Start."
 LangString DesktopError ${LANG_RUSSIAN} "Не удалось создать ярлык. Откройте ZHub через меню «Пуск»."
 
 LangString StartupLabel ${LANG_ENGLISH} "Start ZHub at sign-in (Windows will ask for permission)"
-LangString StartupLabel ${LANG_RUSSIAN} "Запускать ZHub при входе в Windows (с запросом прав)"
+LangString StartupLabel ${LANG_RUSSIAN} "Автозапуск при входе в Windows (с запросом прав)"
 LangString StartupError ${LANG_ENGLISH} "Could not change startup. Check ZHub Settings."
 LangString StartupError ${LANG_RUSSIAN} "Не удалось изменить автозапуск. Проверьте настройки ZHub."
 
@@ -278,7 +278,7 @@ resource_done:
   FileClose $1
   StrCmp $2 "ZHub 1.0.3-preview for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.1.3 for Windows 10/11 x64$\r$\n" confirm
-  StrCmp $2 "ZHub 1.5.0 for Windows 10/11 x64$\r$\n" confirm
+  StrCmp $2 "ZHub 1.5.1 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.4.6 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.4.5 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.4.4 for Windows 10/11 x64$\r$\n" confirm
@@ -297,7 +297,7 @@ resource_done:
   StrCmp $2 "ZHub 1.1 for Windows 10/11 x64$\r$\n" confirm
   StrCmp $2 "ZHub 1.0.3-preview for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.1.3 for Windows 10/11 x64$\n" confirm
-  StrCmp $2 "ZHub 1.5.0 for Windows 10/11 x64$\n" confirm
+  StrCmp $2 "ZHub 1.5.1 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.4.6 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.4.5 for Windows 10/11 x64$\n" confirm
   StrCmp $2 "ZHub 1.4.4 for Windows 10/11 x64$\n" confirm
@@ -421,8 +421,8 @@ install_runtime:
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   Delete "$SMPROGRAMS\Маршрутизация.lnk"
   CreateShortCut "$SMPROGRAMS\ZHub.lnk" "$INSTDIR\zhub.exe"
-  WriteRegStr HKCU "${ARP}" "DisplayName" "ZHub 1.5.0"
-  WriteRegStr HKCU "${ARP}" "DisplayVersion" "1.5.0"
+  WriteRegStr HKCU "${ARP}" "DisplayName" "ZHub 1.5.1"
+  WriteRegStr HKCU "${ARP}" "DisplayVersion" "1.5.1"
   WriteRegStr HKCU "${ARP}" "DisplayIcon" "$INSTDIR\zhub.exe"
   WriteRegStr HKCU "${ARP}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${ARP}" "UninstallString" '"$INSTDIR\Uninstall.exe"'

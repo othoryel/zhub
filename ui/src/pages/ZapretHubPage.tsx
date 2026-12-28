@@ -1,7 +1,6 @@
-import { FlaskConical, Layers, SlidersHorizontal } from 'lucide-react';
+import { Layers, SlidersHorizontal } from 'lucide-react';
 import { PageHeader, StatusBadge, Tabs, type TabItem } from '../components/ui';
 import { useZhubStore, type ZapretTabId } from '../store';
-import { GamesPage } from './GamesPage';
 import { StrategiesPage } from './StrategiesPage';
 import { ZapretConfigPage } from './ZapretConfigPage';
 
@@ -35,16 +34,6 @@ export function ZapretHubPage({
       count: state.strategies.length,
     },
     {
-      id: 'fixes',
-      label: ru ? 'Фиксы' : 'Fixes',
-      icon: FlaskConical,
-      badge: (
-        <span className="px-1.5 py-0.5 rounded-[var(--tag-radius)] bg-[var(--status-warn-soft)] text-[var(--status-warn)] text-[10.5px] font-medium leading-none">
-          Beta
-        </span>
-      ),
-    },
-    {
       id: 'config',
       label: ru ? 'Конфигуратор' : 'Configurator',
       icon: SlidersHorizontal,
@@ -57,8 +46,8 @@ export function ZapretHubPage({
         title="Zapret"
         subtitle={
           ru
-            ? 'Подбор рабочих стратегий, точечные фиксы для игр и сервисов и ручная настройка параметров.'
-            : 'Find working bypass strategies, toggle service fixes, and fine-tune Zapret parameters.'
+            ? 'Подбор стратегий и ручная настройка Zapret.'
+            : 'Find working strategies and fine-tune Zapret settings.'
         }
         badge={
           <StatusBadge
@@ -86,8 +75,6 @@ export function ZapretHubPage({
       <div>
         {zapretTab === 'strategies' ? (
           <StrategiesPage embedded onOpenConfig={onOpenStrategyConfig} />
-        ) : zapretTab === 'fixes' ? (
-          <GamesPage embedded />
         ) : (
           <ZapretConfigPage
             embedded

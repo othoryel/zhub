@@ -172,6 +172,19 @@ impl AppManager {
             (st.game_settings.clone(), st.custom_domains.clone())
         };
 
+        let edited = (
+            patch.game_filter_mode.is_some() || patch.game_profile.is_some(),
+            patch.game_filter_udp_ports.is_some(),
+            patch.ipset_mode.is_some() || patch.game_profile.is_some(),
+            patch.active_game_udp_fake.is_some() || patch.game_profile.is_some(),
+            patch.active_discord_udp_fake.is_some(),
+        );
+        if let Some(names) = patch.excluded_processes {
+            if names.len() > 64 {
+                return Err(ZhubError::validation("excluded_processes", "Maximum 64 processes"));
+            }
+            next_settings.excluded_processes = game_fixes::process_names(&names)?;
+        }
         if let Some(mode) = patch.game_filter_mode {
             let norm = mode.trim().to_ascii_lowercase();
             if !matches!(norm.as_str(), "disabled" | "all" | "tcp" | "udp") {
@@ -225,7 +238,10 @@ impl AppManager {
             next_settings.game_profile = norm.clone();
             if let Some((_, recommended_fake)) = game_fixes::game_profile_spec(&norm) {
                 next_settings.active_game_udp_fake = recommended_fake.to_string();
-                if next_settings.game_filter_mode == "disabled" {
+                if next_settings.ipset_mode == "none" {
+                    next_settings.ipset_mode = "loaded".into();
+                }
+                if matches!(next_settings.game_filter_mode.as_str(), "disabled" | "tcp") {
                     next_settings.game_filter_mode = "all".to_string();
                 }
             }
@@ -240,6 +256,8 @@ impl AppManager {
                 .filter(|id| valid_ids.contains(id))
                 .collect();
         }
+        let bypass_changed = patch.custom_game_ips.is_some();
+        let excludes_changed = patch.custom_game_exclude_ips.is_some();
         if let Some(ips) = patch.custom_game_ips {
             let mut normalized = Vec::with_capacity(ips.len());
             for raw in ips {
@@ -255,6 +273,33 @@ impl AppManager {
             next_settings.custom_game_exclude_ips = dedup_strings(normalized);
         }
 
+        if excludes_changed {
+            next_settings.custom_game_ips.retain(|ip| !next_settings.custom_game_exclude_ips.contains(ip));
+        } else if bypass_changed {
+            next_settings.custom_game_exclude_ips.retain(|ip| !next_settings.custom_game_ips.contains(ip));
+        }
+        if bypass_changed || excludes_changed {
+            next_settings.server_ports.retain(|ip, _| next_settings.custom_game_ips.contains(ip));
+            rebuild_tuning(&mut next_settings);
+        }
+        if let Some(base) = &mut next_settings.manual_tuning {
+            macro_rules! remember {
+                ($changed:expr, $field:ident) => {
+                    if $changed {
+                        base.$field = next_settings.$field.clone();
+                        let name = stringify!($field).to_string();
+                        if !next_settings.manual_overrides.contains(&name) {
+                            next_settings.manual_overrides.push(name);
+                        }
+                    }
+                };
+            }
+            remember!(edited.0, game_filter_mode);
+            remember!(edited.1, game_filter_udp_ports);
+            remember!(edited.2, ipset_mode);
+            remember!(edited.3, active_game_udp_fake);
+            remember!(edited.4, active_discord_udp_fake);
+        }
         let updated = self.commit_game_settings(next_settings, &custom_domains, |st| {
             let next_settings = st.game_settings.clone();
             push_history(
@@ -305,56 +350,13 @@ impl AppManager {
             if !next_settings.enabled_fixes.contains(&fix.id) {
                 next_settings.enabled_fixes.push(fix.id.clone());
             }
-            if apply_recommended {
-                if fix.kind == "bypass" {
-                    if let Some(ref gf) = fix.recommended_game_filter {
-                        next_settings.game_filter_mode =
-                            match (next_settings.game_filter_mode.as_str(), gf.as_str()) {
-                                ("all", _) | (_, "all") => "all".to_string(),
-                                ("tcp", "udp") | ("udp", "tcp") => "all".to_string(),
-                                ("disabled", rec) => rec.to_string(),
-                                (cur, _) => cur.to_string(),
-                            };
-                    }
-                    if let Some(ref udp) = fix.recommended_udp_ports {
-                        next_settings.game_filter_udp_ports = udp.clone();
-                    }
-                    if let Some(ref ipset) = fix.recommended_ipset_mode {
-                        next_settings.ipset_mode =
-                            match (next_settings.ipset_mode.as_str(), ipset.as_str()) {
-                                ("any", _) | (_, "any") => "any".to_string(),
-                                ("none", rec) => rec.to_string(),
-                                (cur, _) => cur.to_string(),
-                            };
-                    }
-                    if let Some(ref fake) = fix.recommended_udp_fake {
-                        if fix.id == "discord_voice_fix" {
-                            next_settings.active_discord_udp_fake = fake.clone();
-                        } else {
-                            next_settings.active_game_udp_fake = fake.clone();
-                        }
-                    }
-                } else {
-                    // Exclude fixes only disable GameFilter / IPSet if no bypass fixes remain enabled
-                    let has_bypass_enabled = next_settings.enabled_fixes.iter().any(|eid| {
-                        catalog
-                            .iter()
-                            .any(|item| item.id == *eid && item.kind == "bypass")
-                    });
-                    if !has_bypass_enabled {
-                        if let Some(ref gf) = fix.recommended_game_filter {
-                            next_settings.game_filter_mode = gf.clone();
-                        }
-                        if let Some(ref ipset) = fix.recommended_ipset_mode {
-                            next_settings.ipset_mode = ipset.clone();
-                        }
-                    }
-                }
-            }
         } else {
             next_settings.enabled_fixes.retain(|id| id != &fix.id);
         }
 
+        if apply_recommended || !enabled {
+            rebuild_tuning(&mut next_settings);
+        }
         let updated = self.commit_game_settings(next_settings, &custom_domains, |st| {
             push_history(
                 st,
@@ -394,6 +396,9 @@ impl AppManager {
             (st.game_settings.clone(), st.custom_domains.clone())
         };
         next_settings.ipset_mode = "loaded".to_string();
+        if let Some(base) = &mut next_settings.manual_tuning {
+            base.ipset_mode = "loaded".into();
+        }
         next_settings.ipset_updated_at = Some(now_unix_secs());
 
         let updated = match self.commit_game_settings(next_settings, &custom_domains, |st| {
@@ -562,15 +567,20 @@ impl AppManager {
         };
 
         if mode_norm == "bypass" {
+            let port = game_fixes::parse_game_server_address(&address).map(|p| p.1).unwrap_or(27015);
+            next_settings.server_ports.insert(cidr.clone(), port);
+            next_settings.custom_game_exclude_ips.retain(|v| v != &cidr);
             if !next_settings.custom_game_ips.contains(&cidr) {
                 next_settings.custom_game_ips.push(cidr.clone());
             }
-            if next_settings.ipset_mode == "none" {
-                next_settings.ipset_mode = "loaded".to_string();
+        } else {
+            next_settings.custom_game_ips.retain(|v| v != &cidr);
+            next_settings.server_ports.remove(&cidr);
+            if !next_settings.custom_game_exclude_ips.contains(&cidr) {
+                next_settings.custom_game_exclude_ips.push(cidr.clone());
             }
-        } else if !next_settings.custom_game_exclude_ips.contains(&cidr) {
-            next_settings.custom_game_exclude_ips.push(cidr.clone());
         }
+        rebuild_tuning(&mut next_settings);
 
         let updated = self.commit_game_settings(next_settings, &custom_domains, |st| {
             push_history(
@@ -619,6 +629,8 @@ impl AppManager {
             entry != &trimmed && normalized_alt.as_deref() != Some(entry.as_str())
         });
 
+        next_settings.server_ports.retain(|ip, _| next_settings.custom_game_ips.contains(ip));
+        rebuild_tuning(&mut next_settings);
         let updated = self.commit_game_settings(next_settings, &custom_domains, |st| {
             push_history(
                 st,
@@ -1104,6 +1116,11 @@ impl AppManager {
                 let mut rules = self.state.read().expect("state lock").domain_rules.clone();
                 rules.retain(|r| r.source != crate::twitch_1080p::TWITCH_DOMAIN_RULE_SOURCE);
                 for domain in &active_domains {
+                    if rules.iter().any(|r| r.domain_suffix.eq_ignore_ascii_case(domain) && r.route != "vpn") {
+                        return Err(ZhubError::validation("domain_rules", format!(
+                            "Маршрутизация → Домены: {domain} уже направлен мимо VPN. Измените ручное правило."
+                        )));
+                    }
                     if !rules.iter().any(|r| r.domain_suffix.eq_ignore_ascii_case(domain)) {
                         rules.push(DomainRouteRule {
                             domain_suffix: (*domain).to_string(),
@@ -1323,6 +1340,8 @@ impl AppManager {
             (st.game_settings.clone(), st.custom_domains.clone())
         };
 
+        next_settings.manual_tuning = None;
+        next_settings.manual_overrides.clear();
         match scenario_norm.as_str() {
             "all_games" => {
                 next_settings.game_filter_mode = "all".to_string();
@@ -1353,6 +1372,10 @@ impl AppManager {
                 next_settings.ipset_mode = "none".to_string();
                 next_settings.game_profile = "default".to_string();
                 next_settings.enabled_fixes.clear();
+                next_settings.custom_game_ips.clear();
+                next_settings.custom_game_exclude_ips.clear();
+                next_settings.server_ports.clear();
+                next_settings.excluded_processes.clear();
                 next_settings.active_game_udp_fake = "ACTIVE_GAME_UDP.bin".to_string();
                 next_settings.active_discord_udp_fake = "ACTIVE_DISCORD_UDP.bin".into();
                 next_settings.youtube_ws_mode = "disabled".into();
@@ -1796,4 +1819,86 @@ impl AppManager {
         Ok(result)
     }
 
+}
+
+// Recalculate shared settings from the user's saved values, never from another
+// preset's output. Explicit edits made while fixes are active take precedence.
+fn rebuild_tuning(next_settings: &mut GameSettings) {
+    let catalog = game_fixes::builtin_game_fixes();
+    let base = next_settings.manual_tuning.get_or_insert_with(|| crate::GameTuning {
+        game_filter_mode: next_settings.game_filter_mode.clone(),
+        game_filter_udp_ports: next_settings.game_filter_udp_ports.clone(),
+        ipset_mode: next_settings.ipset_mode.clone(),
+        active_game_udp_fake: next_settings.active_game_udp_fake.clone(),
+        active_discord_udp_fake: next_settings.active_discord_udp_fake.clone(),
+    }).clone();
+    next_settings.game_filter_mode = base.game_filter_mode.clone();
+    next_settings.game_filter_udp_ports = base.game_filter_udp_ports.clone();
+    next_settings.ipset_mode = base.ipset_mode.clone();
+    next_settings.active_game_udp_fake = base.active_game_udp_fake.clone();
+    next_settings.active_discord_udp_fake = base.active_discord_udp_fake.clone();
+    for id in &next_settings.enabled_fixes {
+        let Some(fix) = catalog.iter().find(|f| f.id == *id) else { continue; };
+        if fix.kind == "bypass" {
+            if let Some(ref gf) = fix.recommended_game_filter {
+                next_settings.game_filter_mode =
+                    match (next_settings.game_filter_mode.as_str(), gf.as_str()) {
+                        ("all", _) | (_, "all") => "all".to_string(),
+                        ("tcp", "udp") | ("udp", "tcp") => "all".to_string(),
+                        ("disabled", rec) => rec.to_string(),
+                        (cur, _) => cur.to_string(),
+                    };
+            }
+            if let Some(ref udp) = fix.recommended_udp_ports {
+                next_settings.game_filter_udp_ports = udp.clone();
+            }
+            if let Some(ref ipset) = fix.recommended_ipset_mode {
+                next_settings.ipset_mode =
+                    match (next_settings.ipset_mode.as_str(), ipset.as_str()) {
+                        ("any", _) | (_, "any") => "any".to_string(),
+                        ("none", rec) => rec.to_string(),
+                        (cur, _) => cur.to_string(),
+                    };
+            }
+            if let Some(ref fake) = fix.recommended_udp_fake {
+                if fix.id == "discord_voice_fix" {
+                    next_settings.active_discord_udp_fake = fake.clone();
+                } else {
+                    next_settings.active_game_udp_fake = fake.clone();
+                }
+            }
+        } else {
+            // Exclude fixes only disable GameFilter / IPSet if no bypass fixes remain enabled
+            let has_bypass_enabled = next_settings.enabled_fixes.iter().any(|eid| {
+                catalog
+                    .iter()
+                    .any(|item| item.id == *eid && item.kind == "bypass")
+            });
+            if !has_bypass_enabled {
+                if let Some(ref gf) = fix.recommended_game_filter {
+                    next_settings.game_filter_mode = gf.clone();
+                }
+                if let Some(ref ipset) = fix.recommended_ipset_mode {
+                    next_settings.ipset_mode = ipset.clone();
+                }
+            }
+        }
+    }
+    for field in &next_settings.manual_overrides {
+        match field.as_str() {
+            "game_filter_mode" => next_settings.game_filter_mode = base.game_filter_mode.clone(),
+            "game_filter_udp_ports" => next_settings.game_filter_udp_ports = base.game_filter_udp_ports.clone(),
+            "ipset_mode" => next_settings.ipset_mode = base.ipset_mode.clone(),
+            "active_game_udp_fake" => next_settings.active_game_udp_fake = base.active_game_udp_fake.clone(),
+            "active_discord_udp_fake" => next_settings.active_discord_udp_fake = base.active_discord_udp_fake.clone(),
+            _ => {}
+        }
+    }
+    if !next_settings.custom_game_ips.is_empty() && next_settings.ipset_mode == "none" {
+        next_settings.ipset_mode = "loaded".into();
+    }
+    if next_settings.enabled_fixes.is_empty() && next_settings.custom_game_ips.is_empty() {
+        next_settings.manual_tuning = None;
+        next_settings.manual_overrides.clear();
+    }
 }

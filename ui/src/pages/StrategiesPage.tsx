@@ -1,3 +1,4 @@
+import { browseLocalFile } from '../utils/localFile';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -801,7 +802,7 @@ export function StrategiesPage({ embedded = false, onOpenConfig }: StrategiesPag
                 />
                 <button
                   type="button"
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => void browseLocalFile('strategy', fileInputRef.current, lang === 'ru', readImportFile, setImportError)}
                   className="btn-secondary !min-h-[32px] !px-3 !text-[12.5px] shrink-0"
                 >
                   <FileUp className="w-3.5 h-3.5 text-[var(--text-secondary)]" strokeWidth={1.6} />
