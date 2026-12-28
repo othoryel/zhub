@@ -1,0 +1,71 @@
+name: Build and publish release assets
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: zhub-linux-x64
+            archive: ZHub-Linux-x86_64.tar.gz
+          - os: windows-latest
+            artifact: zhub-windows-x64
+            archive: ZHub-Windows-x86_64.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Install UI dependencies
+        run: npm --prefix ui ci
+      - name: Build UI
+        run: npm --prefix ui run build
+      - name: Build binaries
+        run: cargo build --release --locked -p zhub-tauri -p zhub-daemon --features zhub-tauri/custom-protocol
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p ZHub/bin
+          install -m755 target/release/{zhub,zhub-daemon,tg-ws-proxy} ZHub/bin/
+          cp -r ui/dist ZHub/ui
+          tar -czf ZHub-Linux-x86_64.tar.gz ZHub
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path target/release/zhub.exe,target/release/zhub-daemon.exe,target/release/tg-ws-proxy.exe,ui/dist -DestinationPath ZHub-Windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.ref_name }}" assets/* --repo "${{ github.repository }}" --clobber
