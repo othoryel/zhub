@@ -216,8 +216,11 @@ export function HomePage() {
     // Keep an explicitly selected profile even when the requested mode is
     // incompatible. Filtering it out would silently change the VPN peer.
     const list = state.profiles;
+    const preferred = both
+      ? [selectedCombined, state.combined_profile, state.active_profile, selectedVpnId]
+      : [selectedVpnId, state.active_profile, selectedCombined, state.combined_profile];
     return (
-      [state.active_profile, selectedVpnId, selectedCombined, state.combined_profile]
+      preferred
         .map((id) => list.find((p) => p.id === id))
         .find(Boolean) ?? (both ? compatible[0] ?? list[0] : list[0])
     );
