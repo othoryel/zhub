@@ -12,6 +12,7 @@ export interface SelectOption {
 export interface SelectProps {
   value: string;
   onChange: (value: string) => void;
+  onOpen?: () => void | Promise<void>;
   options: SelectOption[];
   renderMenu?: (choose: (value: string) => void) => React.ReactNode;
   placeholder?: string;
@@ -34,6 +35,7 @@ interface MenuPosition {
 export function Select({
   value,
   onChange,
+  onOpen,
   options,
   renderMenu,
   placeholder = 'Select…',
@@ -51,6 +53,12 @@ export function Select({
   const menuRef = useRef<HTMLDivElement | null>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const listboxId = useId();
+
+  const openMenu = () => {
+    if (disabled) return;
+    setOpen(true);
+    void onOpen?.();
+  };
 
   const selected = useMemo(
     () => options.find((opt) => opt.value === value) ?? null,
@@ -166,7 +174,7 @@ export function Select({
     if (!open) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
-        setOpen(true);
+        openMenu();
       }
       return;
     }
@@ -220,7 +228,10 @@ export function Select({
           !renderMenu && open && activeIndex >= 0 ? `${listboxId}-opt-${activeIndex}` : undefined
         }
         aria-label={ariaLabel}
-        onClick={() => !disabled && setOpen((v) => !v)}
+        onClick={() => {
+          if (open) setOpen(false);
+          else openMenu();
+        }}
         onKeyDown={handleKeyDown}
         className={`w-full min-h-[38px] py-1.5 px-3 text-[13.5px] leading-[1.45] flex items-center justify-between gap-2 rounded-[var(--control-radius)] border bg-[var(--bg-input)] text-[var(--text-primary)] text-left transition-[border-color,box-shadow] duration-[140ms] ease-[var(--ease-out)] focus-visible:outline-none focus-visible:shadow-[var(--focus-ring)] ${
           open

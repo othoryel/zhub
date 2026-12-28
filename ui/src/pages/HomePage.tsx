@@ -1,5 +1,5 @@
 import { isGeneratedWarp, warpStatus } from '../utils/warpStatus';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   ChevronRight,
@@ -15,7 +15,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { openExternalUrl } from '../api';
+import { api, openExternalUrl } from '../api';
 import { PowerDial } from '../components/PowerDial';
 import { ScanMonitor } from '../components/ScanMonitor';
 import { Select, type SelectOption } from '../components/Select';
@@ -38,7 +38,7 @@ import {
   type ResolvedLang,
 } from '../i18n';
 import { useZhubStore } from '../store';
-import type { ProbeResult } from '../types';
+import type { AppState, ProbeResult } from '../types';
 import {
   isRedirectProbe,
   summarizeServiceProbes,
@@ -97,6 +97,7 @@ export function HomePage() {
   const connectCombined = useZhubStore((s) => s.connectCombined);
   const selectedCombined = useZhubStore((s) => s.combinedChoice);
   const selectCombinedProfile = useZhubStore((s) => s.selectCombinedProfile);
+  const applyState = useZhubStore((s) => s.applyState);
 
   const [selectedVpnId, setSelectedVpnId] = useState<string>('');
   const [switchingMode, setSwitchingMode] = useState(false);
@@ -104,13 +105,61 @@ export function HomePage() {
   const [checking, setChecking] = useState(false);
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const profileRefreshInFlight = useRef<Promise<void> | null>(null);
+  const profileRefreshSequence = useRef(0);
 
-  // The local fallback is intentionally reset on each page mount. The profile
-  // list is hydrated from the daemon and an old in-memory ID must not override
-  // the current selection shown by the dropdown.
+  const synchronizeProfileSelection = useCallback((next: AppState) => {
+    const profiles = next.profiles ?? [];
+    const ids = new Set(profiles.map((profile) => profile.id));
+    const currentChoice = useZhubStore.getState().combinedChoice;
+    const active = (next.mode === 'vpn' || next.mode === 'combined') && ids.has(next.active_profile ?? '')
+      ? next.active_profile
+      : null;
+    const fallback = [
+      active,
+      ids.has(currentChoice) ? currentChoice : null,
+      ids.has(next.combined_profile ?? '') ? next.combined_profile : null,
+      profiles.find((profile) => acceptsCombined(profile.kind, profile.native_only))?.id,
+      profiles[0]?.id,
+    ].find((id): id is string => Boolean(id && ids.has(id)));
+
+    if (currentChoice !== (fallback ?? '')) {
+      selectCombinedProfile(fallback ?? '');
+    }
+    setSelectedVpnId((previous) => {
+      if (active) return active;
+      if (previous && ids.has(previous)) return previous;
+      return fallback ?? '';
+    });
+  }, [selectCombinedProfile]);
+
+  const refreshVpnProfiles = useCallback(async () => {
+    if (profileRefreshInFlight.current) return profileRefreshInFlight.current;
+    const sequence = ++profileRefreshSequence.current;
+    const task = (async () => {
+      try {
+        const latest = await api.getState();
+        applyState(latest);
+        synchronizeProfileSelection(latest);
+      } catch {
+        // Keep the last known list when the daemon is briefly unavailable.
+      } finally {
+        if (profileRefreshSequence.current === sequence) {
+          profileRefreshInFlight.current = null;
+        }
+      }
+    })();
+    profileRefreshInFlight.current = task;
+    return task;
+  }, [applyState, synchronizeProfileSelection]);
+
   useEffect(() => {
-    setSelectedVpnId('');
-  }, []);
+    void refreshVpnProfiles();
+  }, [refreshVpnProfiles]);
+
+  useEffect(() => {
+    if (state) synchronizeProfileSelection(state);
+  }, [state?.revision, state?.mode, state?.active_profile, state?.profiles, synchronizeProfileSelection]);
 
   const windowPaused = useZhubStore((s) => s.windowPaused);
   useEffect(() => {
@@ -627,6 +676,7 @@ export function HomePage() {
                         />
                       )}
                       onChange={chooseServer}
+                      onOpen={refreshVpnProfiles}
                       disabled={isBusy}
                       ariaLabel={t(lang, 'home.selectVpnServer')}
                     />
