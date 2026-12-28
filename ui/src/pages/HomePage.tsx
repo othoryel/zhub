@@ -105,6 +105,13 @@ export function HomePage() {
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
+  // The local fallback is intentionally reset on each page mount. The profile
+  // list is hydrated from the daemon and an old in-memory ID must not override
+  // the current selection shown by the dropdown.
+  useEffect(() => {
+    setSelectedVpnId('');
+  }, []);
+
   const windowPaused = useZhubStore((s) => s.windowPaused);
   useEffect(() => {
     if (windowPaused) return;
