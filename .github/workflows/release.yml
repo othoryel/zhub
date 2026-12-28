@@ -18,7 +18,7 @@ jobs:
             archive: ZHub-Linux-x86_64.tar.gz
           - os: windows-latest
             artifact: zhub-windows-x64
-            archive: ZHub-Windows-x86_64.zip
+            archive: ZHub-1.5.1-Setup-x64.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -50,7 +50,12 @@ jobs:
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path target/release/zhub.exe,target/release/zhub-daemon.exe,target/release/tg-ws-proxy.exe,ui/dist -DestinationPath ZHub-Windows-x86_64.zip
+        run: |
+          choco install nsis --no-progress -y
+          $portable = Join-Path $PWD 'ZHub-1.5.1-Portable.zip'
+          ./packaging/windows/Build-WindowsPortable.ps1 -OutputPath $portable -Makensis 'C:\Program Files (x86)\NSIS\makensis.exe'
+          $hash = (Get-FileHash $portable -Algorithm SHA256).Hash
+          ./packaging/windows/Build-WindowsSetup.ps1 -PortableZip $portable -ExpectedPortableSHA256 $hash -OutputPath (Join-Path $PWD 'ZHub-1.5.1-Setup-x64.exe') -Makensis 'C:\Program Files (x86)\NSIS\makensis.exe'
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
