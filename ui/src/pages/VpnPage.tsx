@@ -41,8 +41,18 @@ import type { VpnProfileSummary } from '../types';
 
 type SortMode = 'source' | 'ping';
 
-export function chooseVpnAction(_kind: string | undefined, mode: string, explicitVpnOnly: boolean): 'vpn' | 'combined' {
-  return !explicitVpnOnly && (mode === 'zapret' || mode === 'combined')
+export function chooseVpnAction(
+  kind: string | undefined,
+  nativeOnlyOrMode: boolean | null | string | undefined,
+  modeOrExplicit: string | boolean,
+  explicitVpnOnly?: boolean,
+): 'vpn' | 'combined' {
+  // Keep the old three-argument helper contract for existing integrations and tests.
+  const legacy = typeof modeOrExplicit === 'boolean';
+  const nativeOnly = legacy ? undefined : nativeOnlyOrMode as boolean | null | undefined;
+  const mode = (legacy ? nativeOnlyOrMode : modeOrExplicit) as string;
+  const explicit = legacy ? modeOrExplicit : Boolean(explicitVpnOnly);
+  return !explicit && (legacy || acceptsCombined(kind ?? '', nativeOnly)) && (mode === 'zapret' || mode === 'combined')
     ? 'combined' : 'vpn';
 }
 
@@ -537,7 +547,7 @@ export function VpnPage({ defaultExpanded = false }: { defaultExpanded?: boolean
       const prof = state.profiles.find((p) => p.id === id);
       if (isConnected) {
         await setMode(state?.mode==='combined' ? 'zapret' : 'off');
-      } else if (chooseVpnAction(prof?.kind, state.mode, explicitVpnOnly) === 'combined') {
+      } else if (chooseVpnAction(prof?.kind, prof?.native_only, state.mode, explicitVpnOnly) === 'combined') {
         await connectCombined(id);
       } else {
         await connectVpn(id);
