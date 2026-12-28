@@ -218,7 +218,7 @@ export function HomePage() {
     const list = state.profiles;
     const preferred = both
       ? [selectedCombined, state.combined_profile, state.active_profile, selectedVpnId]
-      : [selectedVpnId, state.active_profile, selectedCombined, state.combined_profile];
+      : [selectedCombined, selectedVpnId, state.active_profile, state.combined_profile];
     return (
       preferred
         .map((id) => list.find((p) => p.id === id))
