@@ -449,6 +449,44 @@ pub(crate) fn wait_for_interface_removed(alias_target: &str, max_wait: Duration)
     }
 }
 
+/// Remove a stale, down ZHub Wintun adapter after the owning sing-box process
+/// has stopped. Wintun can leave the persistent adapter registered while its
+/// device handle is gone, which makes the next sing-box start fail with
+/// "Cannot create a file when that file already exists".
+#[cfg(all(windows, not(test)))]
+pub(crate) fn remove_stale_tun_adapter(alias_target: &str) {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+    const IF_OPER_STATUS_UP: i32 = 1;
+    const MEDIA_CONNECT_STATE_CONNECTED: i32 = 1;
+    let mut present = false;
+    let mut active = false;
+    unsafe {
+        let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table) == 0 && !table.is_null() {
+            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+            for row in rows {
+                let alias = String::from_utf16_lossy(&row.Alias);
+                if alias.trim_end_matches('\0').trim().eq_ignore_ascii_case(alias_target) {
+                    present = true;
+                    active = row.OperStatus == IF_OPER_STATUS_UP
+                        || row.MediaConnectState == MEDIA_CONNECT_STATE_CONNECTED;
+                    break;
+                }
+            }
+            FreeMibTable(table.cast());
+        }
+    }
+    if present && !active {
+        let _ = Command::new("netsh")
+            .args(["interface", "delete", "interface", &format!("name={alias_target}")])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 /// Returns the OS loopback interface name for sing-box `bind_interface` so
 /// local `127.0.0.1` outbounds/endpoints bypass `auto_detect_interface`.
 pub(crate) fn loopback_interface_name() -> Option<String> {

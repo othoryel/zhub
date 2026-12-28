@@ -1623,6 +1623,7 @@ pub fn start_vpn_process(
             // Ensure no leftover zh-tun adapter or route is still tearing down
             // before spawning a new sing-box instance.
             super::wait_for_interface_removed("zh-tun", Duration::from_millis(2000));
+            super::remove_stale_tun_adapter("zh-tun");
 
             cmd.creation_flags(CREATE_NO_WINDOW);
             let mut child = cmd.spawn().map_err(|e| {
