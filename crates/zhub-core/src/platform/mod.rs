@@ -476,7 +476,10 @@ pub(crate) fn remove_stale_tun_adapter(alias_target: &str) {
             FreeMibTable(table.cast());
         }
     }
-    if present && !active {
+    // IP Helper can miss an orphaned Wintun device while netsh still knows it.
+    // The alias is ZHub-owned, and wait_for_interface_removed already gave any
+    // previous owner time to exit, so this fallback is safe and idempotent.
+    if present && !active || !present {
         let _ = Command::new("netsh")
             .args(["interface", "delete", "interface", &format!("name={alias_target}")])
             .creation_flags(CREATE_NO_WINDOW)
