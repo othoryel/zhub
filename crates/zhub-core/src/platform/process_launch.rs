@@ -1696,11 +1696,13 @@ pub fn start_vpn_process(
 }
 
 pub fn stop_vpn_process(guard: &mut Option<VpnProcessGuard>) -> ZhubResult<()> {
-    if let Some(g) = guard.as_mut() {
-        g.stop_awg()?;
-    }
+    // Always consume the guard, even when native AWG cleanup reports an
+    // error.  Dropping the guard is what terminates sing-box and releases its
+    // Wintun adapter.  Returning early here used to leave the child and
+    // `zh-tun` alive after a failed startup/rollback.
+    let result = guard.as_mut().map_or(Ok(()), VpnProcessGuard::stop_awg);
     *guard = None;
-    Ok(())
+    result
 }
 
 pub(crate) fn format_hostlist(domains: &[String]) -> String {

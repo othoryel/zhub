@@ -1416,7 +1416,21 @@ impl AppManager {
 
     async fn drop_vpn_guard_async(&self) {
         if let Some(guard) = self.vpn_guard.lock().await.take() {
-            let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut slot = Some(guard);
+                let _ = platform::stop_vpn_process(&mut slot);
+                // `stop_vpn_process` consumes the guard even when native AWG
+                // teardown fails, so the child cannot survive rollback.
+            }).await;
+        }
+        // Wintun may release asynchronously after the child exits.  Wait for
+        // it before the next launch and remove only a disconnected stale
+        // adapter.  This prevents the next attempt from inheriting a live
+        // `zh-tun` left by a failed startup.
+        #[cfg(windows)]
+        {
+            platform::wait_for_interface_removed("zh-tun", std::time::Duration::from_secs(5));
+            platform::remove_stale_tun_adapter("zh-tun");
         }
     }
 

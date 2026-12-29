@@ -375,6 +375,12 @@ pub(crate) fn wait_for_interface_removed(_: &str, _: Duration) {
     TUN_RELEASE_WAIT_CALLS.with(|calls| calls.set(calls.get() + 1));
 }
 
+#[cfg(all(windows, test))]
+pub(crate) fn remove_stale_tun_adapter(_: &str) {
+    // Platform cleanup is covered by the real Windows integration path.  Unit
+    // tests must not inspect or mutate the host's network adapters.
+}
+
 /// Wait for a Wintun interface alias (e.g. "zh-tun") to go Down AND for any
 /// IPv4/IPv6 routes referencing its LUID to disappear after killing sing-box so
 /// an immediate reconnect doesn't hit "interface already exists" or bind
