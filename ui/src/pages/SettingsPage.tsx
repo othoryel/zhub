@@ -222,10 +222,12 @@ export function SettingsPage() {
     : localMethod === 'manual' ? (ru ? 'Обновите эту копию вручную.' : 'Update this copy manually.')
     : localMethod === 'missing_pkexec' ? (ru ? 'Для обновлений из приложения установите pkexec и перезапустите ZHub.' : 'Install pkexec to enable in-app updates. Restart ZHub afterwards.')
     : null;
-  const onZHubRelease = async () => {
-    if (canInstallZHub) { showUpdate(); return; }
-    try { await openExternalUrl(officialReleasePage(state.updates)); }
-    catch (e) { showToast(t(lang, 'toast.errorPrefix', { msg: String(e) }), 'error'); }
+  const onZHubRelease = () => {
+    if (canInstallZHub) showUpdate();
+    else {
+      try { void openExternalUrl(officialReleasePage(state.updates)); }
+      catch (e) { showToast(t(lang, 'toast.errorPrefix', { msg: String(e) }), 'error'); }
+    }
   };
   const zhubActionLabel = canInstallZHub ? (ru ? 'Обновить ZHub' : 'Update ZHub') : (ru ? 'Открыть выпуск' : 'Open release');
 

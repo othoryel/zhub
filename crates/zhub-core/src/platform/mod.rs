@@ -449,16 +449,31 @@ pub(crate) fn wait_for_interface_removed(alias_target: &str, max_wait: Duration)
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn is_stale_wintun_instance(alias: &str, alias_target: &str, pnp_id: &str) -> bool {
+    let trimmed_pnp = pnp_id.trim();
+    alias.trim().eq_ignore_ascii_case(alias_target)
+        && trimmed_pnp.len() > 11
+        && trimmed_pnp
+            .get(..11)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SWD\\Wintun\\"))
+}
+
 /// Remove a stale, down ZHub Wintun adapter after the owning sing-box process
-/// has stopped. Wintun can leave the persistent adapter registered while its
-/// device handle is gone, which makes the next sing-box start fail with
-/// "Cannot create a file when that file already exists".
+/// has stopped. Wintun can leave a disconnected PnP device registered under
+/// the `zh-tun` alias while its handle is gone, which makes the next sing-box
+/// start fail with "Cannot create a file when that file already exists".
 #[cfg(all(windows, not(test)))]
 pub(crate) fn remove_stale_tun_adapter(alias_target: &str) {
     use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+    use winreg::RegKey;
+
     const IF_OPER_STATUS_UP: i32 = 1;
     const MEDIA_CONNECT_STATE_CONNECTED: i32 = 1;
-    let mut present = false;
+    const NET_CLASS_KEY: &str =
+        r"SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}";
+
     let mut active = false;
     unsafe {
         let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
@@ -466,27 +481,70 @@ pub(crate) fn remove_stale_tun_adapter(alias_target: &str) {
             let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
             for row in rows {
                 let alias = String::from_utf16_lossy(&row.Alias);
-                if alias.trim_end_matches('\0').trim().eq_ignore_ascii_case(alias_target) {
-                    present = true;
-                    active = row.OperStatus == IF_OPER_STATUS_UP
-                        || row.MediaConnectState == MEDIA_CONNECT_STATE_CONNECTED;
+                if alias.trim_end_matches('\0').trim().eq_ignore_ascii_case(alias_target)
+                    && (row.OperStatus == IF_OPER_STATUS_UP
+                        || row.MediaConnectState == MEDIA_CONNECT_STATE_CONNECTED)
+                {
+                    active = true;
                     break;
                 }
             }
             FreeMibTable(table.cast());
         }
     }
-    // IP Helper can miss an orphaned Wintun device while netsh still knows it.
-    // The alias is ZHub-owned, and wait_for_interface_removed already gave any
-    // previous owner time to exit, so this fallback is safe and idempotent.
-    if present && !active || !present {
-        let _ = Command::new("netsh")
-            .args(["interface", "delete", "interface", &format!("name={alias_target}")])
+    if active {
+        return;
+    }
+
+    let mut stale_pnp_ids: Vec<String> = Vec::new();
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    if let Ok(net_class) = hklm.open_subkey_with_flags(NET_CLASS_KEY, KEY_READ) {
+        for subkey_name in net_class.enum_keys().flatten() {
+            let conn_path = format!("{subkey_name}\\Connection");
+            let Ok(conn) = net_class.open_subkey_with_flags(&conn_path, KEY_READ) else {
+                continue;
+            };
+            let Ok(name) = conn.get_value::<String, _>("Name") else {
+                continue;
+            };
+            let Ok(pnp_id) = conn.get_value::<String, _>("PnPInstanceId") else {
+                continue;
+            };
+            if is_stale_wintun_instance(&name, alias_target, &pnp_id) {
+                let id = pnp_id.trim().to_string();
+                if !stale_pnp_ids.iter().any(|existing| existing.eq_ignore_ascii_case(&id)) {
+                    stale_pnp_ids.push(id);
+                }
+            }
+        }
+    }
+
+    if stale_pnp_ids.is_empty() {
+        return;
+    }
+
+    let pnputil = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join("pnputil.exe"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\pnputil.exe"));
+
+    let mut removed_any = false;
+    for pnp_id in stale_pnp_ids {
+        if let Ok(status) = Command::new(&pnputil)
+            .args(["/remove-device", &pnp_id])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status()
+        {
+            if status.success() {
+                removed_any = true;
+            }
+        }
+    }
+
+    if removed_any {
+        std::thread::sleep(Duration::from_millis(150));
     }
 }
 

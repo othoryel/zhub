@@ -957,3 +957,33 @@ nameserver invalid-ip
         );
         assert_eq!(fs::read_to_string(target).unwrap(), "exec waybar\n");
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_wintun_instance_filter_matches_only_wintun_zh_tun() {
+        assert!(is_stale_wintun_instance(
+            "zh-tun",
+            "zh-tun",
+            r"SWD\Wintun\{3B48FBC2-A541-65D1-C97F-240B1DA2125A}"
+        ));
+        assert!(is_stale_wintun_instance(
+            " ZH-TUN ",
+            "zh-tun",
+            r"swd\wintun\{00000000-0000-0000-0000-000000000001}"
+        ));
+        assert!(!is_stale_wintun_instance(
+            "Ethernet",
+            "zh-tun",
+            r"SWD\Wintun\{3B48FBC2-A541-65D1-C97F-240B1DA2125A}"
+        ));
+        assert!(!is_stale_wintun_instance(
+            "zh-tun",
+            "zh-tun",
+            r"PCI\VEN_10EC&DEV_8168\4&12345"
+        ));
+        assert!(!is_stale_wintun_instance(
+            "zh-tun",
+            "zh-tun",
+            r"SWD\Wintun\"
+        ));
+    }

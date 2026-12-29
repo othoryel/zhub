@@ -349,22 +349,25 @@ export function WarpGeneratorModal({
                 );
               })}
             </div>
-            <div className="flex items-start gap-2 text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
-              <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" strokeWidth={1.7} />
-              <p>
-                {ru ? 'Серверы с флагами, кроме LTE, требуют ' : 'Flagged servers except LTE require '}
-                <button type="button" className="text-[var(--accent)] hover:underline"
+            <div className="flex items-start gap-2.5 p-3 rounded-[10px] border border-[var(--status-warn)]/70 bg-[var(--status-warn-soft)] text-[11.5px] text-[var(--text-primary)] leading-relaxed shadow-[0_0_18px_rgba(245,158,11,0.22)]">
+              <Info className="w-4 h-4 text-[var(--status-warn)] shrink-0 mt-0.5" strokeWidth={1.7} />
+              <div className="min-w-0 flex-1 space-y-2">
+                <p>
+                  {ru ? 'Для серверов с флагами, кроме LTE, сначала нужно создать кабинет в боте llimonix. Обычной регистрации недостаточно.'
+                    : 'Flagged servers except LTE require creating an account in the llimonix bot first. A simple registration is not enough.'}
+                  {selected.code && !selected.lte && (
+                    <span className="text-[var(--text-secondary)]">
+                      {ru ? ' У провайдера также есть ограничения на объём трафика.'
+                        : ' The operator also limits traffic on these relays.'}
+                    </span>
+                  )}
+                </p>
+                <button type="button" className="inline-flex items-center gap-1.5 text-[var(--accent)] font-medium hover:underline"
                   onClick={() => void openExternalUrl('https://t.me/warp_generator_bot?start=user_cabinet')}>
-                  {ru ? 'регистрации в боте llimonix' : 'registration with the llimonix bot'}
-                  <ArrowUpRight className="inline w-3 h-3" aria-hidden="true" />
-                </button>.
-                {selected.code && !selected.lte && (
-                  <span className="text-[var(--text-secondary)]">
-                    {ru ? ' У провайдера есть ограничения на объём трафика.'
-                      : ' The operator limits traffic on these relays.'}
-                  </span>
-                )}
-              </p>
+                  {ru ? 'Создать кабинет в боте' : 'Create an account in the bot'}
+                  <ArrowUpRight className="w-3 h-3" aria-hidden="true" />
+                </button>
+              </div>
             </div>
             {server === 'custom' && (
               <div className="space-y-2 p-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40">

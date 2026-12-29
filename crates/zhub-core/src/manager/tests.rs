@@ -6396,3 +6396,39 @@ mod strategy_storage {
         assert!(reloaded.set_twitch_1080p_mode("vpn".into(),None,Some(vec!["twitch_1080p".into()])).await.is_err());
         assert_eq!(reloaded.get_state().game_settings.twitch_1080p_mode,"off");
     }
+
+    #[tokio::test]
+    async fn connect_vpn_reapplies_pending_rules_and_restarts_exited_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mgr = AppManager::new(paths.clone());
+        let res = mgr.import_vpn_profiles(
+            "vless://11111111-2222-3333-4444-555555555555@192.0.2.1:443?security=tls&sni=example.com#Lab".into(),
+            None,
+        ).unwrap();
+        let id = res.state.profiles[0].id.clone();
+
+        let connected = mgr.connect_vpn(id.clone()).await.unwrap();
+        assert_eq!(connected.mode, "vpn");
+        assert!(!connected.combined_pending);
+
+        // Pending route changes must force connect_vpn to reapply and clear combined_pending.
+        let pending = mgr
+            .mutate_and_persist(|st| {
+                st.combined_pending = true;
+            })
+            .unwrap();
+        assert!(pending.combined_pending);
+        let reapplied = mgr.connect_vpn(id.clone()).await.unwrap();
+        assert!(!reapplied.combined_pending);
+        assert!(reapplied.revision > pending.revision);
+
+        // If the child process has exited, connect_vpn must restart cleanly.
+        #[cfg(windows)]
+        {
+            *mgr.vpn_guard.lock().await = Some(platform::review_finished_child());
+            let rev_before = mgr.get_state().revision;
+            let restarted = mgr.connect_vpn(id).await.unwrap();
+            assert!(restarted.revision > rev_before);
+        }
+    }

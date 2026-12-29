@@ -362,7 +362,9 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
     set({
       state: pendingSettings.size ? Object.assign({}, next, ...pendingSettings.values()) : next, lang, error: null,
       ...(switched ? { homeTab: mode } : {}),
-      ...(mode === 'combined' && next.active_profile ? { combinedChoice: next.active_profile } : {}),
+      ...((mode === 'combined' || mode === 'vpn') && next.active_profile
+        ? { combinedChoice: next.active_profile }
+        : {}),
     });
   },
 
@@ -1124,8 +1126,16 @@ export const useZhubStore = create<ZhubStore>((set, get) => {
     try {
       const next = await api.saveDomainRules(rules);
       get().applyState(next);
-      get().showToast(t(get().lang, next.combined_pending ? 'combined.saved' : 'toast.rulesSaved'), 'ok');
-      return true;
+      let applied = true;
+      if (next.combined_pending && next.active_profile) {
+        applied = next.mode === 'combined'
+          ? await get().connectCombined(next.active_profile)
+          : next.mode === 'vpn'
+            ? await get().connectVpn(next.active_profile)
+            : true;
+      }
+      if (applied) get().showToast(t(get().lang, 'toast.rulesSaved'), 'ok');
+      return applied;
     } catch (err) {
       try { get().applyState(await api.getState()); } catch { /* keep original error */ }
       get().showToast(t(get().lang, 'toast.errorPrefix', { msg: extractErrorMessage(err) }), 'error');

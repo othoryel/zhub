@@ -1282,15 +1282,19 @@ export function GameFixesPanel() {
       )}
 
       {(state.platform === 'windows' || processes.length > 0) && (
-        <section className="surface-card px-5 py-4 space-y-3">
-          <div className="flex items-center flex-wrap gap-2 text-[14px] font-medium">
-            <Shield className="w-4 h-4 text-[var(--accent)]" />
+        <section data-snow-surface="true" className="surface-card relative overflow-hidden px-5 py-4 space-y-3 border-[var(--accent)]/45 bg-[linear-gradient(105deg,var(--bg-elevated),var(--accent-soft))]">
+          <div className="absolute left-0 top-0 bottom-0 w-1 bg-[var(--accent)]" aria-hidden="true" />
+          <div className="flex items-center flex-wrap gap-2 text-[14px] font-semibold text-[var(--text-primary)]">
+            <span className="w-7 h-7 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
+              <Shield className="w-4 h-4" />
+            </span>
             {ru ? 'Исключения по процессам' : 'Process exclusions'}
             <StatusBadge tone={processSupport ? 'muted' : 'warn'} label="Windows · Zapret 2 ≥ 1.0.9" />
+            {processes.length > 0 && <span className="tag-mono !text-[var(--accent)]">{processes.length}</span>}
           </div>
-          <p className="text-[12px] text-[var(--text-secondary)]">
+          <p className="text-[12px] leading-relaxed text-[var(--text-primary)]/80">
             {processSupport
-              ? (ru ? 'Zapret пропускает пакеты распознанных процессов. Маршруты VPN не меняются.' : 'Zapret skips recognized processes. VPN routes stay unchanged.')
+              ? (ru ? 'Эти процессы будут пропущены через Zapret. Маршруты VPN при этом не меняются.' : 'These processes bypass Zapret. VPN routes stay unchanged.')
               : (ru ? 'Фильтр процессов недоступен. Для FACEIT и Valorant действуют только доменные исключения.' : 'Process filtering unavailable. Only domain exclusions apply to FACEIT and Valorant.')}
           </p>
           {processSupport && <form className="flex gap-2" onSubmit={async e => {
@@ -1300,14 +1304,15 @@ export function GameFixesPanel() {
             await saveProcesses([...new Set([...processes, name])]);
             if (useZhubStore.getState().state?.game_settings.excluded_processes?.includes(name)) setProcessName('');
           }}>
-            <input className="input flex-1 min-w-0" aria-label={ru ? 'Имя процесса' : 'Process name'}
-              placeholder="example.exe" value={processName} maxLength={128} disabled={savingProcess}
+            <input className="input flex-1 min-w-0 !border-[var(--accent)]/35 !bg-[var(--bg-canvas)]/80 focus:!border-[var(--accent)]" aria-label={ru ? 'Имя процесса' : 'Process name'}
+              placeholder={ru ? 'Например, cs2.exe или telegram.exe' : 'For example, cs2.exe or telegram.exe'} value={processName} maxLength={128} disabled={savingProcess}
               onChange={e => setProcessName(e.target.value)} />
-            <button type="submit" className="btn-secondary" disabled={savingProcess || !processName.trim()}>{ru ? 'Добавить' : 'Add'}</button>
+            <button type="submit" className="btn-primary shrink-0" disabled={savingProcess || !processName.trim()}>{ru ? 'Добавить исключение' : 'Add exclusion'}</button>
           </form>}
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap gap-2 min-h-7 items-center">
             {processes.map(name => <button key={name} type="button" className="btn-secondary" disabled={savingProcess}
               onClick={() => void saveProcesses(processes.filter(p => p !== name))}>{name}<X className="w-3 h-3" /></button>)}
+            {processSupport && processes.length === 0 && <span className="text-[11.5px] text-[var(--text-tertiary)]">{ru ? 'Пока нет исключений' : 'No exclusions yet'}</span>}
           </div>
         </section>
       )}

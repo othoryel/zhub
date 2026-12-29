@@ -921,24 +921,12 @@ impl AppManager {
     }
 
     pub async fn connect_vpn(&self, id: String) -> ZhubResult<AppState> {
-        {
-            let st = self.state.read().expect("state lock");
-            if st.mode == "vpn" && st.active_profile.as_deref() == Some(id.as_str()) {
-                return Ok(st.clone());
-            }
-        }
         let my_epoch = self.switch_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let _op = self.op_lock.lock().await;
         self.switch_unlocked_at("vpn", Some(&id), my_epoch).await
     }
 
     pub async fn connect_combined(&self, id: String) -> ZhubResult<AppState> {
-        {
-            let st = self.state.read().expect("state lock");
-            if st.mode == "combined" && st.active_profile.as_deref() == Some(id.as_str()) {
-                return Ok(st.clone());
-            }
-        }
         let my_epoch = self.switch_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let _op = self.op_lock.lock().await;
         self.switch_unlocked_at("combined", Some(&id), my_epoch).await

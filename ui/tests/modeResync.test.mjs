@@ -217,3 +217,35 @@ for (const [language, message] of [
       assert.match(store.getState().toast.text,message);
     }));
 }
+
+test('applyState synchronizes combinedChoice when VPN-only mode activates and keeps it after disconnect', async () => {
+  const old = { ...await api.getState(), mode:'off', active_profile:null, revision:50 };
+  store.setState({ state: old, combinedChoice: 'stale-profile', homeTab: 'vpn' });
+  store.getState().applyState({ ...old, mode:'vpn', active_profile:'polyandia-fixture', revision:51 });
+  assert.equal(store.getState().combinedChoice, 'polyandia-fixture');
+  store.getState().applyState({ ...old, mode:'off', active_profile:null, revision:52 });
+  assert.equal(store.getState().combinedChoice, 'polyandia-fixture');
+});
+
+test('Linux daemon_connected mismatch rejects non-event applyState without overwriting combinedChoice', async () => {
+  const base = await api.getState();
+  const linuxDaemon = {
+    ...base,
+    platform: 'linux',
+    mode: 'vpn',
+    active_profile: 'daemon-vpn',
+    revision: 10,
+    capabilities: { ...base.capabilities, daemon_connected: true },
+  };
+  store.setState({ state: linuxDaemon, combinedChoice: 'daemon-vpn', homeTab: 'vpn' });
+  // A non-event local fallback with daemon_connected=false must be rejected on Linux.
+  store.getState().applyState({
+    ...linuxDaemon,
+    mode: 'vpn',
+    active_profile: 'stale-local-vpn',
+    revision: 99,
+    capabilities: { ...base.capabilities, daemon_connected: false },
+  }, false);
+  assert.equal(store.getState().state.active_profile, 'daemon-vpn');
+  assert.equal(store.getState().combinedChoice, 'daemon-vpn');
+});

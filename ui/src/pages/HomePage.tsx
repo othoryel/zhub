@@ -107,6 +107,14 @@ export function HomePage() {
   const [nowTick, setNowTick] = useState(() => Date.now());
   const profileRefreshInFlight = useRef<Promise<void> | null>(null);
   const profileRefreshSequence = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const synchronizeProfileSelection = useCallback((next: AppState) => {
     const profiles = next.profiles ?? [];
@@ -126,11 +134,7 @@ export function HomePage() {
     if (currentChoice !== (fallback ?? '')) {
       selectCombinedProfile(fallback ?? '');
     }
-    setSelectedVpnId((previous) => {
-      if (active) return active;
-      if (previous && ids.has(previous)) return previous;
-      return fallback ?? '';
-    });
+    setSelectedVpnId(fallback ?? '');
   }, [selectCombinedProfile]);
 
   const refreshVpnProfiles = useCallback(async () => {
@@ -139,8 +143,12 @@ export function HomePage() {
     const task = (async () => {
       try {
         const latest = await api.getState();
+        if (!mountedRef.current) return;
         applyState(latest);
-        synchronizeProfileSelection(latest);
+        // Always synchronize from the accepted store snapshot so a rejected
+        // Linux daemon/local revision mismatch cannot overwrite selection.
+        const accepted = useZhubStore.getState().state;
+        if (accepted) synchronizeProfileSelection(accepted);
       } catch {
         // Keep the last known list when the daemon is briefly unavailable.
       } finally {
